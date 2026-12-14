@@ -585,6 +585,783 @@ describe.runIf(CHROME_BINARY !== null)(
       await phone.evaluate("releaseFrame()");
     }, 25_000);
 
+    it("liveshare-touch-slowscroll-1: coalesces mobile swipe backlog, absorbs 5px tap jitter, prevents focus scroll yank, and pastes directly from clipboard", async () => {
+      const innerFixture = await startFixtureServer((_req, res) => {
+        res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+        res.end(`<!doctype html>
+          <style>
+            body { margin: 0; min-height: 900px; background: #fef3c7; }
+            #nested-field {
+              position: absolute;
+              left: 12px;
+              top: 70px;
+              width: 240px;
+              height: 40px;
+              font-size: 16px;
+            }
+          </style>
+          <input id="nested-field" type="text" value="nested">`);
+      });
+      cleanups.push(innerFixture.close);
+      const outerFixture = await startFixtureServer((_req, res) => {
+        res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+        res.end(`<!doctype html>
+          <style>
+            body { margin: 0; min-height: 900px; background: #e0f2fe; }
+            #inner-xorigin {
+              position: absolute;
+              left: 12px;
+              top: 120px;
+              width: 300px;
+              height: 180px;
+              border: 0;
+            }
+          </style>
+          <iframe id="inner-xorigin" src="${innerFixture.origin}/inner"></iframe>`);
+      });
+      cleanups.push(outerFixture.close);
+      const outerCrossOriginUrl = outerFixture.origin.replace("127.0.0.1", "localhost");
+
+      const fixture = await startFixtureServer((req, res) => {
+        const path = new URL(req.url!, "http://localhost").pathname;
+        res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+        if (path === "/challenge") {
+          res.end(`<!doctype html>
+            <meta name="viewport" content="width=device-width, initial-scale=1">
+            <style>
+              body { margin: 0; padding: 24px; font: 18px sans-serif; background: #fff; }
+              #challenge-input { display: block; width: 100%; height: 44px; margin-top: 16px; font-size: 16px; }
+              #challenge-opt { width: 100%; height: 64px; margin-top: 24px; background: #2563eb; color: #fff; border: 0; font-size: 18px; }
+            </style>
+            <h1>Choose how you want to sign in</h1>
+            <input id="challenge-input" type="text" autofocus>
+            <button id="challenge-opt" type="button" onclick="window.__challengeClicks = (window.__challengeClicks || 0) + 1">Use backup code</button>
+            <script>document.getElementById("challenge-input").focus();</script>`);
+          return;
+        }
+        if (path === "/frame") {
+          res.end(`<!doctype html>
+            <style>
+              body { margin: 0; min-height: 900px; background: #eef2ff; }
+              #frame-field {
+                position: absolute;
+                left: 16px;
+                top: 120px;
+                width: 260px;
+                height: 40px;
+                font-size: 16px;
+              }
+            </style>
+            <input id="frame-field" type="text" value="frame">`);
+          return;
+        }
+        res.end(`<!doctype html>
+          <meta name="viewport" content="width=device-width, initial-scale=1">
+          <style>
+            * { box-sizing: border-box; }
+            body { margin: 0; min-height: 2400px; background: #f8fafc; font: 16px sans-serif; }
+            #email {
+              position: absolute;
+              left: 24px;
+              top: 40px;
+              width: 342px;
+              height: 44px;
+              font-size: 16px;
+            }
+            #stay-btn {
+              position: absolute;
+              left: 24px;
+              top: 220px;
+              width: 342px;
+              height: 52px;
+              background: #0f766e;
+              color: #fff;
+              border: 0;
+              font-size: 16px;
+            }
+            #other-way {
+              position: absolute;
+              left: 24px;
+              top: 640px;
+              width: 342px;
+              height: 64px;
+              background: #2563eb;
+              color: #fff;
+              border: 0;
+              font-size: 18px;
+            }
+            #child-frame {
+              position: absolute;
+              left: 24px;
+              top: 1100px;
+              width: 342px;
+              height: 240px;
+              border: 0;
+            }
+            #outer-xorigin {
+              position: absolute;
+              left: 24px;
+              top: 1500px;
+              width: 342px;
+              height: 280px;
+              border: 0;
+            }
+          </style>
+          <input id="email" type="email" value="">
+          <button id="stay-btn" type="button" onmousedown="event.preventDefault()" ontouchstart="event.preventDefault()" onclick="window.__stayClicks = (window.__stayClicks || 0) + 1">Keep focus</button>
+          <button id="other-way" type="button" onclick="window.__otherWayClicks = (window.__otherWayClicks || 0) + 1">Try another way</button>
+          <iframe id="child-frame" src="/frame"></iframe>
+          <iframe id="outer-xorigin" src="${outerCrossOriginUrl}/outer"></iframe>`);
+      });
+      cleanups.push(fixture.close);
+
+      const target = await SquirewrightDriver.launch({ executablePath: CHROME_BINARY!, headless: true });
+      cleanups.push(() => target.close());
+      await target.navigate(`${fixture.origin}/`, (await target.currentPage()).handle);
+      const handle = (await target.currentPage()).handle;
+      const gateway = new ShareGateway({ env: { TRUSTY_SQUIRE_SHARE_LOCAL_ONLY: "1" } });
+      cleanups.push(() => gateway.close());
+      const provider = createSquirewrightLiveShareProvider(target, { gateway });
+      cleanups.push(async () => {
+        await provider.stopShare();
+      });
+      const share = await provider.startShare({ handle, mode: "takeover" });
+
+      const recordedTouch: Array<{ type: string; y: number | undefined; at: number }> = [];
+      const recordedMouse: Array<{
+        type: string;
+        x: number | undefined;
+        y: number | undefined;
+      }> = [];
+      const sendRaw = target.client.send.bind(target.client);
+      let touchLatencyMs = 30;
+      vi.spyOn(target.client, "send").mockImplementation(async (method, params, opts) => {
+        if (method === "Input.dispatchTouchEvent") {
+          const p = params as { type?: string; touchPoints?: Array<{ y?: number }> } | undefined;
+          if (touchLatencyMs > 0) await new Promise((r) => setTimeout(r, touchLatencyMs));
+          const result = await sendRaw(method, params, opts);
+          recordedTouch.push({
+            type: String(p?.type ?? ""),
+            y: p?.touchPoints?.[0]?.y,
+            at: Date.now(),
+          });
+          return result;
+        }
+        if (method === "Input.dispatchMouseEvent") {
+          const p = params as { type?: string; x?: number; y?: number } | undefined;
+          const result = await sendRaw(method, params, opts);
+          recordedMouse.push({
+            type: String(p?.type ?? ""),
+            x: p?.x,
+            y: p?.y,
+          });
+          return result;
+        }
+        return sendRaw(method, params, opts);
+      });
+
+      const { browser, page: phone } = await launchMobileShareViewer(CHROME_BINARY!);
+      cleanups.push(() => browser.close());
+      await phone.addInitScript(() => {
+        const viewport = window.visualViewport!;
+        const height = Object.getOwnPropertyDescriptor(VisualViewport.prototype, "height")!.get!;
+        Object.defineProperty(viewport, "height", {
+          get: () => {
+            const shrink = Number(document.documentElement.dataset.keyboardShrink || "0");
+            return height.call(viewport) - shrink;
+          },
+        });
+        // Hold only the very first `navigation` message so the test can tap #paste-toggle
+        // while the socket is open but before the server's initial documentId arrives.
+        let holdingInitialNav = true;
+        const heldNavEvents: Array<() => void> = [];
+        Object.assign(window, {
+          __initialNavHeld: false,
+          __releaseInitialNav: () => {
+            holdingInitialNav = false;
+            while (heldNavEvents.length > 0) heldNavEvents.shift()?.();
+          },
+        });
+        const NativeWebSocket = window.WebSocket;
+        const WrappedWebSocket = function (this: unknown, url: string | URL, protocols?: string | string[]) {
+          const ws =
+            protocols !== undefined
+              ? new NativeWebSocket(url, protocols)
+              : new NativeWebSocket(url);
+          let userOnMessage: ((this: WebSocket, ev: MessageEvent) => unknown) | null = null;
+          Object.defineProperty(ws, "onmessage", {
+            configurable: true,
+            get: () => userOnMessage,
+            set: (fn: ((this: WebSocket, ev: MessageEvent) => unknown) | null) => {
+              userOnMessage = fn;
+              ws.addEventListener("message", (ev) => {
+                if (!userOnMessage) return;
+                if (holdingInitialNav && typeof ev.data === "string") {
+                  try {
+                    const parsed = JSON.parse(ev.data) as { type?: string };
+                    if (parsed.type === "navigation") {
+                      (window as unknown as { __initialNavHeld: boolean }).__initialNavHeld = true;
+                      heldNavEvents.push(() => userOnMessage?.call(ws, ev));
+                      return;
+                    }
+                  } catch {
+                    // ignore non-JSON
+                  }
+                }
+                userOnMessage.call(ws, ev);
+              });
+            },
+          });
+          return ws;
+        } as unknown as typeof WebSocket;
+        WrappedWebSocket.prototype = NativeWebSocket.prototype;
+        Object.assign(WrappedWebSocket, {
+          CONNECTING: NativeWebSocket.CONNECTING,
+          OPEN: NativeWebSocket.OPEN,
+          CLOSING: NativeWebSocket.CLOSING,
+          CLOSED: NativeWebSocket.CLOSED,
+        });
+        window.WebSocket = WrappedWebSocket;
+      });
+      const setKeyboardShrink = (px: number) =>
+        phone.evaluate((shrink) => {
+          document.documentElement.dataset.keyboardShrink = String(shrink);
+          window.visualViewport!.dispatchEvent(new Event("resize"));
+        }, px);
+
+      await phone.goto(share.url);
+      // Before the first server `navigation` delivers a documentId, Paste must stay unavailable
+      // and never read the clipboard or send unbound text.
+      await phone.waitForFunction(
+        () => (window as unknown as { __initialNavHeld?: boolean }).__initialNavHeld === true,
+      );
+      await phone.evaluate(() => {
+        (window as unknown as { __prematurePasteCalls: number }).__prematurePasteCalls = 0;
+        Object.defineProperty(navigator, "clipboard", {
+          configurable: true,
+          value: {
+            readText: async () => {
+              (window as unknown as { __prematurePasteCalls: number }).__prematurePasteCalls++;
+              return "PREMATURE-UNBOUND-PASTE";
+            },
+          },
+        });
+      });
+      await phone.locator("#paste-toggle").tap();
+      expect(
+        await phone.evaluate(
+          () => (window as unknown as { __prematurePasteCalls: number }).__prematurePasteCalls,
+        ),
+      ).toBe(0);
+      expect(await target.evaluate(handle, "document.getElementById('email').value")).toBe("");
+      await phone.evaluate(() => {
+        (window as unknown as { __releaseInitialNav?: () => void }).__releaseInitialNav?.();
+      });
+
+      const canvas = phone.locator("#canvas.has-frame");
+      await canvas.waitFor();
+      await vi.waitFor(async () => {
+        expect(await canvas.evaluate((el) => [
+          (el as HTMLCanvasElement).width,
+          (el as HTMLCanvasElement).height,
+        ])).toEqual([390 * 3, 750 * 3]);
+      });
+
+      // 1. Frame-paced 40-move touch swipe (10 frames x 4 moves/frame, then brief finger settle before lift)
+      //    with realistic 30ms CDP latency: moves coalesce cleanly with no slow-scroll replay after pointerup.
+      recordedTouch.length = 0;
+      const swipeUpAt = await phone.evaluate(async () => {
+        const el = document.getElementById("canvas")!;
+        const r = el.getBoundingClientRect();
+        const cx = r.left + r.width / 2;
+        const startY = r.top + 580;
+        const endY = r.top + 180;
+        const totalMoves = 40;
+        const frames = 10;
+        const movesPerFrame = totalMoves / frames;
+        el.dispatchEvent(
+          new PointerEvent("pointerdown", {
+            pointerId: 11,
+            pointerType: "touch",
+            button: 0,
+            buttons: 1,
+            clientX: cx,
+            clientY: startY,
+            bubbles: true,
+            cancelable: true,
+          }),
+        );
+        await new Promise((resolve) => requestAnimationFrame(() => resolve(undefined)));
+        let step = 0;
+        for (let f = 0; f < frames; f++) {
+          for (let m = 0; m < movesPerFrame; m++) {
+            step++;
+            const y = startY + ((endY - startY) * step) / totalMoves;
+            el.dispatchEvent(
+              new PointerEvent("pointermove", {
+                pointerId: 11,
+                pointerType: "touch",
+                button: 0,
+                buttons: 1,
+                clientX: cx,
+                clientY: y,
+                bubbles: true,
+                cancelable: true,
+              }),
+            );
+          }
+          await new Promise((resolve) => requestAnimationFrame(() => resolve(undefined)));
+        }
+        // Hold briefly at the final swipe point before lifting so Chrome stops without fling coasting.
+        await new Promise((resolve) => setTimeout(resolve, 60));
+        el.dispatchEvent(
+          new PointerEvent("pointerup", {
+            pointerId: 11,
+            pointerType: "touch",
+            button: 0,
+            buttons: 0,
+            clientX: cx,
+            clientY: endY,
+            bubbles: true,
+            cancelable: true,
+          }),
+        );
+        return Date.now();
+      });
+
+      await vi.waitFor(
+        () => {
+          expect(recordedTouch.some((e) => e.type === "touchEnd")).toBe(true);
+        },
+        { timeout: 3_000 },
+      );
+      const touchEndEvent = recordedTouch.find((e) => e.type === "touchEnd")!;
+      const swipeMoves = recordedTouch.filter((e) => e.type === "touchMove");
+      expect(swipeMoves.length).toBeGreaterThanOrEqual(1);
+      expect(swipeMoves.length).toBeLessThanOrEqual(12);
+      expect(touchEndEvent.at - swipeUpAt).toBeLessThan(1_000);
+
+      // 2. Immediately after swipe lift (without resetting remote scroll), tap "Try another way"
+      //    at its scrolled viewport position with 5px jitter: delivers touchStart -> touchEnd with
+      //    zero touchMove, clicks the button, and preserves final scroll position.
+      await target.evaluate(
+        handle,
+        "new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve(undefined))))",
+      );
+      const scrolledTarget = (await target.evaluate(
+        handle,
+        `(() => {
+          const r = document.getElementById("other-way").getBoundingClientRect();
+          return {
+            scrollY: window.scrollY,
+            cx: r.left + r.width / 2,
+            cy: r.top + r.height / 2,
+          };
+        })()`,
+      )) as { scrollY: number; cx: number; cy: number };
+      expect(scrolledTarget.scrollY).toBeGreaterThanOrEqual(80);
+      expect(scrolledTarget.cy).toBeGreaterThan(50);
+      expect(scrolledTarget.cy).toBeLessThan(700);
+
+      recordedTouch.length = 0;
+      await phone.evaluate(
+        ({ cx, cy }) => {
+          const el = document.getElementById("canvas")!;
+          const r = el.getBoundingClientRect();
+          const x = r.left + cx;
+          const y = r.top + cy;
+          el.dispatchEvent(
+            new PointerEvent("pointerdown", {
+              pointerId: 12,
+              pointerType: "touch",
+              button: 0,
+              buttons: 1,
+              clientX: x,
+              clientY: y,
+              bubbles: true,
+              cancelable: true,
+            }),
+          );
+          el.dispatchEvent(
+            new PointerEvent("pointermove", {
+              pointerId: 12,
+              pointerType: "touch",
+              button: 0,
+              buttons: 1,
+              clientX: x + 3,
+              clientY: y + 4, // 5px jitter <= 8px tap slop
+              bubbles: true,
+              cancelable: true,
+            }),
+          );
+          el.dispatchEvent(
+            new PointerEvent("pointerup", {
+              pointerId: 12,
+              pointerType: "touch",
+              button: 0,
+              buttons: 0,
+              clientX: x + 3,
+              clientY: y + 4,
+              bubbles: true,
+              cancelable: true,
+            }),
+          );
+        },
+        { cx: scrolledTarget.cx, cy: scrolledTarget.cy },
+      );
+      await vi.waitFor(async () => {
+        expect(await target.evaluate(handle, "window.__otherWayClicks")).toBe(1);
+      });
+      expect(recordedTouch.map((e) => e.type)).toEqual(["touchStart", "touchEnd"]);
+      expect(await target.evaluate(handle, "window.scrollY")).toBe(scrolledTarget.scrollY);
+
+      // 3. Desktop mouse drag (4px) is NOT suppressed by touch tap slop and flushes move before up.
+      touchLatencyMs = 0;
+      recordedMouse.length = 0;
+      await phone.evaluate(() => {
+        const el = document.getElementById("canvas")!;
+        const r = el.getBoundingClientRect();
+        const x = r.left + 100;
+        const y = r.top + 150;
+        el.dispatchEvent(
+          new PointerEvent("pointerdown", {
+            pointerId: 21,
+            pointerType: "mouse",
+            button: 0,
+            buttons: 1,
+            clientX: x,
+            clientY: y,
+            bubbles: true,
+            cancelable: true,
+          }),
+        );
+        el.dispatchEvent(
+          new PointerEvent("pointermove", {
+            pointerId: 21,
+            pointerType: "mouse",
+            button: 0,
+            buttons: 1,
+            clientX: x + 4,
+            clientY: y,
+            bubbles: true,
+            cancelable: true,
+          }),
+        );
+        el.dispatchEvent(
+          new PointerEvent("pointerup", {
+            pointerId: 21,
+            pointerType: "mouse",
+            button: 0,
+            buttons: 0,
+            clientX: x + 4,
+            clientY: y,
+            bubbles: true,
+            cancelable: true,
+          }),
+        );
+      });
+      await vi.waitFor(() => {
+        expect(recordedMouse.map((e) => e.type)).toEqual([
+          "mousePressed",
+          "mouseMoved",
+          "mouseReleased",
+        ]);
+      });
+
+      // 4. Focus visibility checks:
+      //    (a) watchKeyboardFocus does not yank scroll on clicks when focused input is already visible;
+      //    (b) resizing while keyboard is ALREADY open does not force-recenter a visible field;
+      //    (c) a visible iframe field is not recentered either, while a clipped one is scrolled into view.
+      await target.evaluate(handle, "window.scrollTo(0, 0)");
+      await target.evaluate(handle, "document.getElementById('email').focus({ preventScroll: true })");
+      await phone.locator("#focus").tap();
+      await setKeyboardShrink(350);
+      await vi.waitFor(async () => {
+        expect(await canvas.evaluate((el) => (el as HTMLCanvasElement).height)).toBe(410 * 3);
+      });
+      // Scroll slightly so #email (top:40..84) stays fully visible inside 0..410, not centered.
+      await target.evaluate(handle, "window.scrollTo(0, 30)");
+      expect(await target.evaluate(handle, "window.scrollY")).toBe(30);
+      await target.evaluate(handle, "document.getElementById('stay-btn').click()");
+      await new Promise((r) => setTimeout(r, 350));
+      expect(await target.evaluate(handle, "window.__stayClicks")).toBe(1);
+      expect(await target.evaluate(handle, "window.scrollY")).toBe(30);
+
+      // Resize while keyboard is already open (410 -> 380): #email (top:10..54) is still visible,
+      // so scrollY must NOT be force-recentered.
+      await setKeyboardShrink(380);
+      await vi.waitFor(async () => {
+        expect(await canvas.evaluate((el) => (el as HTMLCanvasElement).height)).toBe(380 * 3);
+      });
+      expect(await target.evaluate(handle, "window.scrollY")).toBe(30);
+
+      // Visible iframe field: position parent and iframe so #frame-field is fully visible in both
+      // child viewport and parent viewport (not centered); focusing and resizing while keyboard is
+      // already open must NOT yank either window's scroll position.
+      await target.evaluate(
+        handle,
+        `(() => {
+          const frame = document.getElementById("child-frame");
+          window.scrollTo(0, 1080);
+          frame.contentWindow.scrollTo(0, 80);
+          frame.contentDocument.getElementById("frame-field").focus({ preventScroll: true });
+        })()`,
+      );
+      await new Promise((r) => setTimeout(r, 350));
+      expect(
+        await target.evaluate(
+          handle,
+          `[window.scrollY, document.getElementById("child-frame").contentWindow.scrollY]`,
+        ),
+      ).toEqual([1080, 80]);
+      await setKeyboardShrink(350);
+      await vi.waitFor(async () => {
+        expect(await canvas.evaluate((el) => (el as HTMLCanvasElement).height)).toBe(410 * 3);
+      });
+      expect(
+        await target.evaluate(
+          handle,
+          `[window.scrollY, document.getElementById("child-frame").contentWindow.scrollY]`,
+        ),
+      ).toEqual([1080, 80]);
+
+      // Clipped iframe field: scroll parent so #frame-field is pushed above the top viewport,
+      // then resize while keyboard is open -> must scroll back into view.
+      await target.evaluate(handle, "window.scrollTo(0, 1220)");
+      await setKeyboardShrink(370);
+      await vi.waitFor(async () => {
+        const visible = await target.evaluate(
+          handle,
+          `(() => {
+            const frame = document.getElementById("child-frame");
+            const fr = frame.getBoundingClientRect();
+            const r = frame.contentDocument.getElementById("frame-field").getBoundingClientRect();
+            const top = fr.top + r.top;
+            const bottom = fr.top + r.bottom;
+            return r.top >= 0 && r.bottom <= frame.clientHeight && top >= 0 && bottom <= window.innerHeight;
+          })()`,
+        );
+        expect(visible).toBe(true);
+      });
+
+      // Nested cross-origin iframes (127.0.0.1 -> localhost -> 127.0.0.1:otherPort):
+      // Scroll main so outer's top is clipped (-100..180 in main, so outer's visible top is 100),
+      // while inner sits at outer y=120..300 (main y=20..200) and #nested-field sits at inner y=20..60
+      // (main y=40..80 — fully visible through all 3 frames, NOT centered!).
+      // Without per-level bound translation, inner's top=20 would be compared against outer's top=100
+      // and falsely recentered.
+      const nestedFrames = await target.listFrames(handle);
+      const outerFrame = nestedFrames.find((f) => f.frameUrl.includes("/outer"));
+      const innerFrame = nestedFrames.find((f) => f.frameUrl.includes("/inner"));
+      expect(outerFrame).toBeDefined();
+      expect(innerFrame).toBeDefined();
+      await target.evaluate(handle, "window.scrollTo(0, 1600)");
+      await target.probeFrameIsolatedWorld(handle, outerFrame!.frameId, "window.scrollTo(0, 0)");
+      await target.probeFrameIsolatedWorld(
+        handle,
+        innerFrame!.frameId,
+        "window.scrollTo(0, 50); document.getElementById('nested-field').focus({ preventScroll: true });",
+      );
+      await new Promise((r) => setTimeout(r, 350));
+      expect(await target.evaluate(handle, "window.scrollY")).toBe(1600);
+      expect(await target.probeFrameIsolatedWorld(handle, innerFrame!.frameId, "window.scrollY")).toBe(50);
+      await setKeyboardShrink(350);
+      await vi.waitFor(async () => {
+        expect(await canvas.evaluate((el) => (el as HTMLCanvasElement).height)).toBe(410 * 3);
+      });
+      expect(await target.evaluate(handle, "window.scrollY")).toBe(1600);
+      expect(await target.probeFrameIsolatedWorld(handle, innerFrame!.frameId, "window.scrollY")).toBe(50);
+
+      // Now scroll main so #nested-field is pushed above main's top viewport (clipped across two
+      // cross-origin boundaries), then resize while keyboard is open -> must scroll back into view.
+      await target.evaluate(handle, "window.scrollTo(0, 1680)");
+      await setKeyboardShrink(370);
+      await vi.waitFor(async () => {
+        const mainScrollY = (await target.evaluate(handle, "window.scrollY")) as number;
+        expect(mainScrollY).toBeLessThan(1650);
+      });
+
+      await setKeyboardShrink(0);
+      await vi.waitFor(async () => expect(await target.evaluate(handle, "window.innerHeight")).toBe(750));
+
+      // 5. Direct clipboard paste via #paste-toggle touch tap (zero #paste-panel overlay),
+      //    permission denial notice, same-URL #keyboard persistence, URL-change #keyboard blur,
+      //    and discarding a delayed clipboard read that resolves after navigation.
+      expect(await phone.locator("#paste-panel").count()).toBe(0);
+      expect(await phone.locator("#paste-input").count()).toBe(0);
+      expect(await phone.locator("#paste-send").count()).toBe(0);
+      expect(await phone.locator("#paste-close").count()).toBe(0);
+
+      await target.evaluate(handle, "const e = document.getElementById('email'); e.value = ''; e.focus();");
+      await phone.locator("#focus").tap();
+      await phone.evaluate(() => {
+        Object.defineProperty(navigator, "clipboard", {
+          configurable: true,
+          value: { readText: async () => "hello@example.com" },
+        });
+      });
+      await phone.locator("#paste-toggle").tap();
+      await vi.waitFor(async () => {
+        expect(await target.evaluate(handle, "document.getElementById('email').value")).toBe(
+          "hello@example.com",
+        );
+      });
+      expect(await phone.locator("#paste-panel").count()).toBe(0);
+      expect(
+        await phone.evaluate(() => document.activeElement === document.getElementById("keyboard")),
+      ).toBe(true);
+
+      // Denied clipboard read surfaces a brief non-blocking status notice with zero invented input bar.
+      await phone.evaluate(() => {
+        Object.defineProperty(navigator, "clipboard", {
+          configurable: true,
+          value: {
+            readText: async () => {
+              throw new DOMException("Clipboard permission denied", "NotAllowedError");
+            },
+          },
+        });
+      });
+      await phone.locator("#paste-toggle").tap();
+      await vi.waitFor(async () => {
+        const notice = await phone.evaluate(() => ({
+          text: document.getElementById("state")?.textContent || "",
+          statusNotice: document.body.dataset.statusNotice || "",
+          pastePanelCount: document.querySelectorAll("#paste-panel, #paste-input").length,
+        }));
+        expect(notice.text).toContain("Clipboard unavailable");
+        expect(notice.statusNotice).toBe("1");
+        expect(notice.pastePanelCount).toBe(0);
+      });
+
+      // Same-document history.replaceState must NOT blur #keyboard or invalidate a pending Paste read.
+      await target.evaluate(handle, "const e = document.getElementById('email'); e.value = ''; e.focus();");
+      await phone.locator("#focus").tap();
+      expect(
+        await phone.evaluate(() => document.activeElement === document.getElementById("keyboard")),
+      ).toBe(true);
+      await phone.evaluate(() => {
+        Object.defineProperty(navigator, "clipboard", {
+          configurable: true,
+          value: {
+            readText: () =>
+              new Promise<string>((resolve) => {
+                (window as unknown as { __resolveSameDocPaste?: (v: string) => void }).__resolveSameDocPaste =
+                  resolve;
+              }),
+          },
+        });
+      });
+      await phone.locator("#paste-toggle").tap();
+      await phone.waitForFunction(
+        () =>
+          typeof (window as unknown as { __resolveSameDocPaste?: unknown }).__resolveSameDocPaste ===
+          "function",
+      );
+      await target.evaluate(handle, "history.replaceState(null, '', location.href)");
+      await new Promise((r) => setTimeout(r, 200));
+      expect(
+        await phone.evaluate(() => document.activeElement === document.getElementById("keyboard")),
+      ).toBe(true);
+      await phone.evaluate(() => {
+        (window as unknown as { __resolveSameDocPaste?: (v: string) => void }).__resolveSameDocPaste?.(
+          "SAME-DOC-OK",
+        );
+      });
+      await vi.waitFor(async () => {
+        expect(await target.evaluate(handle, "document.getElementById('email').value")).toBe(
+          "SAME-DOC-OK",
+        );
+      });
+
+      // Same-URL reload creates a replacement document: #keyboard stays focused because the
+      // verified URL did not change, while a delayed clipboard read started before reload MUST
+      // still be discarded via documentId so stale text never lands in the reloaded field.
+      await phone.locator("#focus").tap();
+      await phone.evaluate(() => {
+        Object.defineProperty(navigator, "clipboard", {
+          configurable: true,
+          value: {
+            readText: () =>
+              new Promise<string>((resolve) => {
+                (window as unknown as { __resolveReloadPaste?: (v: string) => void }).__resolveReloadPaste =
+                  resolve;
+              }),
+          },
+        });
+      });
+      await phone.locator("#paste-toggle").tap();
+      await phone.waitForFunction(
+        () =>
+          typeof (window as unknown as { __resolveReloadPaste?: unknown }).__resolveReloadPaste ===
+          "function",
+      );
+      await target.evaluate(handle, "location.reload()");
+      await vi.waitFor(async () => {
+        const reloaded = (await target.currentPage()).handle;
+        expect(await target.evaluate(reloaded, "performance.getEntriesByType('navigation')[0]?.type")).toBe(
+          "reload",
+        );
+      });
+      const reloadedHandle = (await target.currentPage()).handle;
+      await target.evaluate(
+        reloadedHandle,
+        "const e = document.getElementById('email'); e.value = ''; e.focus();",
+      );
+      await new Promise((r) => setTimeout(r, 200));
+      expect(
+        await phone.evaluate(() => document.activeElement === document.getElementById("keyboard")),
+      ).toBe(true);
+      await phone.evaluate(() => {
+        (window as unknown as { __resolveReloadPaste?: (v: string) => void }).__resolveReloadPaste?.(
+          "STALE-RELOAD-SECRET",
+        );
+      });
+      await new Promise((r) => setTimeout(r, 250));
+      expect(await target.evaluate(reloadedHandle, "document.getElementById('email').value")).toBe("");
+
+      // Delayed clipboard read started on `/` must also be discarded if it resolves AFTER navigating
+      // to `/challenge` (leaving the new page's active input completely empty), and navigation blurs #keyboard.
+      await phone.locator("#focus").tap();
+      await phone.evaluate(() => {
+        Object.defineProperty(navigator, "clipboard", {
+          configurable: true,
+          value: {
+            readText: () =>
+              new Promise<string>((resolve) => {
+                (window as unknown as { __resolveDelayedPaste?: (v: string) => void }).__resolveDelayedPaste =
+                  resolve;
+              }),
+          },
+        });
+      });
+      await phone.locator("#paste-toggle").tap();
+      await phone.waitForFunction(
+        () =>
+          typeof (window as unknown as { __resolveDelayedPaste?: unknown }).__resolveDelayedPaste ===
+          "function",
+      );
+
+      await target.navigate(`${fixture.origin}/challenge`, reloadedHandle);
+      await vi.waitFor(async () => {
+        expect(await phone.locator("#origin-bar").getAttribute("title")).toContain("/challenge");
+        expect(
+          await phone.evaluate(() => document.activeElement === document.getElementById("keyboard")),
+        ).toBe(false);
+      });
+
+      await phone.evaluate(() => {
+        (window as unknown as { __resolveDelayedPaste?: (v: string) => void }).__resolveDelayedPaste?.(
+          "STALE-SECRET-DO-NOT-PASTE",
+        );
+      });
+      await new Promise((r) => setTimeout(r, 250));
+      const challengeHandle = (await target.currentPage()).handle;
+      expect(await target.evaluate(challengeHandle, "document.getElementById('challenge-input').value")).toBe(
+        "",
+      );
+    }, 35_000);
+
     it.each(["resize", "navigation"])("liveshare-stale-tap-1: rejects a retained frame's tap during %s", async (transition) => {
       const fixture = await startFixtureServer((req, res) => {
         res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
@@ -869,14 +1646,15 @@ describe.runIf(CHROME_BINARY !== null)(
       )) as { c: boolean; x: boolean; v: boolean; a: boolean };
       expect(shortcutResults).toEqual({ c: false, x: false, v: false, a: true });
 
-      // 2. Verify Paste helper delivers text into the remote target input.
+      // 2. Verify #paste-toggle reads clipboard directly and delivers text into the remote target input with zero #paste-panel.
       await viewerChrome.evaluate(
         viewerPage.handle,
         `(() => {
+          Object.defineProperty(navigator, "clipboard", {
+            configurable: true,
+            value: { readText: async () => "OTP-948271" },
+          });
           document.getElementById("paste-toggle").click();
-          const input = document.getElementById("paste-input");
-          input.value = "OTP-948271";
-          document.getElementById("paste-send").click();
         })()`,
       );
       await vi.waitFor(
@@ -889,6 +1667,9 @@ describe.runIf(CHROME_BINARY !== null)(
         },
         { timeout: 5_000 },
       );
+      expect(
+        await viewerChrome.evaluate(viewerPage.handle, `document.getElementById("paste-panel")`),
+      ).toBeNull();
 
       // 2b. Verify floating #render-notice is pointer-transparent: a real mouse click at
       //     #render-notice's coordinates passes through to #canvas and clicks the remote button.
@@ -935,9 +1716,8 @@ describe.runIf(CHROME_BINARY !== null)(
       await targetChrome.evaluate(targetPage.handle, `document.getElementById("otp").focus()`);
 
       // 3. Simulate a transient mobile WS drop (non-1000 close) at 390x844 mobile width
-      //    with the Paste panel open, and prove #state becomes visibly rendered clear of
-      //    #paste-panel with the Reconnecting text while #bar stays single-row, then
-      //    auto-reconnects WITHOUT reloading the page!
+      //    and prove #state becomes visibly rendered with the Reconnecting text while
+      //    #bar stays single-row (with zero #paste-panel), then auto-reconnects WITHOUT reloading!
       await viewerChrome.client.send(
         "Emulation.setDeviceMetricsOverride",
         { width: 390, height: 844, deviceScaleFactor: 2, mobile: true },
@@ -958,26 +1738,19 @@ describe.runIf(CHROME_BINARY !== null)(
               window.__mismatchedPhonePaints.push([width, height, clientWidth, clientHeight]);
             }
           };
-          document.getElementById("paste-toggle").click();
           const observer = new MutationObserver(() => {
             if (document.body.dataset.wsState === "reconnecting") {
               const st = document.getElementById("state");
               const bar = document.getElementById("bar");
-              const paste = document.getElementById("paste-panel");
               const sr = st.getBoundingClientRect();
-              const pr = paste.getBoundingClientRect();
               const cs = getComputedStyle(st);
-              const hit = document.elementFromPoint(sr.left + sr.width / 2, sr.top + sr.height / 2);
               window.__mobileReconnectSnapshot = {
                 text: st.textContent || "",
                 role: st.getAttribute("role"),
                 ariaLive: st.getAttribute("aria-live"),
                 width: sr.width,
                 height: sr.height,
-                stateBottom: sr.bottom,
-                pasteVisible: !paste.hidden,
-                pasteTop: pr.top,
-                coveredByPaste: hit !== null && paste.contains(hit),
+                pastePanelExists: document.getElementById("paste-panel") !== null,
                 display: cs.display,
                 pointerEvents: cs.pointerEvents,
                 barHeight: bar.getBoundingClientRect().height
@@ -1038,10 +1811,7 @@ describe.runIf(CHROME_BINARY !== null)(
               ariaLive: string | null;
               width: number;
               height: number;
-              stateBottom: number;
-              pasteVisible: boolean;
-              pasteTop: number;
-              coveredByPaste: boolean;
+              pastePanelExists: boolean;
               display: string;
               pointerEvents: string;
               barHeight: number;
@@ -1056,60 +1826,43 @@ describe.runIf(CHROME_BINARY !== null)(
           expect(info.reconnect!.ariaLive).toBe("polite");
           expect(info.reconnect!.width).toBeGreaterThan(40);
           expect(info.reconnect!.height).toBeGreaterThan(16);
-          expect(info.reconnect!.pasteVisible).toBe(true);
-          expect(info.reconnect!.stateBottom).toBeLessThanOrEqual(info.reconnect!.pasteTop);
-          expect(info.reconnect!.coveredByPaste).toBe(false);
+          expect(info.reconnect!.pastePanelExists).toBe(false);
           expect(info.reconnect!.display).not.toBe("none");
           expect(info.reconnect!.pointerEvents).toBe("none");
           expect(info.reconnect!.barHeight).toBeLessThanOrEqual(56);
         },
         { timeout: 5_000 },
       );
-      // Also verify the ended state surfaces visibly and clear of the open Paste panel at 390px.
+      // Also verify the ended state surfaces visibly at 390px while #bar stays single-row.
       const mobileEnded = (await viewerChrome.evaluate(
         viewerPage.handle,
         `(() => {
           const prevState = document.body.dataset.wsState;
           const st = document.getElementById("state");
-          const paste = document.getElementById("paste-panel");
           const prevText = st.textContent;
           document.body.dataset.wsState = "ended";
           st.textContent = "Live view ended";
           const sr = st.getBoundingClientRect();
-          const pr = paste.getBoundingClientRect();
-          const hit = document.elementFromPoint(sr.left + sr.width / 2, sr.top + sr.height / 2);
           const barHeight = document.getElementById("bar").getBoundingClientRect().height;
           const out = {
             text: st.textContent,
             width: sr.width,
             height: sr.height,
-            stateBottom: sr.bottom,
-            pasteVisible: !paste.hidden,
-            pasteTop: pr.top,
-            coveredByPaste: hit !== null && paste.contains(hit),
             barHeight
           };
           document.body.dataset.wsState = prevState;
           st.textContent = prevText;
-          document.getElementById("paste-close").click();
           return out;
         })()`,
       )) as {
         text: string;
         width: number;
         height: number;
-        stateBottom: number;
-        pasteVisible: boolean;
-        pasteTop: number;
-        coveredByPaste: boolean;
         barHeight: number;
       };
       expect(mobileEnded.text).toBe("Live view ended");
       expect(mobileEnded.width).toBeGreaterThan(40);
       expect(mobileEnded.height).toBeGreaterThan(16);
-      expect(mobileEnded.pasteVisible).toBe(true);
-      expect(mobileEnded.stateBottom).toBeLessThanOrEqual(mobileEnded.pasteTop);
-      expect(mobileEnded.coveredByPaste).toBe(false);
       expect(mobileEnded.barHeight).toBeLessThanOrEqual(56);
       await viewerChrome.client.send(
         "Emulation.clearDeviceMetricsOverride",
@@ -1118,13 +1871,15 @@ describe.runIf(CHROME_BINARY !== null)(
       );
       expect(provider.getControlState()).toBe("human");
 
-      // Send input after auto-reconnect to prove live input works again!
+      // Send input after auto-reconnect via direct clipboard paste to prove live input works again!
       await viewerChrome.evaluate(
         viewerPage.handle,
         `(() => {
+          Object.defineProperty(navigator, "clipboard", {
+            configurable: true,
+            value: { readText: async () => "-OK" },
+          });
           document.getElementById("paste-toggle").click();
-          document.getElementById("paste-input").value = "-OK";
-          document.getElementById("paste-send").click();
         })()`,
       );
       await vi.waitFor(

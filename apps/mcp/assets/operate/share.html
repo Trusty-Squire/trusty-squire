@@ -251,42 +251,6 @@
       #handback[hidden] {
         display: none;
       }
-      #paste-panel {
-        position: fixed;
-        top: 60px;
-        right: 14px;
-        width: min(440px, calc(100vw - 28px));
-        z-index: 30;
-        display: flex;
-        align-items: center;
-        gap: 6px;
-        padding: 10px 12px;
-        background: var(--ls-chrome);
-        border: 1px solid var(--ls-border-strong);
-        border-radius: 12px;
-        box-shadow: 0 16px 40px rgba(0, 0, 0, 0.52);
-      }
-      #paste-panel[hidden] {
-        display: none;
-      }
-      #paste-input {
-        flex: 1;
-        min-width: 0;
-        padding: 7px 10px;
-        border-radius: 7px;
-        border: 1px solid var(--ls-border-strong);
-        background: var(--ls-stage);
-        color: var(--ls-ink);
-        font: inherit;
-        font-size: 13px;
-      }
-      #paste-input::placeholder {
-        color: var(--ls-ink-3);
-      }
-      #paste-input:focus {
-        outline: none;
-        border-color: rgba(255, 255, 255, 0.34);
-      }
       #screen {
         flex: 1;
         min-height: 0;
@@ -540,7 +504,8 @@
           border: 0;
         }
         body[data-ws-state="reconnecting"] #state,
-        body[data-ws-state="ended"] #state {
+        body[data-ws-state="ended"] #state,
+        body[data-status-notice="1"] #state {
           position: fixed;
           top: 56px;
           left: 50%;
@@ -573,8 +538,7 @@
         }
         body[data-ws-state="reconnecting"] #render-notice,
         body[data-ws-state="ended"] #render-notice,
-        body[data-ws-state="reconnecting"] #paste-panel,
-        body[data-ws-state="ended"] #paste-panel {
+        body[data-status-notice="1"] #render-notice {
           top: 96px;
         }
         #handback {
@@ -635,12 +599,6 @@
           width: 100%;
           height: auto;
           align-self: flex-start;
-        }
-        #paste-panel {
-          top: 56px;
-          left: 12px;
-          right: 12px;
-          width: auto;
         }
         #render-notice {
           top: 56px;
@@ -784,18 +742,6 @@
         </button>
       </div>
     </header>
-    <div id="paste-panel" hidden>
-      <input
-        id="paste-input"
-        type="password"
-        autocomplete="off"
-        autocapitalize="off"
-        spellcheck="false"
-        placeholder="Paste password or 2FA code here, then press Send"
-      />
-      <button id="paste-send" type="button" class="btn-primary">Send</button>
-      <button id="paste-close" type="button">Close</button>
-    </div>
     <div id="render-notice" class="banner" role="alert" hidden>
       <span id="render-notice-text"></span>
     </div>
@@ -907,10 +853,6 @@
       const keyboard = document.getElementById("keyboard");
       const handbackBtn = document.getElementById("handback");
       const pasteToggle = document.getElementById("paste-toggle");
-      const pastePanel = document.getElementById("paste-panel");
-      const pasteInput = document.getElementById("paste-input");
-      const pasteSend = document.getElementById("paste-send");
-      const pasteClose = document.getElementById("paste-close");
       const context = canvas.getContext("2d");
       const endpoint = new URL("stream", location.href);
       endpoint.protocol = location.protocol === "https:" ? "wss:" : "ws:";
@@ -1139,6 +1081,36 @@
       let measuredViewport = null;
       let viewportId = 0;
       let historyState = {};
+      let lastVerifiedUrl = "";
+      let currentDocumentId = "";
+      let navigationEpoch = 0;
+      let statusNoticeTimer = null;
+      function clearStatusNotice() {
+        if (statusNoticeTimer !== null) {
+          clearTimeout(statusNoticeTimer);
+          statusNoticeTimer = null;
+        }
+        delete document.body.dataset.statusNotice;
+      }
+      function controlStatusText() {
+        return human ? "You are controlling the browser" : "Watching — touch to take control";
+      }
+      function showStatusNotice(message) {
+        clearStatusNotice();
+        state.textContent = message;
+        document.body.dataset.statusNotice = "1";
+        statusNoticeTimer = setTimeout(() => {
+          statusNoticeTimer = null;
+          delete document.body.dataset.statusNotice;
+          if (document.body.dataset.wsState === "live") {
+            state.textContent = controlStatusText();
+          }
+        }, 3500);
+      }
+      function clearCanvasGesture() {
+        if (canvasGesture?.moveRafId != null) cancelAnimationFrame(canvasGesture.moveRafId);
+        canvasGesture = null;
+      }
       function updateNavigation() {
         for (const button of navigation.querySelectorAll("button")) {
           button.disabled =
@@ -1168,7 +1140,7 @@
       function resizeStage() {
         if (window.scrollX || window.scrollY) window.scrollTo(0, 0);
         const height = Math.round(viewport?.height ?? window.innerHeight);
-        const typing = document.activeElement === keyboard || document.activeElement === pasteInput;
+        const typing = document.activeElement === keyboard;
         if (!keyboardOpen && layoutWidth !== window.innerWidth) {
           layoutWidth = window.innerWidth;
           fullHeight = window.innerHeight;
@@ -1232,9 +1204,13 @@
       viewport?.addEventListener("scroll", resizeStage);
       window.addEventListener("resize", resizeStage);
       resizeStage();
-      function sendText(value) {
+      function sendText(value, documentId) {
         for (let offset = 0; offset < value.length; offset += 500)
-          send({ type: "text", text: value.slice(offset, offset + 500) });
+          send({
+            type: "text",
+            text: value.slice(offset, offset + 500),
+            ...(documentId ? { documentId } : {}),
+          });
       }
       function paint(frame) {
         if (human && frame.viewportId !== viewportId) return;
@@ -1283,6 +1259,7 @@
       function setWsState(nextState) {
         document.body.dataset.wsState = nextState;
         if (nextState !== "live") {
+          clearStatusNotice();
           human = false;
           updateNavigation();
           updateCanvasFraming();
@@ -1531,10 +1508,32 @@
             const verifiedOrigin =
               typeof message.origin === "string" && message.origin ? message.origin : "";
             const verifiedUrl = typeof message.url === "string" ? message.url : "";
+            const docId = typeof message.documentId === "string" ? message.documentId : "";
             originBar.textContent = verifiedOrigin || verifiedUrl || "about:blank";
             originBar.title = verifiedUrl || verifiedOrigin;
+            const urlChanged = Boolean(verifiedUrl && lastVerifiedUrl && verifiedUrl !== lastVerifiedUrl);
+            const docChanged = Boolean(docId && currentDocumentId && docId !== currentDocumentId);
+            if (urlChanged || docChanged) {
+              navigationEpoch++;
+            }
+            if (urlChanged && document.activeElement === keyboard) {
+              keyboard.blur();
+            }
+            if (verifiedUrl) lastVerifiedUrl = verifiedUrl;
+            if (docId) currentDocumentId = docId;
+          }
+          if (message.type === "input_rejected") {
+            if (message.inputType === "touch" || message.inputType === "pointer") {
+              clearCanvasGesture();
+            }
+            showStatusNotice(
+              typeof message.message === "string" && message.message
+                ? message.message
+                : "Input busy — please try again.",
+            );
           }
           if (message.type === "control") {
+            clearStatusNotice();
             human = message.state === "human" && handoffPending.hidden;
             if (human && !viewerControlsViewport) clearFrame();
             viewerControlsViewport = human;
@@ -1542,13 +1541,11 @@
             updateCanvasFraming();
             clearTimeout(resizeTimer);
             sendViewport();
-            state.textContent =
-              message.state === "human"
-                ? "You are controlling the browser"
-                : "Watching — touch to take control";
+            state.textContent = controlStatusText();
             handbackBtn.hidden = message.state !== "human";
           }
           if (message.type === "handoff_pending") {
+            navigationEpoch++;
             human = false;
             viewerControlsViewport = false;
             updateNavigation();
@@ -1568,10 +1565,12 @@
         };
         ws.onclose = (event) => {
           if (socket !== ws) return;
+          navigationEpoch++;
+          currentDocumentId = "";
           frameEpoch++;
           nextFrame = null;
           paintedFrame = null;
-          canvasGesture = null;
+          clearCanvasGesture();
           updateCanvasFraming();
           if (event.code === 1000 || event.code === 4000) {
             permanentEnd = true;
@@ -1624,12 +1623,39 @@
         if (human && paintedFrame?.viewportId !== viewportId) return;
         return paintedFrame?.frameRevision;
       }
+      const TAP_SLOP_PX = 8;
+      function flushCanvasMove(gesture) {
+        if (!gesture) return;
+        if (gesture.moveRafId !== null) {
+          cancelAnimationFrame(gesture.moveRafId);
+          gesture.moveRafId = null;
+        }
+        const move = gesture.pendingMove;
+        gesture.pendingMove = null;
+        if (!move || canvasGesture !== gesture) return;
+        if (paintedRevision() !== gesture.frameRevision) return;
+        send({
+          type: gesture.touch ? "touch" : "pointer",
+          phase: "move",
+          frameRevision: gesture.frameRevision,
+          ...move,
+        });
+      }
       canvas.addEventListener("pointerdown", (event) => {
         event.preventDefault();
         const frameRevision = paintedRevision();
         if (frameRevision === undefined || canvasGesture !== null) return;
         const touch = event.pointerType === "touch";
-        canvasGesture = { pointerId: event.pointerId, frameRevision, touch };
+        canvasGesture = {
+          pointerId: event.pointerId,
+          frameRevision,
+          touch,
+          startX: event.clientX,
+          startY: event.clientY,
+          dragging: !touch,
+          pendingMove: null,
+          moveRafId: null,
+        };
         try {
           canvas.setPointerCapture(event.pointerId);
         } catch {
@@ -1646,27 +1672,54 @@
       });
       canvas.addEventListener("pointermove", (event) => {
         if (!event.buttons || canvasGesture?.pointerId !== event.pointerId) return;
-        const { touch, frameRevision } = canvasGesture;
-        if (paintedRevision() !== frameRevision) return;
-        send({
-          type: touch ? "touch" : "pointer",
-          phase: "move",
-          frameRevision,
-          ...point(event),
-        });
+        const gesture = canvasGesture;
+        if (paintedRevision() !== gesture.frameRevision) return;
+        if (
+          gesture.touch &&
+          !gesture.dragging &&
+          Math.hypot(event.clientX - gesture.startX, event.clientY - gesture.startY) <= TAP_SLOP_PX
+        ) {
+          return;
+        }
+        gesture.dragging = true;
+        gesture.pendingMove = point(event);
+        if (gesture.moveRafId === null) {
+          gesture.moveRafId = requestAnimationFrame(() => flushCanvasMove(gesture));
+        }
       });
       function endCanvasGesture(event) {
         if (canvasGesture?.pointerId !== event.pointerId) return;
-        const { touch, frameRevision } = canvasGesture;
+        const gesture = canvasGesture;
+        if (gesture.moveRafId !== null) {
+          cancelAnimationFrame(gesture.moveRafId);
+          gesture.moveRafId = null;
+        }
+        const revisionCurrent = paintedRevision() === gesture.frameRevision;
+        if (revisionCurrent && gesture.dragging && gesture.pendingMove !== null) {
+          const move = gesture.pendingMove;
+          gesture.pendingMove = null;
+          send({
+            type: gesture.touch ? "touch" : "pointer",
+            phase: "move",
+            frameRevision: gesture.frameRevision,
+            ...move,
+          });
+        } else {
+          gesture.pendingMove = null;
+        }
         canvasGesture = null;
-        if (event.type !== "pointerup" || paintedRevision() !== frameRevision) {
-          send({ type: touch ? "touch" : "pointer", phase: "cancel", frameRevision });
+        if (event.type !== "pointerup" || !revisionCurrent) {
+          send({
+            type: gesture.touch ? "touch" : "pointer",
+            phase: "cancel",
+            frameRevision: gesture.frameRevision,
+          });
           return;
         }
         send({
-          type: touch ? "touch" : "pointer",
-          phase: touch ? "end" : "up",
-          frameRevision,
+          type: gesture.touch ? "touch" : "pointer",
+          phase: gesture.touch ? "end" : "up",
+          frameRevision: gesture.frameRevision,
           button: ["left", "middle", "right"][event.button] || "left",
           ...point(event),
         });
@@ -1737,33 +1790,47 @@
         state.textContent = "Returned control to agent";
         handbackBtn.hidden = true;
       };
-      pasteToggle.onclick = () => {
-        pastePanel.hidden = !pastePanel.hidden;
-        if (!pastePanel.hidden) {
-          pasteInput.value = "";
-          pasteInput.focus();
+      pasteToggle.addEventListener("mousedown", (event) => event.preventDefault());
+      pasteToggle.onclick = async () => {
+        if (typeof navigator.clipboard?.readText !== "function") {
+          showStatusNotice("Clipboard unavailable — use your keyboard paste");
+          return;
+        }
+        const startSocket = socket;
+        const startUrl = lastVerifiedUrl;
+        const startDocumentId = currentDocumentId;
+        const startEpoch = navigationEpoch;
+        if (!startSocket || startSocket.readyState !== WebSocket.OPEN || !startDocumentId) {
+          showStatusNotice("Live view connecting — try Paste again in a moment");
+          return;
+        }
+        try {
+          const text = await navigator.clipboard.readText();
+          if (
+            !text ||
+            permanentEnd ||
+            !handoffPending.hidden ||
+            socket !== startSocket ||
+            socket.readyState !== WebSocket.OPEN ||
+            navigationEpoch !== startEpoch ||
+            lastVerifiedUrl !== startUrl ||
+            currentDocumentId !== startDocumentId
+          ) {
+            return;
+          }
+          sendText(text, startDocumentId);
+        } catch {
+          if (
+            socket === startSocket &&
+            navigationEpoch === startEpoch &&
+            lastVerifiedUrl === startUrl &&
+            currentDocumentId === startDocumentId &&
+            document.body.dataset.wsState === "live"
+          ) {
+            showStatusNotice("Clipboard unavailable — use your keyboard paste");
+          }
         }
       };
-      pasteSend.onclick = () => {
-        if (pasteInput.value) sendText(pasteInput.value);
-        pasteInput.value = "";
-        pastePanel.hidden = true;
-        canvas.focus();
-      };
-      pasteClose.onclick = () => {
-        pasteInput.value = "";
-        pastePanel.hidden = true;
-        canvas.focus();
-      };
-      pasteInput.addEventListener("keydown", (event) => {
-        if (event.key === "Enter") {
-          event.preventDefault();
-          pasteSend.click();
-        } else if (event.key === "Escape") {
-          event.preventDefault();
-          pasteClose.click();
-        }
-      });
       keyboard.addEventListener("input", () => {
         if (keyboard.value) sendText(keyboard.value);
         keyboard.value = "";

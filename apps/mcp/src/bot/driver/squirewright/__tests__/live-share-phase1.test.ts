@@ -130,6 +130,11 @@ function createFakeDriver(
         fn({ data, sessionId, metadata: { deviceWidth: 1280, deviceHeight: 720, timestamp } }, sid);
       }
     },
+    emitCdpEvent: (name: string, params: Record<string, unknown>, sid?: string) => {
+      for (const fn of cdpEvents.get(name) ?? []) {
+        fn(params, sid);
+      }
+    },
     emitLifecycle: (event: SquirewrightPageLifecycleEvent) => {
       if (event.kind === "created" || event.kind === "navigated") {
         pageUrls.set(event.pageId, { url: event.url, origin: event.origin });
@@ -461,10 +466,12 @@ describe("Model B Phase 1 — Live share security, popup adoption, cookie journa
       viewer.ws.close();
     });
     expect(viewer.res.headers.get("set-cookie")).toContain("HttpOnly; SameSite=Strict");
-    // share.html includes verified origin bar, handback button, paste panel, and exempts Cmd/Ctrl+C/X/V.
+    // share.html includes verified origin bar, handback button, direct paste toggle (no #paste-panel), and exempts Cmd/Ctrl+C/X/V.
     expect(viewer.html).toContain('id="origin-bar"');
     expect(viewer.html).toContain('id="handback"');
-    expect(viewer.html).toContain('id="paste-panel"');
+    expect(viewer.html).not.toContain('id="paste-panel"');
+    expect(viewer.html).not.toContain('id="paste-input"');
+    expect(viewer.html).toContain("navigator.clipboard?.readText");
     expect(viewer.html).toContain('["c", "v", "x"].includes(event.key.toLowerCase())');
     expect(viewer.html).toContain('data-handoff-base="https://trustysquire.ai"');
     expect(viewer.html).toContain('data-ws-state="connecting"');
@@ -2505,5 +2512,289 @@ describe("Model B Phase 1 — Live share security, popup adoption, cookie journa
       method: "POST",
     });
     expect(preReserveRedeem.status).toBe(410);
+  });
+
+  it("liveshare-touch-slowscroll-1: coalesces burst touch and pointer moves in server input queue without delaying end", async () => {
+    const fake = createFakeDriver();
+    const gateway = new ShareGateway({ env: { TRUSTY_SQUIRE_SHARE_LOCAL_ONLY: "1" } });
+    cleanups.push(() => gateway.close());
+    const provider = createSquirewrightLiveShareProvider(fake.driver, { gateway });
+    cleanups.push(async () => {
+      await provider.stopShare();
+    });
+    const share = await provider.startShare({
+      mode: "takeover",
+      handle: {
+        contextId: asOpaqueContextId("ctx-coalesce"),
+        pageId: asOpaquePageId("page-coalesce"),
+        docGen: asDocumentGeneration(1),
+      },
+    });
+    const viewer = await openViewer(share.url, "w=390&h=750&dpr=3&m=1&kb=0&frameInput=1");
+    cleanups.push(() => viewer.ws.close());
+
+    expect(viewer.html).toContain('id="paste-toggle"');
+    expect(viewer.html).not.toContain('id="paste-panel"');
+    expect(viewer.html).not.toContain('id="paste-input"');
+    expect(viewer.html).not.toContain("Paste password or 2FA code here");
+
+    const initial = await viewer.waitFor((m) => m.type === "frame");
+    const frameRevision = initial.frameRevision as number;
+
+    const sendRaw = fake.driver.client.send.bind(fake.driver.client);
+    const slowDelayMs = 25;
+    vi.spyOn(fake.driver.client, "send").mockImplementation(async (method, params, opts) => {
+      if (method === "Input.dispatchTouchEvent" || method === "Input.dispatchMouseEvent") {
+        await new Promise((r) => setTimeout(r, slowDelayMs));
+      }
+      return sendRaw(method, params, opts);
+    });
+
+    const sendMsg = (msg: Record<string, unknown>) => viewer.ws.send(JSON.stringify(msg));
+
+    // Burst 50 touch moves + touchEnd while CDP dispatch has realistic 25ms latency.
+    const swipeStartedAt = Date.now();
+    sendMsg({ type: "touch", phase: "start", frameRevision, x: 0.5, y: 0.8 });
+    for (let i = 1; i <= 50; i++) {
+      sendMsg({
+        type: "touch",
+        phase: "move",
+        frameRevision,
+        x: 0.5,
+        y: Number((0.8 - i * 0.01).toFixed(4)),
+      });
+    }
+    sendMsg({ type: "touch", phase: "end", frameRevision, x: 0.5, y: 0.3 });
+
+    await vi.waitFor(
+      () => {
+        expect(
+          fake.sentCdp.some(
+            (c) => c.method === "Input.dispatchTouchEvent" && c.params?.type === "touchEnd",
+          ),
+        ).toBe(true);
+      },
+      { timeout: 3_000 },
+    );
+    const swipeElapsedMs = Date.now() - swipeStartedAt;
+    const touchEvents = fake.sentCdp.filter((c) => c.method === "Input.dispatchTouchEvent");
+    const touchMoves = touchEvents.filter((c) => c.params?.type === "touchMove");
+    expect(touchMoves.length).toBeLessThanOrEqual(2);
+    expect(touchMoves.length).toBeGreaterThanOrEqual(1);
+    const lastTouchMove = touchMoves[touchMoves.length - 1]!.params as {
+      touchPoints: Array<{ x: number; y: number }>;
+    };
+    expect(lastTouchMove.touchPoints[0]!.y).toBeCloseTo(0.3 * 750, 1);
+    expect(touchEvents[touchEvents.length - 1]!.params?.type).toBe("touchEnd");
+    expect(swipeElapsedMs).toBeLessThan(400);
+
+    // Burst 30 desktop pointer moves + pointerup: intermediate moves coalesce to latest point.
+    fake.sentCdp.length = 0;
+    const dragStartedAt = Date.now();
+    sendMsg({ type: "pointer", phase: "down", button: "left", frameRevision, x: 0.2, y: 0.2 });
+    for (let i = 1; i <= 30; i++) {
+      sendMsg({
+        type: "pointer",
+        phase: "move",
+        frameRevision,
+        x: Number((0.2 + i * 0.01).toFixed(4)),
+        y: 0.2,
+      });
+    }
+    sendMsg({ type: "pointer", phase: "up", button: "left", frameRevision, x: 0.5, y: 0.2 });
+
+    await vi.waitFor(
+      () => {
+        expect(
+          fake.sentCdp.some(
+            (c) => c.method === "Input.dispatchMouseEvent" && c.params?.type === "mouseReleased",
+          ),
+        ).toBe(true);
+      },
+      { timeout: 3_000 },
+    );
+    const dragElapsedMs = Date.now() - dragStartedAt;
+    const mouseEvents = fake.sentCdp.filter((c) => c.method === "Input.dispatchMouseEvent");
+    const mouseMoves = mouseEvents.filter((c) => c.params?.type === "mouseMoved");
+    expect(mouseMoves.length).toBeLessThanOrEqual(2);
+    expect(mouseMoves.length).toBeGreaterThanOrEqual(1);
+    expect(mouseMoves[mouseMoves.length - 1]!.params?.x).toBeCloseTo(0.5 * 390, 1);
+    expect(mouseEvents[mouseEvents.length - 1]!.params?.type).toBe("mouseReleased");
+    expect(dragElapsedMs).toBeLessThan(400);
+  });
+
+  it("preserves queued input order, touch release, and handback under queue saturation and coalesces superseded viewport work", async () => {
+    const fake = createFakeDriver();
+    const gateway = new ShareGateway({ env: { TRUSTY_SQUIRE_SHARE_LOCAL_ONLY: "1" } });
+    cleanups.push(() => gateway.close());
+    const provider = createSquirewrightLiveShareProvider(fake.driver, { gateway });
+    cleanups.push(async () => {
+      await provider.stopShare();
+    });
+    const share = await provider.startShare({
+      mode: "takeover",
+      handle: {
+        contextId: asOpaqueContextId("ctx-sat"),
+        pageId: asOpaquePageId("page-sat"),
+        docGen: asDocumentGeneration(1),
+      },
+    });
+    const viewer = await openViewer(share.url, "w=390&h=750&dpr=3&m=1&kb=0&frameInput=1");
+    cleanups.push(() => viewer.ws.close());
+    const initial = await viewer.waitFor((m) => m.type === "frame");
+    const frameRevision = initial.frameRevision as number;
+
+    const sendRaw = fake.driver.client.send.bind(fake.driver.client);
+    let releaseFirstTouch!: () => void;
+    let firstTouchHeld = false;
+    const firstTouchGate = new Promise<void>((resolve) => {
+      releaseFirstTouch = resolve;
+    });
+    let setMetricsCalls = 0;
+    vi.spyOn(fake.driver.client, "send").mockImplementation(async (method, params, opts) => {
+      if (method === "Input.dispatchTouchEvent" && params?.type === "touchStart" && !firstTouchHeld) {
+        firstTouchHeld = true;
+        await firstTouchGate;
+      }
+      if (method === "Emulation.setDeviceMetricsOverride") {
+        setMetricsCalls++;
+      }
+      return sendRaw(method, params, opts);
+    });
+
+    const sendMsg = (msg: Record<string, unknown>) => viewer.ws.send(JSON.stringify(msg));
+
+    // Hold touchStart in flight while flooding 265 ordered keys (exceeds 256 cap),
+    // followed by a touch release and handback.
+    sendMsg({ type: "touch", phase: "start", frameRevision, x: 0.5, y: 0.5 });
+    await vi.waitFor(() => expect(firstTouchHeld).toBe(true));
+
+    for (let i = 0; i < 265; i++) {
+      const ch = i === 0 ? "A" : i === 255 ? "Z" : i >= 256 ? "!" : "x";
+      sendMsg({ type: "text", text: ch });
+    }
+    for (let i = 0; i < 20; i++) {
+      sendMsg({ type: `unknown_client_type_${i}` });
+    }
+    sendMsg({ type: "touch", phase: "end", frameRevision, x: 0.5, y: 0.5 });
+    sendMsg({ type: "handback" });
+
+    // Ensure every WS frame has reached the server before releasing the in-flight touchStart.
+    await new Promise<void>((resolve) => {
+      viewer.ws.once("pong", () => resolve());
+      viewer.ws.ping();
+    });
+
+    releaseFirstTouch();
+
+    await vi.waitFor(() => expect(provider.getControlState()).toBe("agent"), { timeout: 3_000 });
+
+    const keyDowns = fake.sentCdp
+      .filter((c) => c.method === "Input.dispatchKeyEvent" && c.params?.type === "keyDown")
+      .map((c) => String(c.params?.key ?? ""));
+    // First 256 discrete text chunks execute in exact order with zero silent eviction; excess drops at ingress.
+    expect(keyDowns).toHaveLength(256);
+    expect(keyDowns[0]).toBe("A");
+    expect(keyDowns[255]).toBe("Z");
+    expect(keyDowns).not.toContain("!");
+
+    // Sender is explicitly notified when excess text is rejected due to queue saturation,
+    // and repeated unknown input types normalize to a single bounded "other" notice per period.
+    const rejectedNotices = viewer.messages.filter((m) => m.type === "input_rejected");
+    expect(rejectedNotices).toHaveLength(2);
+    expect(rejectedNotices).toContainEqual(
+      expect.objectContaining({
+        type: "input_rejected",
+        reason: "queue_full",
+        inputType: "text",
+        message: expect.any(String),
+      }),
+    );
+    expect(rejectedNotices).toContainEqual(
+      expect.objectContaining({
+        type: "input_rejected",
+        reason: "queue_full",
+        inputType: "other",
+        message: expect.any(String),
+      }),
+    );
+
+    // Touch release executes after the queued text chunks and before handback clears control.
+    const touchTypes = fake.sentCdp
+      .filter((c) => c.method === "Input.dispatchTouchEvent")
+      .map((c) => c.params?.type);
+    expect(touchTypes).toEqual(["touchStart", "touchEnd"]);
+    let lastKeyIdx = -1;
+    for (let i = fake.sentCdp.length - 1; i >= 0; i--) {
+      const c = fake.sentCdp[i]!;
+      if (c.method === "Input.dispatchKeyEvent" && c.params?.key === "Z") {
+        lastKeyIdx = i;
+        break;
+      }
+    }
+    const touchEndIdx = fake.sentCdp.findIndex(
+      (c) => c.method === "Input.dispatchTouchEvent" && c.params?.type === "touchEnd",
+    );
+    const clearViewportIdx = fake.sentCdp.findIndex(
+      (c) => c.method === "Emulation.clearDeviceMetricsOverride",
+    );
+    expect(touchEndIdx).toBeGreaterThan(lastKeyIdx);
+    expect(clearViewportIdx).toBeGreaterThan(touchEndIdx);
+
+    // Re-claim human control, verify rapid superseded viewport requests coalesce to the latest
+    // height, and verify documentId validation rejects stale-document text after same-URL reload.
+    const viewer2 = await connectViewer(viewer.streamUrl, viewer.cookieHeader, viewer.origin);
+    cleanups.push(() => viewer2.ws.close());
+    const v2Nav1 = await viewer2.waitFor(
+      (m) => m.type === "navigation" && typeof m.documentId === "string",
+    );
+    const oldDocId = String(v2Nav1.documentId);
+    const v2Frame = await viewer2.waitFor((m) => m.type === "frame");
+    const v2Rev = v2Frame.frameRevision as number;
+    viewer2.ws.send(
+      JSON.stringify({ type: "pointer", phase: "down", frameRevision: v2Rev, x: 0.5, y: 0.5, button: "left" }),
+    );
+    viewer2.ws.send(
+      JSON.stringify({ type: "pointer", phase: "up", frameRevision: v2Rev, x: 0.5, y: 0.5, button: "left" }),
+    );
+    await vi.waitFor(() => expect(provider.getControlState()).toBe("human"));
+
+    setMetricsCalls = 0;
+    for (let h = 600; h < 612; h++) {
+      viewer2.ws.send(
+        JSON.stringify({
+          type: "viewport",
+          width: 390,
+          height: h,
+          deviceScaleFactor: 3,
+          mobile: true,
+          keyboardOpen: false,
+          viewportId: h,
+        }),
+      );
+    }
+    await viewer2.waitFor((m) => m.type === "frame" && m.viewportId === 611);
+    expect(setMetricsCalls).toBeLessThanOrEqual(2);
+
+    // Simulate a same-URL reload (`Page.frameNavigated` on the same URL): documentId advances.
+    fake.emitCdpEvent(
+      "Page.frameNavigated",
+      { frame: { id: "main-frame", url: "https://app.example/login" }, type: "Navigation" },
+      "cdp-main",
+    );
+    const v2Nav2 = await viewer2.waitFor(
+      (m) => m.type === "navigation" && typeof m.documentId === "string" && m.documentId !== oldDocId,
+    );
+    const newDocId = String(v2Nav2.documentId);
+
+    fake.sentCdp.length = 0;
+    viewer2.ws.send(JSON.stringify({ type: "text", text: "STALE", documentId: oldDocId }));
+    viewer2.ws.send(JSON.stringify({ type: "text", text: "OK", documentId: newDocId }));
+    await vi.waitFor(() => {
+      const dispatched = fake.sentCdp
+        .filter((c) => c.method === "Input.dispatchKeyEvent" && c.params?.type === "keyDown")
+        .map((c) => String(c.params?.key ?? ""));
+      expect(dispatched).toEqual(["O", "K"]);
+    });
   });
 });

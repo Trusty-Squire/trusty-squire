@@ -45,6 +45,7 @@ export type { SquirewrightShareTunnel, SquirewrightShareTunnelFactory };
 const SHARE_LIFETIME_MS = 10 * 60_000;
 const DEFAULT_DISCONNECT_GRACE_MS = 90_000;
 const MAX_INPUT_BYTES = 4_096;
+const MAX_PENDING_INPUT_QUEUE = 256;
 const MAX_DIALOG_INPUT_BYTES = 20_000;
 const MAX_UPLOAD_FILES = 5;
 const MAX_UPLOAD_FILE_BYTES = 5 * 1024 * 1024;
@@ -711,6 +712,8 @@ export function createSquirewrightLiveShareProvider(
           }>("Page.getNavigationHistory", undefined, { sessionId, timeoutMs: 2_000 })
           .catch(() => null);
 
+      const currentDocumentId = (): string => `${streamGeneration}:${documentGeneration}`;
+
       const buildNavigationPayload = (
         history?: Awaited<ReturnType<typeof getHistory>>,
       ): Record<string, unknown> => {
@@ -723,6 +726,7 @@ export function createSquirewrightLiveShareProvider(
           canGoForward: !!history?.entries && history.currentIndex + 1 < history.entries.length,
           url: driver.maskOutput(url),
           origin: driver.maskOutput(origin),
+          documentId: currentDocumentId(),
         };
       };
 
@@ -1064,7 +1068,10 @@ export function createSquirewrightLiveShareProvider(
         triggerHandbackOnce(current);
       };
 
-      const scrollFocusedInputIntoView = async (sessionId: string, force = true) => {
+      const scrollFocusedInputIntoView = async (
+        sessionId: string,
+        mode: "force" | "recheck" | "watch" = "force",
+      ) => {
         const pageId = getActivePageId();
         const streamRevision = streamGeneration;
         const viewportRevision = viewportGeneration;
@@ -1079,13 +1086,18 @@ export function createSquirewrightLiveShareProvider(
           viewportRevision === viewportGeneration &&
           documentRevision === documentGeneration &&
           sessionId === getActiveCdpSessionId();
-        const expression = `(() => {
-          // Check focus and layout after native click and input handlers run.
+        type VisibleBounds = { left: number; top: number; right: number; bottom: number };
+        const buildExpression = (ancestorBounds: VisibleBounds | null) => {
+          const forceRecenter = mode === "force";
+          const recheckVisibility = mode === "recheck";
+          const boundsLiteral = ancestorBounds === null ? "null" : JSON.stringify(ancestorBounds);
+          return `(() => {
+          // Check focus and layout after native focus and input handlers run.
           let watch = globalThis.squireShareFocus;
           if (!watch) {
             watch = globalThis.squireShareFocus = { field: null, dirty: true };
             const markDirty = () => { watch.dirty = true; };
-            for (const event of ["focusin", "click", "input"]) {
+            for (const event of ["focusin", "input"]) {
               document.addEventListener(event, markDirty, { capture: true, passive: true });
             }
             if (document.readyState !== "complete") {
@@ -1097,16 +1109,60 @@ export function createSquirewrightLiveShareProvider(
           const changed = field !== watch.field || watch.dirty;
           watch.field = field;
           watch.dirty = false;
-          if (field?.matches("iframe,frame")) return "frame";
-          if ((${force} || changed) &&
+          const ancestorBounds = ${boundsLiteral};
+          const effLeft = Math.max(0, ancestorBounds ? ancestorBounds.left : 0);
+          const effTop = Math.max(0, ancestorBounds ? ancestorBounds.top : 0);
+          const effRight = Math.min(
+            window.innerWidth,
+            ancestorBounds ? ancestorBounds.right : window.innerWidth,
+          );
+          const effBottom = Math.min(
+            window.innerHeight,
+            ancestorBounds ? ancestorBounds.bottom : window.innerHeight,
+          );
+          if (field?.matches("iframe,frame")) {
+            const r = field.getBoundingClientRect();
+            const cs = getComputedStyle(field);
+            const contentLeft = r.left + (parseFloat(cs.borderLeftWidth) || 0) + (parseFloat(cs.paddingLeft) || 0);
+            const contentTop = r.top + (parseFloat(cs.borderTopWidth) || 0) + (parseFloat(cs.paddingTop) || 0);
+            const contentRight = r.right - (parseFloat(cs.borderRightWidth) || 0) - (parseFloat(cs.paddingRight) || 0);
+            const contentBottom = r.bottom - (parseFloat(cs.borderBottomWidth) || 0) - (parseFloat(cs.paddingBottom) || 0);
+            return {
+              frame: true,
+              left: Math.max(contentLeft, effLeft) - contentLeft,
+              top: Math.max(contentTop, effTop) - contentTop,
+              right: Math.min(contentRight, effRight) - contentLeft,
+              bottom: Math.min(contentBottom, effBottom) - contentTop,
+            };
+          }
+          if ((${forceRecenter} || ${recheckVisibility} || changed) &&
               (field?.matches("input,textarea,[role=textbox]") || field?.isContentEditable)) {
             const before = field.getBoundingClientRect();
+            const clipped =
+              effRight <= effLeft ||
+              effBottom <= effTop ||
+              before.top < effTop ||
+              before.bottom > effBottom ||
+              before.left < effLeft ||
+              before.right > effRight;
+            if (!${forceRecenter} && !clipped) return "visible";
             field.scrollIntoView({block:"center", inline:"nearest", behavior:"instant"});
             const after = field.getBoundingClientRect();
             // A child field can also scroll an ancestor outside its own viewport.
             return window !== window.top || before.top !== after.top || before.left !== after.left;
           }
+          return false;
         })()`;
+        };
+        const parseFrameBounds = (value: unknown): VisibleBounds | null =>
+          isRecord(value) &&
+          value.frame === true &&
+          typeof value.left === "number" &&
+          typeof value.top === "number" &&
+          typeof value.right === "number" &&
+          typeof value.bottom === "number"
+            ? { left: value.left, top: value.top, right: value.right, bottom: value.bottom }
+            : null;
         if (!valid()) return false;
         try {
           const page = (await driver.listPages()).find((p) => p.handle.pageId === pageId);
@@ -1114,20 +1170,72 @@ export function createSquirewrightLiveShareProvider(
           const frames = await driver.listFrames(page.handle);
           const main = frames.find((frame) => frame.isMainFrame);
           if (!main || !valid()) return false;
-          const focus = await driver.probeFrameIsolatedWorld(page.handle, main.frameId, expression);
-          if (focus !== "frame") return valid() && focus === true;
-          // Resolve each child through the driver so cross-process frames use their own CDP session.
-          for (const frame of frames) {
-            if (!valid()) return false;
-            if (frame.isMainFrame) continue;
-            const result = await driver
-              .probeFrameIsolatedWorld(
-                page.handle,
-                frame.frameId,
-                `document.hasFocus() && ${expression}`,
-              )
-              .catch(() => null);
-            if (result === true) return valid();
+          const mainFocus = await driver.probeFrameIsolatedWorld(
+            page.handle,
+            main.frameId,
+            buildExpression(null),
+          );
+          let nextBounds = parseFrameBounds(mainFocus);
+          if (nextBounds === null) return valid() && mainFocus === true;
+
+          // Walk the focused iframe chain level by level so visibility bounds are
+          // translated and intersected at each frame boundary (including nested OOPIFs).
+          const visited = new Set<string>([main.frameId]);
+          let parentPath: string | undefined =
+            typeof main.framePath === "string" ? main.framePath : "main";
+          const directChildrenOf = (path: string | undefined) => {
+            if (path === undefined) {
+              return frames.filter((f) => !f.isMainFrame && !visited.has(f.frameId));
+            }
+            if (path === "main") {
+              const direct = frames.filter(
+                (f) =>
+                  !f.isMainFrame &&
+                  !visited.has(f.frameId) &&
+                  typeof f.framePath === "string" &&
+                  !f.framePath.includes("/"),
+              );
+              return direct.length > 0
+                ? direct
+                : frames.filter((f) => !f.isMainFrame && !visited.has(f.frameId));
+            }
+            const prefix = `${path}/`;
+            return frames.filter(
+              (f) =>
+                !f.isMainFrame &&
+                !visited.has(f.frameId) &&
+                typeof f.framePath === "string" &&
+                f.framePath.startsWith(prefix) &&
+                !f.framePath.slice(prefix.length).includes("/"),
+            );
+          };
+
+          while (nextBounds !== null && valid()) {
+            const candidates = directChildrenOf(parentPath);
+            if (candidates.length === 0) break;
+            const childExpression = buildExpression(nextBounds);
+            let descended = false;
+            for (const frame of candidates) {
+              if (!valid()) return false;
+              const result = await driver
+                .probeFrameIsolatedWorld(
+                  page.handle,
+                  frame.frameId,
+                  `document.hasFocus() && ${childExpression}`,
+                )
+                .catch(() => null);
+              if (result === true) return valid();
+              if (result === "visible") return false;
+              const childBounds = parseFrameBounds(result);
+              if (childBounds !== null) {
+                visited.add(frame.frameId);
+                nextBounds = childBounds;
+                parentPath = typeof frame.framePath === "string" ? frame.framePath : undefined;
+                descended = true;
+                break;
+              }
+            }
+            if (!descended) break;
           }
         } catch {
           // The focused document can disappear during navigation.
@@ -1153,7 +1261,7 @@ export function createSquirewrightLiveShareProvider(
             const sessionId = getActiveCdpSessionId();
             const scrolled = await withChromeSurface(sessionId, async () => {
               if (!canCheck() || sessionId !== getActiveCdpSessionId()) return false;
-              return scrollFocusedInputIntoView(sessionId, false);
+              return scrollFocusedInputIntoView(sessionId, "watch");
             });
             if (scrolled && canCheck()) {
               captureRequested = true;
@@ -1636,10 +1744,14 @@ export function createSquirewrightLiveShareProvider(
         }
 
         if (msg.type === "text" && typeof msg.text === "string" && msg.text.length <= 500) {
+          const expectedDocId = typeof msg.documentId === "string" ? msg.documentId : undefined;
+          if (expectedDocId !== undefined && expectedDocId !== currentDocumentId()) return;
           await claimHumanControl();
           if (!isTargetStillValid(boundCdpSid)) return;
+          if (expectedDocId !== undefined && expectedDocId !== currentDocumentId()) return;
           for (const character of msg.text.replace(/\r\n/g, "\n")) {
             if (!isTargetStillValid(boundCdpSid)) return;
+            if (expectedDocId !== undefined && expectedDocId !== currentDocumentId()) return;
             const enter = character === "\n" || character === "\r";
             const key = enter ? "Enter" : character;
             const text = enter ? "\r" : character;
@@ -1793,7 +1905,223 @@ export function createSquirewrightLiveShareProvider(
         }
       };
 
-      let inputTail: Promise<void> = Promise.resolve();
+      type InputQueueClass =
+        | "move"
+        | "touch_start"
+        | "touch_release"
+        | "pointer_down"
+        | "pointer_release"
+        | "handback"
+        | "other";
+
+      type QueuedInputTask =
+        | {
+            kind: "viewport";
+            run: () => Promise<void>;
+          }
+        | {
+            kind: "input";
+            raw: string;
+            ws: WebSocket;
+            expectedGen: number;
+            frameBoundInput: boolean;
+            coalesceKey: string | null;
+            inputClass: InputQueueClass;
+          };
+
+      const pendingInputQueue: QueuedInputTask[] = [];
+      let drainingInputQueue = false;
+      const SUPPORTED_OVERLOAD_INPUT_TYPES = new Set([
+        "touch",
+        "pointer",
+        "wheel",
+        "text",
+        "key",
+        "nav",
+        "handback",
+        "ensure_focused_visible",
+      ]);
+      const rejectedTypesWhileSaturated = new Set<string>();
+
+      const normalizeOverloadInputType = (parsedInput: unknown): string => {
+        const rawType =
+          isRecord(parsedInput) && typeof parsedInput.type === "string" ? parsedInput.type : "";
+        return SUPPORTED_OVERLOAD_INPUT_TYPES.has(rawType) ? rawType : "other";
+      };
+
+      const notifyQueueOverflow = (ws: WebSocket, parsedInput: unknown): void => {
+        if (ws.readyState !== WebSocket.OPEN) return;
+        const inputType = normalizeOverloadInputType(parsedInput);
+        if (rejectedTypesWhileSaturated.has(inputType)) return;
+        rejectedTypesWhileSaturated.add(inputType);
+        ws.send(
+          JSON.stringify({
+            type: "input_rejected",
+            reason: "queue_full",
+            inputType,
+            message:
+              inputType === "text"
+                ? "Input busy — some pasted text was not sent; try again."
+                : "Input busy — please wait a moment and try again.",
+          }),
+        );
+      };
+
+      const classifyInput = (parsedInput: unknown): InputQueueClass => {
+        if (!isRecord(parsedInput)) return "other";
+        if (parsedInput.type === "handback") return "handback";
+        if (parsedInput.type === "touch") {
+          if (parsedInput.phase === "move") return "move";
+          if (parsedInput.phase === "start") return "touch_start";
+          if (parsedInput.phase === "end" || parsedInput.phase === "cancel") return "touch_release";
+        }
+        if (parsedInput.type === "pointer") {
+          if (parsedInput.phase === "move") return "move";
+          if (parsedInput.phase === "down") return "pointer_down";
+          if (parsedInput.phase === "up" || parsedInput.phase === "cancel") return "pointer_release";
+        }
+        return "other";
+      };
+
+      const drainInputQueue = (): void => {
+        if (drainingInputQueue) return;
+        drainingInputQueue = true;
+        void (async () => {
+          try {
+            while (pendingInputQueue.length > 0) {
+              const task = pendingInputQueue.shift()!;
+              if (pendingInputQueue.length < MAX_PENDING_INPUT_QUEUE) {
+                rejectedTypesWhileSaturated.clear();
+              }
+              if (task.kind === "viewport") {
+                await task.run().catch(() => undefined);
+                continue;
+              }
+              try {
+                await handleViewerInput(task.raw, task.ws, task.expectedGen, task.frameBoundInput);
+              } catch {
+                if (
+                  active?.controllingSocket === task.ws &&
+                  task.ws.readyState === WebSocket.OPEN
+                ) {
+                  task.ws.close(1011);
+                }
+              }
+            }
+          } finally {
+            drainingInputQueue = false;
+            if (pendingInputQueue.length > 0) drainInputQueue();
+          }
+        })();
+      };
+
+      const enqueueViewportTask = (run: () => Promise<void>): void => {
+        for (let i = pendingInputQueue.length - 1; i >= 0; i--) {
+          if (pendingInputQueue[i]?.kind === "viewport") pendingInputQueue.splice(i, 1);
+        }
+        pendingInputQueue.push({ kind: "viewport", run });
+        drainInputQueue();
+      };
+
+      const hasPendingReleaseAfterLastStart = (
+        ws: WebSocket,
+        startClass: "touch_start" | "pointer_down",
+        releaseClass: "touch_release" | "pointer_release",
+      ): boolean => {
+        for (let i = pendingInputQueue.length - 1; i >= 0; i--) {
+          const item = pendingInputQueue[i];
+          if (item?.kind !== "input" || item.ws !== ws) continue;
+          if (item.inputClass === releaseClass) return true;
+          if (item.inputClass === startClass) return false;
+        }
+        return false;
+      };
+
+      const enqueueViewerInput = (
+        raw: string,
+        ws: WebSocket,
+        expectedGen: number,
+        frameBoundInput: boolean,
+        parsedInput: unknown,
+      ): void => {
+        const inputClass = classifyInput(parsedInput);
+        if (
+          inputClass === "handback" &&
+          !pendingInputQueue.some((item) => item.kind === "input")
+        ) {
+          if (pendingViewport !== null) {
+            ++viewportGeneration;
+            pendingViewport = null;
+          }
+          for (let i = pendingInputQueue.length - 1; i >= 0; i--) {
+            if (pendingInputQueue[i]?.kind === "viewport") pendingInputQueue.splice(i, 1);
+          }
+        }
+        const coalesceKey =
+          inputClass === "move" && isRecord(parsedInput)
+            ? `${String(parsedInput.type)}:${expectedGen}:${frameBoundInput ? 1 : 0}:${typeof parsedInput.frameRevision === "number" ? parsedInput.frameRevision : ""}`
+            : null;
+        const tail = pendingInputQueue[pendingInputQueue.length - 1];
+        if (
+          coalesceKey !== null &&
+          tail !== undefined &&
+          tail.kind === "input" &&
+          tail.ws === ws &&
+          tail.coalesceKey === coalesceKey
+        ) {
+          pendingInputQueue[pendingInputQueue.length - 1] = {
+            kind: "input",
+            raw,
+            ws,
+            expectedGen,
+            frameBoundInput,
+            coalesceKey,
+            inputClass,
+          };
+          drainInputQueue();
+          return;
+        }
+        let pendingInputCount = 0;
+        for (const item of pendingInputQueue) {
+          if (item.kind === "input") pendingInputCount++;
+        }
+        if (pendingInputCount >= MAX_PENDING_INPUT_QUEUE) {
+          if (inputClass === "move") return;
+          const dropMoveIdx = pendingInputQueue.findIndex(
+            (item) => item.kind === "input" && item.coalesceKey !== null,
+          );
+          if (dropMoveIdx >= 0) {
+            pendingInputQueue.splice(dropMoveIdx, 1);
+          } else if (inputClass === "handback") {
+            if (
+              pendingInputQueue.some(
+                (item) => item.kind === "input" && item.ws === ws && item.inputClass === "handback",
+              )
+            ) {
+              return;
+            }
+          } else if (inputClass === "touch_release") {
+            if (hasPendingReleaseAfterLastStart(ws, "touch_start", "touch_release")) return;
+          } else if (inputClass === "pointer_release") {
+            if (hasPendingReleaseAfterLastStart(ws, "pointer_down", "pointer_release")) return;
+          } else {
+            // Queue is saturated with ordered discrete inputs: report overflow explicitly
+            // to the sender rather than silently dropping or evicting queued inputs.
+            notifyQueueOverflow(ws, parsedInput);
+            return;
+          }
+        }
+        pendingInputQueue.push({
+          kind: "input",
+          raw,
+          ws,
+          expectedGen,
+          frameBoundInput,
+          coalesceKey,
+          inputClass,
+        });
+        drainInputQueue();
+      };
 
       const queueViewport = (
         current: ActiveShareState,
@@ -1813,6 +2141,10 @@ export function createSquirewrightLiveShareProvider(
         )
           return false;
 
+        // Only force recentering when transitioning into keyboard-open; subsequent
+        // resizes while the keyboard is already open only scroll if the field is clipped.
+        const keyboardOpening = viewport.keyboardOpen && current.viewport?.keyboardOpen !== true;
+
         // Hold frames as soon as the request arrives, including while earlier
         // input or a capture is still in flight.
         pendingViewport = viewport;
@@ -1820,7 +2152,7 @@ export function createSquirewrightLiveShareProvider(
         const revision = ++viewportGeneration;
         let stoppedGeneration: number | undefined;
         const settle = () => {
-          inputTail = inputTail.then(async () => {
+          enqueueViewportTask(async () => {
             // An in-progress target switch applies the latest request itself.
             if (
               !isTargetReady() ||
@@ -1852,7 +2184,9 @@ export function createSquirewrightLiveShareProvider(
             }
             if (!valid()) return;
             await startCast(sessionId, current.viewport).catch(() => undefined);
-            if (valid() && viewport.keyboardOpen) await scrollFocusedInputIntoView(sessionId);
+            if (valid() && viewport.keyboardOpen) {
+              await scrollFocusedInputIntoView(sessionId, keyboardOpening ? "force" : "recheck");
+            }
             if (valid()) await captureFallbackFrame(true);
             if (valid()) {
               pendingViewport = null;
@@ -1892,6 +2226,7 @@ export function createSquirewrightLiveShareProvider(
               return;
             }
             cancelCanvasGestures();
+            rejectedTypesWhileSaturated.clear();
             current.controllingSocket = ws;
             // Older stream clients can still send coordinate input without negotiating frames.
             const query = new URLSearchParams(req.url?.split("?", 2)[1]);
@@ -1982,9 +2317,11 @@ export function createSquirewrightLiveShareProvider(
                 current.pendingFileChooser !== null &&
                 raw.length > MAX_DIALOG_INPUT_BYTES &&
                 raw.length <= MAX_FILE_UPLOAD_MESSAGE_BYTES;
+              let parsedInput: unknown;
               if (raw.length <= MAX_DIALOG_INPUT_BYTES || allowUploadEnvelope) {
                 try {
                   const parsed: unknown = JSON.parse(raw);
+                  parsedInput = parsed;
                   if (isRecord(parsed) && parsed.type === "viewport") {
                     const viewport = parseViewport(parsed);
                     if (!viewport || current.control !== "human") return;
@@ -2378,13 +2715,7 @@ export function createSquirewrightLiveShareProvider(
                 }
               }
 
-              inputTail = inputTail
-                .then(() => handleViewerInput(raw, ws, expectedGen, frameBoundInput))
-                .catch(() => {
-                  if (current.controllingSocket === ws && ws.readyState === WebSocket.OPEN) {
-                    ws.close(1011);
-                  }
-                });
+              enqueueViewerInput(raw, ws, expectedGen, frameBoundInput, parsedInput);
             });
           },
         },
@@ -2555,6 +2886,7 @@ export function createSquirewrightLiveShareProvider(
         if (sid !== current.activeCdpSessionId) return;
         ++documentGeneration;
         castStartedAt = Date.now() / 1_000;
+        broadcast(buildNavigationPayload());
         const viewport = pendingViewport ?? current.viewport;
         if (!viewport || !queueViewport(current, viewport, true)) invalidateCanvasInput();
       });
