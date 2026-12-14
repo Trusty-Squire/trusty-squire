@@ -19,6 +19,7 @@ export const TOKEN_PATTERNS: ReadonlyArray<RegExp> = [
   /\b[A-Za-z0-9]{6,12}\.[A-Za-z0-9]{30,50}\b/g,
   /\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\|[A-Za-z0-9_\-]{30,80}\b/gi,
   /\beyJ[A-Za-z0-9_\-]{20,}\.eyJ[A-Za-z0-9_\-]{20,}\.[A-Za-z0-9_\-]{20,}\b/g,
+  /\btspb_[a-zA-Z0-9_-]{43}/g,
   /\btsm_[A-Za-z0-9]{30,}/g,
   /\bddp_[A-Za-z0-9]{30,}/g,
   /\bwhsec_[A-Za-z0-9+/=]{20,}/g,
@@ -131,7 +132,8 @@ export function inspectSnippet(code: string): {
     }
     function assignment(key: AnyNode, rhs: AnyNode) {
       if (key.type === "MemberExpression") key = key.property;
-      const name = key.type === "Identifier" ? key.name : value(key);
+      const name =
+        key.type === "Identifier" || key.type === "PrivateIdentifier" ? key.name : value(key);
       const literal =
         rhs.type === "TemplateLiteral"
           ? rhs.quasis.map((part) => part.value.cooked ?? part.value.raw).join("")
@@ -164,6 +166,9 @@ export function inspectSnippet(code: string): {
       },
       VariableDeclarator(node) {
         if (node.init) assignment(node.id, node.init);
+      },
+      PropertyDefinition(node) {
+        if (node.value) assignment(node.key, node.value);
       },
       Property(node) {
         assignment(node.key, node.value);

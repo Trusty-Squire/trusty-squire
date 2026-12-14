@@ -20,6 +20,7 @@ export async function exercisePlaybook(run?: (code: string) => Promise<void>) {
   try {
     const url = await server.listen({ host: "127.0.0.1", port: 0 });
     const tool = findTool("playbooks")!;
+    let dropFailureResponse = true;
     const api = new ApiClient({
       apiBaseUrl: "https://api.test",
       registryBaseUrl: registryBaseUrl({}),
@@ -32,7 +33,18 @@ export async function exercisePlaybook(run?: (code: string) => Promise<void>) {
         expect(new Headers(init?.headers).get("authorization")).toBe(
           init?.method === "POST" ? "Bearer tsm_fixture" : null,
         );
-        return fetch(url + target.pathname + target.search, init);
+        const response = await fetch(url + target.pathname + target.search, init);
+        if (
+          dropFailureResponse &&
+          target.pathname.endsWith("/outcome") &&
+          JSON.parse(String(init?.body)).outcome === "failed"
+        ) {
+          expect(response.ok).toBe(true);
+          await response.text();
+          dropFailureResponse = false;
+          throw new Error("response lost after commit");
+        }
+        return response;
       },
     });
     const invoke = (args: object) => tool.handler(tool.inputSchema.parse(args), api);
@@ -50,16 +62,29 @@ export async function exercisePlaybook(run?: (code: string) => Promise<void>) {
       allowedOrigins: ["https://example.com"],
     })) as { playbook: { id: string } };
     const lookup = { action: "lookup", domain };
-    const result = (await invoke(lookup)) as { playbooks: Array<{ id: string; code: string }> };
-    expect(result).toMatchObject({ playbooks: [{ id: playbook.id, code }] });
-    const report = (outcome: string) =>
-      invoke({ action: "report", playbookId: playbook.id, outcome });
+    const nextRun = async () => {
+      const result = (await invoke(lookup)) as {
+        playbooks: Array<{ id: string; code: string; runId: string }>;
+      };
+      expect(result).toMatchObject({ playbooks: [{ id: playbook.id, code }] });
+      return result.playbooks[0]!;
+    };
+    const report = (runId: string, outcome: string) =>
+      invoke({ action: "report", playbookId: playbook.id, runId, outcome });
     if (run) {
+      const selected = await nextRun();
       // Only run the exact reviewed fixture, inside the sandboxed worker.
-      await run(result.playbooks[0]!.code);
-      expect(await report("ok")).toMatchObject({ runs_succeeded: 1 });
+      await run(selected.code);
+      expect(await report(selected.runId, "ok")).toMatchObject({ runs_succeeded: 1 });
     }
-    for (let i = 1; i <= 3; i++) expect(await report("failed")).toMatchObject({ runs_failed: i });
+    const first = await nextRun();
+    await expect(report(first.runId, "failed")).rejects.toThrow("response lost after commit");
+    expect(await report(first.runId, "failed")).toMatchObject({
+      runs_failed: 1,
+      consecutive_failures: 1,
+    });
+    for (let i = 2; i <= 3; i++)
+      expect(await report((await nextRun()).runId, "failed")).toMatchObject({ runs_failed: i });
     expect(await invoke(lookup)).toEqual({ ok: true, playbooks: [] });
   } finally {
     await server.close();

@@ -54,10 +54,11 @@ export function domainLocked(input: Draft, strings: string[]) {
   for (const literal of strings) {
     for (const text of new Set([literal, decoded(literal)])) {
       const normalized = text.replace(/[\t\r\n]/g, "").replace(/^[\x00-\x20]+/, "");
+      if (/^https?: *$/i.test(normalized)) continue;
       if (/^(?:https?:|[\\/]{2})/i.test(normalized) && !allowed(normalized)) return false;
       for (const match of normalized.matchAll(/https?:/gi)) {
         const candidate = normalized.slice(match.index).split(/[\s"'`<>]/, 1)[0]!;
-        if (!allowed(candidate)) return false;
+        if (!/^https?:$/i.test(candidate) && !allowed(candidate)) return false;
       }
     }
   }

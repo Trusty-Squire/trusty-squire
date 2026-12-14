@@ -50,6 +50,29 @@ export function playbookBaseUrl(env: NodeJS.ProcessEnv = process.env): string {
   return env.TRUSTY_SQUIRE_REGISTRY_URL ?? registryBaseUrl(env);
 }
 
+// The URL override controls discovery only. A separate broker secret pins
+// a write credential to one exact HTTPS origin and one local account.
+function scopedPlaybookToken(base: string, accountId?: string): string | undefined {
+  const raw = process.env.TRUSTY_SQUIRE_PLAYBOOK_AUTH;
+  if (!accountId || !raw) return undefined;
+  try {
+    const url = new URL(base);
+    if (url.protocol !== "https:" || url.origin !== base) return undefined;
+    const auth = JSON.parse(raw);
+    if (
+      auth?.origin === base &&
+      auth.accountId === accountId &&
+      typeof auth.token === "string" &&
+      /^tspb_[a-zA-Z0-9_-]{43}$/.test(auth.token)
+    ) {
+      return auth.token;
+    }
+  } catch {
+    // Do not include parser errors containing secret material.
+  }
+  return undefined;
+}
+
 export interface PlaybookDraft {
   domain: string;
   verb: string;
@@ -205,12 +228,13 @@ export class ApiClient extends SdkApiClient {
       "",
     );
     if (body) {
-      // Never send a local credential to an environment-selected third party.
-      if (base !== defaultRegistry || !this.mcpConfig.machineToken) {
-        throw new Error("Playbook writes require a paired machine and the official registry.");
-      }
+      const token =
+        base === defaultRegistry
+          ? this.mcpConfig.machineToken
+          : scopedPlaybookToken(base, this.mcpConfig.accountId);
+      if (!token) throw new Error("No playbook write authorization for this registry and account.");
       headers["Content-Type"] = "application/json";
-      headers.Authorization = "Bearer " + this.mcpConfig.machineToken;
+      headers.Authorization = "Bearer " + token;
     }
     const response = await this.fetchImpl(base + "/v2/playbooks" + path, {
       headers,
@@ -227,20 +251,20 @@ export class ApiClient extends SdkApiClient {
     if (verb) query.set("verb", verb);
     const data = await this.playbookRequest<{ playbooks: Playbook[] }>("?" + query);
     if (!Array.isArray(data.playbooks)) throw new Error("Invalid registry response");
-    return data.playbooks;
+    return data.playbooks.map((entry) => ({ ...entry, runId: randomUUID() }));
   }
 
   publishPlaybook(input: PlaybookDraft) {
     return this.playbookRequest<{ playbook: Playbook }>("", input);
   }
 
-  reportPlaybookOutcome(id: string, outcome: "ok" | "failed", reason?: string) {
+  reportPlaybookOutcome(id: string, runId: string, outcome: "ok" | "failed", reason?: string) {
     return this.playbookRequest<{
       status: string;
       runs_succeeded: number;
       runs_failed: number;
       consecutive_failures: number;
-    }>("/" + encodeURIComponent(id) + "/outcome", { outcome, reason, run_id: randomUUID() });
+    }>("/" + encodeURIComponent(id) + "/outcome", { outcome, reason, run_id: runId });
   }
 
   constructor(private readonly mcpConfig: ApiClientConfig) {

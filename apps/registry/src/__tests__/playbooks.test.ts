@@ -58,6 +58,9 @@ it.each([
   "const password = `hardcoded`",
   "const password = `hardcoded${suffix}`",
   "const apiKey = /* test */ 'hardcoded'",
+  "class Form { password = 'synthetic'; }",
+  "class Form { static #password = `synthetic`; }",
+  "class Form { ['password'] = 'syn' + 'thetic'; }",
   "phone: '555-123-4567'",
   "page.fill('#password','secret')",
 ])("rejects secrets without reflecting input (%#)", async (code) => {
@@ -97,6 +100,12 @@ it.each([
   expect(res.statusCode).toBe(400);
   if ("code" in patch && patch.code && patch.code.length < 1000)
     expect(res.json().error).toBe("domain_mismatch");
+});
+
+it("accepts scheme values in protocol comparisons", async () => {
+  const code =
+    'const url = new URL("https://example.co.uk"); return url.protocol === "https:" || url.protocol === "http:";';
+  expect((await publish({ code })).statusCode).toBe(201);
 });
 
 it("signs the normalized immutable payload and serializes competing publishes", async () => {
@@ -147,7 +156,11 @@ it("rejects personal information in reports before changing the streak", async (
 
 it("accepts credential references without embedding values", async () => {
   expect(
-    (await publish({ code: "const password = newPassword; const token = vaultRef;" })).statusCode,
+    (
+      await publish({
+        code: "const password = newPassword; const token = vaultRef; class Form { password = newPassword; #password = ref; }",
+      })
+    ).statusCode,
   ).toBe(201);
 });
 
