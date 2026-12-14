@@ -53,6 +53,27 @@ interface AccountRow {
   browser_proxy_url_enc?: string | null;
 }
 
+interface TotpReleaseApprovalRow {
+  id: string;
+  account_id: string;
+  credential_reference: string;
+  credential_service: string | null;
+  credential_label: string;
+  target_host: string;
+  nonce: string;
+  agent: string;
+  reason: string | null;
+  intent_hash: string;
+  status: string;
+  failure_code: string | null;
+  mandate_id: string | null;
+  signing_device_id: string | null;
+  created_at: Date;
+  expires_at: Date;
+  approved_at: Date | null;
+  delivered_at: Date | null;
+}
+
 interface TelegramLinkTokenRow {
   token: string;
   account_id: string;
@@ -605,6 +626,18 @@ export interface ApiPrismaClient {
       orderBy?: Record<string, unknown>;
       take?: number;
     }): Promise<CredentialFetchApprovalRow[]>;
+    updateMany(args: {
+      where: Record<string, unknown>;
+      data: Record<string, unknown>;
+    }): Promise<{ count: number }>;
+    deleteMany(args: { where: Record<string, unknown> }): Promise<{ count: number }>;
+  };
+  totpReleaseApproval: {
+    create(args: { data: Record<string, unknown>; select: { id: true } }): Promise<{ id: string }>;
+    findFirst(args: {
+      where: Record<string, unknown>;
+      orderBy?: Record<string, unknown>;
+    }): Promise<TotpReleaseApprovalRow | null>;
     updateMany(args: {
       where: Record<string, unknown>;
       data: Record<string, unknown>;

@@ -217,6 +217,40 @@ export class PrismaCredentialStore implements CredentialStore {
     });
   }
 
+  async replaceSecretIfUnchanged(
+    reference: string,
+    expected: {
+      ciphertext: Buffer;
+      metadata?: Record<string, unknown>;
+    },
+    payload: {
+      ciphertext: Buffer;
+      encrypted_dek: Buffer;
+      account_kek_blob: Buffer;
+      field_names: string[];
+      rotatedAt: Date;
+      metadata?: Record<string, unknown>;
+    },
+  ): Promise<"updated" | "conflict"> {
+    const result = await this.prisma.credential.updateMany({
+      where: {
+        reference,
+        deleted_at: null,
+        ciphertext: expected.ciphertext,
+        ...(expected.metadata !== undefined ? { metadata: { equals: expected.metadata } } : {}),
+      },
+      data: {
+        ciphertext: payload.ciphertext,
+        encrypted_dek: payload.encrypted_dek,
+        account_kek_blob: payload.account_kek_blob,
+        field_names: payload.field_names,
+        rotated_at: payload.rotatedAt,
+        ...(payload.metadata !== undefined ? { metadata: payload.metadata } : {}),
+      },
+    });
+    return result.count > 0 ? "updated" : "conflict";
+  }
+
   async listByAccount(accountId: string): Promise<CredentialRecord[]> {
     const rows = await this.prisma.credential.findMany({
       where: { account_id: accountId, deleted_at: null },

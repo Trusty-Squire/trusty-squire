@@ -148,14 +148,14 @@ export function isFramePasskeyFailure(error: unknown): boolean {
 
 /** Map one approval page's own status words to the SDK's. */
 export function hostStatus(
-  kind: "payment" | "credential_fetch" | "credential_mutation" | "card_mutation",
+  kind: "payment" | "credential_fetch" | "credential_mutation" | "card_mutation" | "totp_release",
   pageStatus: string,
 ): HostStatus | null {
   if (pageStatus === "pending" || pageStatus === "denied" || pageStatus === "expired") {
     return pageStatus;
   }
   if (pageStatus === "failed") return "failed";
-  if (kind === "credential_fetch") {
+  if (kind === "credential_fetch" || kind === "totp_release") {
     if (pageStatus === "approved") return "approved";
     if (pageStatus === "consumed") return "completed";
     return null;

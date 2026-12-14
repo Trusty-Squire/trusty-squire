@@ -32,15 +32,6 @@ const LOGIN_IDENTIFIER_FIELD_PRIORITY = [
   "identifier",
 ] as const;
 
-const OTP_FIELD_PRIORITY = [
-  "totp_secret",
-  "otp_secret",
-  "otpauth",
-  "totp",
-  "otp",
-  "verification_code",
-] as const;
-
 const BASE32_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
 
 function decodeBase32(input: string): Buffer | null {
@@ -386,7 +377,6 @@ export function createSquireVaultProvider(
           reason: "Trusty Squire account session is not connected",
         };
       }
-      const { credentials } = await api.listCredentials().catch(() => ({ credentials: [] }));
       let targetUrl: URL | null = null;
       try {
         const u = new URL(topOrigin);
@@ -402,107 +392,20 @@ export function createSquireVaultProvider(
           reason: `Invalid OTP target origin: ${topOrigin}`,
         };
       }
-      const targetOrigin = targetUrl.origin;
-      const targetHost = targetUrl.hostname.toLowerCase();
-      const targetPort = targetUrl.port;
-      const isLoopback =
-        targetHost === "127.0.0.1" || targetHost === "localhost" || targetHost === "[::1]";
 
-      const explicitUrlMatchesOrigin = (rawUrl: string): boolean => {
-        try {
-          const parsed = new URL(rawUrl.trim());
-          return parsed.origin === targetOrigin;
-        } catch {
-          return false;
-        }
-      };
-
-      const loginHostPolicyMatches = (rawHost: string): boolean => {
-        const trimmed = rawHost.trim().toLowerCase();
-        if (trimmed.length === 0) return false;
-        if (trimmed.includes("://")) {
-          return explicitUrlMatchesOrigin(trimmed);
-        }
-        // Bare host entries authorize HTTPS (or loopback for local dev/test) only.
-        if (targetUrl.protocol !== "https:" && !isLoopback) {
-          return false;
-        }
-        // Explicit wildcard host policy (`*.example.com`)
-        if (trimmed.startsWith("*.")) {
-          const rest = trimmed.slice(2);
-          if (rest.length === 0 || rest.includes("/") || rest.includes(":")) return false;
-          return targetPort === "" && targetHost.endsWith(`.${rest}`);
-        }
-        // Optional explicit host:port entry
-        const colonIdx = trimmed.lastIndexOf(":");
-        if (colonIdx > 0 && !trimmed.includes("]")) {
-          const h = trimmed.slice(0, colonIdx);
-          const p = trimmed.slice(colonIdx + 1);
-          return h === targetHost && p === targetPort;
-        }
-        if (trimmed !== targetHost) return false;
-        return isLoopback || targetPort === "";
-      };
-
-      const credentialMatchesOrigin = (c: (typeof credentials)[number]): boolean => {
-        if (typeof c.signin_url === "string" && c.signin_url.trim().length > 0) {
-          if (explicitUrlMatchesOrigin(c.signin_url)) return true;
-        }
-        return c.login_hosts.some((h) => loginHostPolicyMatches(h));
-      };
-      const hasOtpField = (fieldNames?: readonly string[]): boolean =>
-        fieldNames === undefined ||
-        fieldNames.length === 0 ||
-        fieldNames.some((f) => (OTP_FIELD_PRIORITY as readonly string[]).includes(f.toLowerCase()));
-
-      let candidates = credentials;
+      const selector: { reference?: string; service?: string } = {};
       if (sourceId !== undefined && sourceId.trim().length > 0) {
         const needle = sourceId.trim();
-        candidates = credentials.filter(
-          (c) =>
-            c.id === needle ||
-            c.reference === needle ||
-            c.service === needle ||
-            c.label === needle,
-        );
-      } else {
-        candidates = credentials.filter(
-          (c) => hasOtpField(c.field_names) && credentialMatchesOrigin(c),
-        );
-      }
-
-      if (candidates.length === 0) {
-        return {
-          status: "unavailable" as const,
-          reason: `No OTP source configured for ${topOrigin}`,
-        };
-      }
-      if (candidates.length > 1) {
-        return {
-          status: "ambiguous" as const,
-          candidateCount: candidates.length,
-          reason: `Multiple OTP sources (${candidates.length}) match ${topOrigin}; specify sourceId`,
-        };
-      }
-
-      const chosen = candidates[0]!;
-      const availableFields = new Set((chosen.field_names ?? []).map((f) => f.toLowerCase()));
-      const requestedFields: string[] = [];
-      for (const f of OTP_FIELD_PRIORITY) {
-        if (availableFields.size === 0 || availableFields.has(f)) {
-          requestedFields.push(f);
+        if (needle.startsWith("vault://")) {
+          selector.reference = needle;
+        } else {
+          const resolved = await resolveCredentialSelector(api, needle);
+          if (resolved.reference !== undefined) {
+            selector.reference = resolved.reference;
+          } else if (resolved.service !== undefined) {
+            selector.service = resolved.service;
+          }
         }
-      }
-      for (const expField of ["otp_expires_at", "expires_at"]) {
-        if (availableFields.has(expField)) {
-          requestedFields.push(expField);
-        }
-      }
-      if (requestedFields.length === 0) {
-        return {
-          status: "unavailable" as const,
-          reason: "Matched credential does not contain an OTP or TOTP field",
-        };
       }
 
       const { publicKey, privateKey } = generateKeyPairSync("rsa", {
@@ -511,64 +414,98 @@ export function createSquireVaultProvider(
         privateKeyEncoding: { type: "pkcs8", format: "pem" },
       });
 
-      let response: { reference: string; encrypted_fields: Record<string, string> };
+      let response: Awaited<ReturnType<ApiClient["browserOtp"]>>;
       try {
-        response = await api.browserFillCredential({
-          ...(chosen.reference ? { reference: chosen.reference } : {}),
-          ...(chosen.service ? { service: chosen.service } : {}),
+        response = await api.browserOtp({
+          ...selector,
           current_host: topOrigin,
-          fields: requestedFields,
           encrypted_response_public_key: publicKey,
+          ...(resolveOptions?.approvalId !== undefined
+            ? { approval_id: resolveOptions.approvalId }
+            : {}),
+          ...(resolveOptions?.reason !== undefined ? { reason: resolveOptions.reason } : {}),
         });
       } catch (err) {
-        if (err instanceof ApiCallError && (err.code === "missing_fields" || err.status === 404)) {
-          return {
-            status: "unavailable" as const,
-            reason: "No OTP value available in matched credential",
-          };
+        if (err instanceof ApiCallError) {
+          if (err.status === 404 || err.code === "credential_not_found") {
+            return {
+              status: "unavailable" as const,
+              reason: err.message || "No OTP source configured for origin",
+            };
+          }
+          if (err.code === "approval_already_consumed") {
+            return {
+              status: "expired" as const,
+              reason: "2FA approval has already been used",
+            };
+          }
+          throw new BrokerRefusal(err.code || "vault_otp_failed", err.message);
         }
         throw err;
       }
 
-      const decrypted: Record<string, string> = {};
-      for (const [field, encrypted] of Object.entries(response.encrypted_fields)) {
-        decrypted[field.toLowerCase()] = privateDecrypt(
-          {
-            key: privateKey,
-            padding: constants.RSA_PKCS1_OAEP_PADDING,
-            oaepHash: "sha256",
-          },
-          Buffer.from(encrypted, "base64"),
-        ).toString("utf8");
+      if (response.status === "approval_pending") {
+        return {
+          status: "approval_pending" as const,
+          approvalId: response.approval_id,
+          approvalUrl: response.approval_url,
+          expiresAt: response.expires_at,
+          reason: "2FA code requires Vouchflow passkey approval before filling",
+        };
+      }
+      if (response.status === "denied") {
+        return {
+          status: "denied" as const,
+          reason: response.reason ?? "User denied 2FA code release",
+        };
+      }
+      if (response.status === "expired") {
+        return {
+          status: "expired" as const,
+          reason: response.reason ?? "2FA approval expired",
+        };
+      }
+      if (response.status === "ambiguous") {
+        return {
+          status: "ambiguous" as const,
+          ...(response.candidate_count !== undefined
+            ? { candidateCount: response.candidate_count }
+            : {}),
+          ...(response.reason !== undefined ? { reason: response.reason } : {}),
+        };
+      }
+      if (response.status !== "available") {
+        return {
+          status: "unavailable" as const,
+          reason: response.reason ?? `No OTP source configured for ${topOrigin}`,
+        };
       }
 
-      const expiresRaw = decrypted.otp_expires_at ?? decrypted.expires_at;
-      if (expiresRaw !== undefined && expiresRaw.trim().length > 0) {
-        const expMs = Date.parse(expiresRaw);
-        if (Number.isFinite(expMs) && expMs <= Date.now()) {
+      if (typeof response.valid_until === "string" && response.valid_until.trim().length > 0) {
+        const validUntilMs = Date.parse(response.valid_until);
+        if (Number.isFinite(validUntilMs) && validUntilMs <= Date.now()) {
           return {
             status: "expired" as const,
-            reason: "Stored OTP code has expired",
+            reason: "Server-issued 2FA code expired before injection",
           };
         }
       }
 
-      const totpSeed =
-        decrypted.totp_secret ?? decrypted.otp_secret ?? decrypted.otpauth ?? decrypted.totp;
-      let code: string | null = null;
-      if (totpSeed !== undefined && totpSeed.trim().length > 0) {
-        const trimmed = totpSeed.trim();
-        code = /^\d{4,10}$/.test(trimmed) ? trimmed : generateTotpCode(trimmed);
-      } else {
-        const directOtp = decrypted.otp ?? decrypted.verification_code;
-        if (directOtp !== undefined && directOtp.trim().length > 0) {
-          code = directOtp.trim();
-        }
-      }
-      if (code === null || code.length === 0) {
+      const code = privateDecrypt(
+        {
+          key: privateKey,
+          padding: constants.RSA_PKCS1_OAEP_PADDING,
+          oaepHash: "sha256",
+        },
+        Buffer.from(response.encrypted_code, "base64"),
+      )
+        .toString("utf8")
+        .trim();
+
+      if (code.length === 0) {
         return {
           status: "unavailable" as const,
-          reason: "Could not derive a valid OTP code from matched credential",
+          reason: "Server returned an empty OTP code",
         };
       }
       options.ceremonyGate?.registerSecretMarker(code);

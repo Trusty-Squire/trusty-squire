@@ -294,6 +294,8 @@ export interface VaultOtpParams {
   readonly sourceId?: string;
   readonly provider?: VaultProviderId;
   readonly account?: string;
+  readonly approvalId?: string;
+  readonly reason?: string;
   /** Explicitly use the broker profile's signed-in Gmail in place of vault OTP selectors. */
   readonly gmail?: GmailVerificationOptions;
   readonly topOrigin: string;
@@ -316,10 +318,18 @@ export type VaultOtpResult =
     }
   | {
       readonly injected: false;
-      readonly status: "unavailable" | "expired" | "ambiguous";
-      readonly code: "otp_unavailable" | "otp_expired" | "otp_ambiguous";
+      readonly status: "unavailable" | "expired" | "denied" | "ambiguous" | "approval_pending";
+      readonly code:
+        | "otp_unavailable"
+        | "otp_expired"
+        | "otp_denied"
+        | "otp_ambiguous"
+        | "otp_approval_pending";
       readonly reason: string;
       readonly candidateCount?: number;
+      readonly approvalId?: string;
+      readonly approvalUrl?: string;
+      readonly expiresAt?: string;
       readonly receiptId: string;
     };
 

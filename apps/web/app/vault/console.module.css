@@ -887,6 +887,62 @@
   opacity: 0.6;
 }
 
+/* Monochrome toggle switch inside Settings (#preferences) */
+.switchBtn {
+  appearance: none;
+  box-sizing: border-box;
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  width: 42px;
+  height: 24px;
+  padding: 2px;
+  border-radius: 999px;
+  border: 1px solid var(--c-border-hover);
+  background: var(--c-border);
+  cursor: pointer;
+  flex: 0 0 auto;
+  transition:
+    background 150ms ease,
+    border-color 150ms ease;
+}
+.switchBtn:hover:not(:disabled) {
+  border-color: var(--c-ink-secondary);
+}
+.switchBtn[aria-checked="true"] {
+  background: var(--c-ink);
+  border-color: var(--c-ink);
+}
+.switchBtn[aria-checked="true"]:hover:not(:disabled) {
+  background: #26282e;
+  border-color: #26282e;
+}
+.switchBtn:focus-visible {
+  outline: 2px solid var(--c-ink);
+  outline-offset: 2px;
+}
+.switchBtn:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+.switchThumb {
+  display: block;
+  width: 18px;
+  height: 18px;
+  border-radius: 999px;
+  background: var(--c-surface);
+  box-shadow: 0 1px 2px rgba(20, 21, 24, 0.18);
+  transform: translateX(0);
+  transition: transform 150ms ease;
+  pointer-events: none;
+}
+.switchBtn[aria-checked="true"] .switchThumb {
+  transform: translateX(18px);
+}
+.prefAlert {
+  margin-top: 10px;
+}
+
 /* Enrolled devices in Settings */
 .devicePanel {
   margin-left: 34px;
@@ -1923,6 +1979,13 @@
   .cardRowTop .menuPop {
     right: 0;
     left: auto;
+  }
+  .prefRow {
+    flex-direction: row;
+    align-items: center;
+  }
+  .prefRow .rowEnd {
+    width: auto;
   }
   .revealStrip,
   .setupDrawer,

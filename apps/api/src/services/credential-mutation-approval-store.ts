@@ -280,6 +280,9 @@ function editableMetadata(record: {
     login_hosts: metadataStringArray(record.metadata.login_hosts),
     auth_strategy:
       typeof record.metadata.auth_strategy === "string" ? record.metadata.auth_strategy : null,
+    ...(typeof record.metadata.require_vouchflow_for_2fa === "boolean"
+      ? { require_vouchflow_for_2fa: record.metadata.require_vouchflow_for_2fa }
+      : {}),
   };
 }
 
@@ -287,11 +290,19 @@ function metadataAfterEdit(
   current: Record<string, unknown>,
   after: CredentialMutationMetadata,
 ): Record<string, unknown> {
-  const { auth_strategy: _authStrategy, login_hosts: _loginHosts, ...preserved } = current;
+  const {
+    auth_strategy: _authStrategy,
+    login_hosts: _loginHosts,
+    require_vouchflow_for_2fa: _requireVouchflowFor2fa,
+    ...preserved
+  } = current;
   return {
     ...preserved,
     login_hosts: after.login_hosts,
     ...(after.auth_strategy !== null ? { auth_strategy: after.auth_strategy } : {}),
+    ...(after.require_vouchflow_for_2fa !== undefined
+      ? { require_vouchflow_for_2fa: after.require_vouchflow_for_2fa }
+      : {}),
   };
 }
 
@@ -308,6 +319,7 @@ function sameMetadata(
   return (
     left.label === right.label &&
     left.auth_strategy === right.auth_strategy &&
+    left.require_vouchflow_for_2fa === right.require_vouchflow_for_2fa &&
     sameArray(left.allowed_hosts, right.allowed_hosts) &&
     sameArray(left.login_hosts, right.login_hosts)
   );
@@ -342,6 +354,9 @@ function cloneMetadata(value: CredentialMutationMetadata): CredentialMutationMet
     allowed_hosts: [...value.allowed_hosts],
     login_hosts: [...value.login_hosts],
     auth_strategy: value.auth_strategy,
+    ...(value.require_vouchflow_for_2fa !== undefined
+      ? { require_vouchflow_for_2fa: value.require_vouchflow_for_2fa }
+      : {}),
   };
 }
 

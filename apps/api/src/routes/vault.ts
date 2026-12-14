@@ -22,18 +22,24 @@ import type { FastifyPluginAsync, FastifyReply, FastifyRequest } from "fastify";
 import {
   aadForDek,
   aadForValue,
+  CredentialConcurrentModificationError,
   CredentialNotFoundError,
   encryptAesGcm,
   FieldExistsError,
   generateKey,
   RestoreConflictError,
+  TOTP_FIELD_NAMES,
   deriveAllowedHosts,
+  hasTotpField,
+  isTotpFieldName,
   normalizeCredentialHosts,
+  validateTotpSecret,
   VAULT_AUDIT_TYPES,
   type KMSClient,
   type VaultAuditEventInput,
   type VaultAuditType,
 } from "@trusty-squire/vault";
+import { isUsernamePasswordCredential } from "./vault-access.js";
 import type { ApiDeps } from "../services/deps.js";
 import type { EmailForwarder } from "../services/email-forwarder.js";
 import { buildEmailForwarder } from "../services/webhook-forwarder.js";
@@ -93,6 +99,7 @@ const storeBody = z
     auth_strategy: z.enum(["api_key", "username_password"]).optional(),
     signin_url: z.string().url().max(2048).optional(),
     login_hosts: z.array(z.string().min(1).max(253)).max(20).optional(),
+    require_vouchflow_for_2fa: z.boolean().optional(),
     // Hosts the capture observed (signup URL host, etc.) — unioned with the
     // service-name table so a new credential never lands with an empty
     // allowlist. Bare hosts or URLs; normalised server-side. The extra slot
@@ -125,6 +132,7 @@ const patchBody = z
     label: credentialLabelSchema.optional(),
     allowed_hosts: z.array(z.string().min(1).max(256)).max(50).optional(),
     login_hosts: z.array(z.string().min(1).max(253)).max(20).optional(),
+    require_vouchflow_for_2fa: z.boolean().optional(),
     edit_token: z.string().min(1).max(4096).optional(),
   })
   .strict()
@@ -137,10 +145,11 @@ const patchBody = z
       (b.fields !== undefined && Object.keys(b.fields).length > 0) ||
       b.label !== undefined ||
       b.allowed_hosts !== undefined ||
-      b.login_hosts !== undefined,
+      b.login_hosts !== undefined ||
+      b.require_vouchflow_for_2fa !== undefined,
     {
       message:
-        "at least one of value, fields, label, allowed_hosts, or login_hosts is required",
+        "at least one of value, fields, label, allowed_hosts, login_hosts, or require_vouchflow_for_2fa is required",
     },
   );
 
@@ -150,6 +159,13 @@ const addFieldBody = z.object({
   name: z.string().min(1).max(120),
   value: z.string().min(1).max(8192),
 });
+
+const putTotpBody = z
+  .object({
+    totp_secret: z.string().min(1).max(2048),
+    require_vouchflow_for_2fa: z.boolean().optional(),
+  })
+  .strict();
 
 // Destructive-action guard — an explicit confirm so a stray request can't
 // delete an account.
@@ -262,6 +278,7 @@ function sameMetadata(
   return (
     left.label === right.label &&
     left.auth_strategy === right.auth_strategy &&
+    left.require_vouchflow_for_2fa === right.require_vouchflow_for_2fa &&
     left.allowed_hosts.length === right.allowed_hosts.length &&
     left.allowed_hosts.every((value, index) => value === right.allowed_hosts[index]) &&
     left.login_hosts.length === right.login_hosts.length &&
@@ -276,9 +293,13 @@ function metadataAfterEdit(
   const next: Record<string, unknown> = { ...current };
   delete next.auth_strategy;
   delete next.login_hosts;
+  delete next.require_vouchflow_for_2fa;
   next.login_hosts = after.login_hosts;
   if (after.auth_strategy !== null) {
     next.auth_strategy = after.auth_strategy;
+  }
+  if (after.require_vouchflow_for_2fa !== undefined) {
+    next.require_vouchflow_for_2fa = after.require_vouchflow_for_2fa;
   }
   return next;
 }
@@ -321,6 +342,11 @@ export const registerVaultRoute: FastifyPluginAsync<{
           login_hosts: Array.isArray(c.metadata.login_hosts)
             ? c.metadata.login_hosts.filter((h): h is string => typeof h === "string")
             : [],
+          has_totp: hasTotpField(c.field_names),
+          require_vouchflow_for_2fa:
+            typeof c.metadata.require_vouchflow_for_2fa === "boolean"
+              ? c.metadata.require_vouchflow_for_2fa
+              : hasTotpField(c.field_names),
           favicon_domain: faviconDomain(service, c.allowed_hosts),
           created_at: c.created_at.toISOString(),
           rotated_at: c.rotated_at?.toISOString() ?? null,
@@ -468,7 +494,8 @@ export const registerVaultRoute: FastifyPluginAsync<{
       const hasMetadataInput =
         data.label !== undefined ||
         data.allowed_hosts !== undefined ||
-        data.login_hosts !== undefined;
+        data.login_hosts !== undefined ||
+        data.require_vouchflow_for_2fa !== undefined;
 
       // Backward-compatible legacy field-only PATCH (no metadata, no edit_token):
       // preserve exact pre-existing field names without trimming or 120-char rejection.
@@ -545,6 +572,9 @@ export const registerVaultRoute: FastifyPluginAsync<{
             : {}),
           ...(data.login_hosts !== undefined
             ? { login_hosts: { mode: "replace", hosts: data.login_hosts } }
+            : {}),
+          ...(data.require_vouchflow_for_2fa !== undefined
+            ? { require_vouchflow_for_2fa: data.require_vouchflow_for_2fa }
             : {}),
         });
         if ("error" in applied) {
@@ -1053,6 +1083,136 @@ export const registerVaultRoute: FastifyPluginAsync<{
       }
     },
   );
+
+  // ── set / replace authenticator TOTP key on an existing login (web) ──
+  // Preserves login + password without requiring the user to re-type them.
+  // When adding TOTP for the first time, `require_vouchflow_for_2fa` defaults
+  // to true (ON by default). When replacing an existing TOTP key, the existing
+  // Vouchflow 2FA policy is preserved (policy changes go through signed
+  // credential-mutation approvals so 2FA protection cannot be silently lowered).
+  fastify.put<{ Params: { id: string } }>(
+    "/v1/vault/credentials/:id/totp",
+    { preHandler: opts.requireWeb },
+    async (req, reply) => {
+      const auth = req.auth!;
+      if (auth.kind !== "web") return;
+      const parsed = putTotpBody.safeParse(req.body);
+      if (!parsed.success) {
+        reply.code(400).send({ error: "invalid_request", issues: parsed.error.issues });
+        return;
+      }
+      const validated = validateTotpSecret(parsed.data.totp_secret);
+      if (!validated.ok) {
+        reply.code(400).send({ error: validated.error });
+        return;
+      }
+      const target = await opts.deps.credentialStore.findByIdForAccount(
+        req.params.id,
+        auth.account_id,
+      );
+      if (target === null) {
+        reply.code(404).send({ error: "credential_not_found" });
+        return;
+      }
+      if (!isUsernamePasswordCredential(target)) {
+        reply.code(400).send({ error: "unsupported_credential_type" });
+        return;
+      }
+      try {
+        // Commit the TOTP secret and initial Vouchflow policy atomically in one
+        // compare-and-swap write so a concurrent password rotation is preserved
+        // and seed + policy can never drift apart.
+        const result = await withInMemoryCredentialLock(
+          opts.deps.credentialStore,
+          auth.account_id,
+          () =>
+            opts.deps.vault.setField(
+              target.reference,
+              auth.account_id,
+              "totp_secret",
+              validated.normalized,
+              {
+                updateMetadata: (currentMetadata, { hadTotpBefore }) => {
+                  if (hadTotpBefore) return undefined;
+                  return {
+                    ...currentMetadata,
+                    require_vouchflow_for_2fa: parsed.data.require_vouchflow_for_2fa ?? true,
+                  };
+                },
+              },
+            ),
+        );
+        const requireVouchflowFor2fa =
+          typeof result.metadata.require_vouchflow_for_2fa === "boolean"
+            ? result.metadata.require_vouchflow_for_2fa
+            : true;
+        return reply.code(200).send({
+          field_names: result.field_names,
+          rotated_at: result.rotated_at,
+          has_totp: true,
+          require_vouchflow_for_2fa: requireVouchflowFor2fa,
+        });
+      } catch (err) {
+        if (err instanceof CredentialNotFoundError) {
+          reply.code(404).send({ error: "credential_not_found" });
+          return;
+        }
+        if (err instanceof CredentialConcurrentModificationError) {
+          reply.code(409).send({ error: "credential_modified_concurrently" });
+          return;
+        }
+        throw err;
+      }
+    },
+  );
+
+  // ── remove authenticator TOTP key from an existing login (web) ──
+  fastify.delete<{ Params: { id: string } }>(
+    "/v1/vault/credentials/:id/totp",
+    { preHandler: opts.requireWeb },
+    async (req, reply) => {
+      const auth = req.auth!;
+      if (auth.kind !== "web") return;
+      const target = await opts.deps.credentialStore.findByIdForAccount(
+        req.params.id,
+        auth.account_id,
+      );
+      if (target === null) {
+        reply.code(404).send({ error: "credential_not_found" });
+        return;
+      }
+      if (!isUsernamePasswordCredential(target)) {
+        reply.code(400).send({ error: "unsupported_credential_type" });
+        return;
+      }
+      try {
+        const result = await withInMemoryCredentialLock(
+          opts.deps.credentialStore,
+          auth.account_id,
+          () => opts.deps.vault.removeFields(target.reference, auth.account_id, TOTP_FIELD_NAMES),
+        );
+        return reply.code(200).send({
+          field_names: result.field_names,
+          removed: result.removed,
+          has_totp: hasTotpField(result.field_names),
+        });
+      } catch (err) {
+        if (err instanceof CredentialNotFoundError) {
+          reply.code(404).send({ error: "credential_not_found" });
+          return;
+        }
+        if (err instanceof CredentialConcurrentModificationError) {
+          reply.code(409).send({ error: "credential_modified_concurrently" });
+          return;
+        }
+        if (err instanceof Error && err.message.includes("cannot remove all fields")) {
+          reply.code(400).send({ error: "cannot_remove_last_field" });
+          return;
+        }
+        throw err;
+      }
+    },
+  );
 };
 
 async function storeUpsert(
@@ -1084,6 +1244,28 @@ async function storeUpsert(
     reply.code(400).send({ error: "login_hosts_required" });
     return;
   }
+  const rawFields = fieldsFrom(data);
+  const normalizedFields: Record<string, string> = {};
+  let hasTotp = false;
+  for (const [k, v] of Object.entries(rawFields)) {
+    if (isTotpFieldName(k)) {
+      const validated = validateTotpSecret(v);
+      if (!validated.ok) {
+        reply.code(400).send({ error: validated.error, field: k });
+        return;
+      }
+      normalizedFields[k] = validated.normalized;
+      hasTotp = true;
+    } else {
+      normalizedFields[k] = v;
+    }
+  }
+  const effectiveRequireVouchflowFor2fa =
+    data.require_vouchflow_for_2fa !== undefined
+      ? data.require_vouchflow_for_2fa
+      : hasTotp
+        ? true
+        : undefined;
   const entry = await withInMemoryCredentialLock(opts.deps.credentialStore, accountId, () =>
     opts.deps.vault.store({
       account_id: accountId,
@@ -1091,7 +1273,7 @@ async function storeUpsert(
       service: data.service,
       ...(data.write_id !== undefined ? { write_id: data.write_id } : {}),
       ...(data.label !== undefined ? { label: data.label } : {}),
-      fields: fieldsFrom(data),
+      fields: normalizedFields,
       ...(data.type !== undefined ? { type: data.type } : {}),
       ...(data.env_var_suggestion !== undefined
         ? { env_var_suggestion: data.env_var_suggestion }
@@ -1103,6 +1285,9 @@ async function storeUpsert(
         ...(authStrategy !== undefined ? { auth_strategy: authStrategy } : {}),
         ...(data.signin_url !== undefined ? { signin_url: data.signin_url } : {}),
         ...(loginHosts !== undefined ? { login_hosts: loginHosts } : {}),
+        ...(effectiveRequireVouchflowFor2fa !== undefined
+          ? { require_vouchflow_for_2fa: effectiveRequireVouchflowFor2fa }
+          : {}),
       },
     }),
   );
@@ -1146,6 +1331,13 @@ async function storeUpsert(
           : []
         : (loginHosts ?? []),
     allowed_hosts: entry.allowed_hosts,
+    has_totp: hasTotpField(entry.field_names),
+    require_vouchflow_for_2fa:
+      persisted !== null
+        ? typeof persistedMetadata.require_vouchflow_for_2fa === "boolean"
+          ? persistedMetadata.require_vouchflow_for_2fa
+          : hasTotpField(entry.field_names)
+        : (effectiveRequireVouchflowFor2fa ?? false),
     created_at: entry.created_at,
     updated: entry.updated,
     ...(duplicateOf.length > 0

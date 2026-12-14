@@ -105,6 +105,8 @@ export interface VaultLoginResolveOptions {
 export interface VaultOtpResolveOptions {
   readonly provider?: string;
   readonly account?: string;
+  readonly approvalId?: string;
+  readonly reason?: string;
   readonly signal?: AbortSignal;
 }
 
@@ -140,7 +142,15 @@ export type VaultOtpOutcome =
   | { readonly status: "available"; readonly code: string }
   | { readonly status: "unavailable"; readonly reason?: string }
   | { readonly status: "expired"; readonly reason?: string }
-  | { readonly status: "ambiguous"; readonly reason?: string; readonly candidateCount?: number };
+  | { readonly status: "denied"; readonly reason?: string }
+  | { readonly status: "ambiguous"; readonly reason?: string; readonly candidateCount?: number }
+  | {
+      readonly status: "approval_pending";
+      readonly approvalId: string;
+      readonly approvalUrl: string;
+      readonly expiresAt?: string;
+      readonly reason?: string;
+    };
 
 export type VaultOtpResolution = { readonly code: string } | VaultOtpOutcome | null;
 

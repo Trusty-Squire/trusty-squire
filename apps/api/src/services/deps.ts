@@ -91,6 +91,11 @@ import {
 } from "./credential-fetch-approval-store.js";
 import { PrismaCredentialFetchApprovalStore } from "./prisma-credential-fetch-approval-store.js";
 import {
+  InMemoryTotpReleaseApprovalStore,
+  type TotpReleaseApprovalStore,
+} from "./totp-release-approval-store.js";
+import { PrismaTotpReleaseApprovalStore } from "./prisma-totp-release-approval-store.js";
+import {
   InMemoryTelegramLinkTokenStore,
   type TelegramLinkTokenStore,
 } from "./in-memory-telegram-link-token-store.js";
@@ -153,6 +158,8 @@ export interface ApiDeps {
   // KMS-sealed single-credential edit session tokens minted on web fetch-approval
   // claim and verified/consumed on unified PATCH /v1/vault/credentials/:id.
   credentialEditTokens: CredentialEditTokenService;
+  // Server-derived TOTP release approvals (Vouchflow-gated 2FA codes).
+  totpReleaseApprovalStore: TotpReleaseApprovalStore;
   telegramLinkTokenStore: TelegramLinkTokenStore;
   humanTakeoverStore: HumanTakeoverStore;
   // Which Vouchflow signing devices belong to which account — what the
@@ -356,12 +363,17 @@ export function buildInMemoryDeps(opts: BuildInMemoryDepsOpts): ApiDeps {
   let credentialMutationApprovalStore: CredentialMutationApprovalStore;
   let cardMutationApprovalStore: CardMutationApprovalStore;
   let credentialFetchApprovalStore: CredentialFetchApprovalStore;
+  let totpReleaseApprovalStore: TotpReleaseApprovalStore;
   if (authPrisma !== null) {
     e2eCredentialStore = new PrismaE2ECredentialStore(authPrisma);
     pendingPaymentApprovalStore = new PrismaPendingPaymentApprovalStore(authPrisma);
     credentialMutationApprovalStore = new PrismaCredentialMutationApprovalStore(authPrisma);
     cardMutationApprovalStore = new PrismaCardMutationApprovalStore(authPrisma);
     credentialFetchApprovalStore = new PrismaCredentialFetchApprovalStore(
+      authPrisma,
+      opts.now ?? (() => new Date()),
+    );
+    totpReleaseApprovalStore = new PrismaTotpReleaseApprovalStore(
       authPrisma,
       opts.now ?? (() => new Date()),
     );
@@ -385,6 +397,13 @@ export function buildInMemoryDeps(opts: BuildInMemoryDepsOpts): ApiDeps {
     );
     credentialFetchApprovalStore = new InMemoryCredentialFetchApprovalStore(
       opts.now ?? (() => new Date()),
+    );
+    totpReleaseApprovalStore = new InMemoryTotpReleaseApprovalStore(
+      opts.now ?? (() => new Date()),
+      vaultAuditStore,
+      persistedVaultAuditStore instanceof InMemoryVaultAuditStore
+        ? persistedVaultAuditStore
+        : undefined,
     );
   }
   const paymentAuditStore: PaymentAuditStore =
@@ -541,6 +560,7 @@ export function buildInMemoryDeps(opts: BuildInMemoryDepsOpts): ApiDeps {
     cardMutationApprovalStore,
     credentialFetchApprovalStore,
     credentialEditTokens,
+    totpReleaseApprovalStore,
     telegramLinkTokenStore,
     humanTakeoverStore,
     vouchflowDeviceStore,

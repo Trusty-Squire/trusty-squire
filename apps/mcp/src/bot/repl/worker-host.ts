@@ -1222,6 +1222,8 @@ export interface WireReplWorkerHostOptions extends Omit<
 > {
   /** Total deadline (ms) across wire abort + in-flight receipt collection on disconnect (default 2000ms). */
   disconnectRecoveryTimeoutMs?: number;
+  /** Sees every successful broker RPC result (e.g. to surface a captcha challenge the snippet dropped). */
+  onRpcResult?: (method: string, result: unknown) => void;
 }
 
 /**
@@ -1246,6 +1248,7 @@ export function createWireReplWorkerHost(
   const {
     disconnectRecoveryTimeoutMs = 2_000,
     onDisconnect: callerOnDisconnect,
+    onRpcResult,
     ...hostOptions
   } = options ?? {};
 
@@ -1267,6 +1270,7 @@ export function createWireReplWorkerHost(
       inFlightWireCalls.set(callId, { wireRequestId, settledReply });
       try {
         const reply = await rawPromise;
+        if (reply.ok) onRpcResult?.(method, reply.result);
         return {
           ok: reply.ok,
           ...(reply.ok ? { result: reply.result } : {}),
