@@ -4,6 +4,8 @@
 
 import Fastify from "fastify";
 import { SKILL_SCHEMA_VERSION } from "@trusty-squire/skill-schema";
+import { registerPlaybooks } from "./routes/playbooks.js";
+import { InMemoryPlaybookStore, type PlaybookStore } from "./playbook-store.js";
 import { registerSkillsRoute } from "./routes/skills.js";
 import { registerAdminRoutes } from "./routes/admin.js";
 import { registerAdminDashboardRoute } from "./routes/admin-dashboard.js";
@@ -40,6 +42,7 @@ function numEnv(name: string, fallback: number): number {
 
 export interface BuildServerOpts {
   skillStore?: SkillStore;
+  playbookStore?: PlaybookStore;
   extractFailureStore?: ExtractFailureStore;
   // Closed-loop Phase 5. In-memory by default; production wires a
   // Prisma-backed store at boot.
@@ -144,6 +147,11 @@ export async function buildServer(opts: BuildServerOpts = {}): Promise<ReturnTyp
   const demotionWebhookUrl =
     opts.demotionWebhookUrl ?? process.env.TRUSTY_SQUIRE_DEMOTION_WEBHOOK_URL;
   const skillVerifyPublicKey = opts.skillVerifyPublicKey ?? process.env.SKILL_VERIFY_PUBLIC_KEY;
+  await fastify.register(registerPlaybooks, {
+    store: opts.playbookStore ?? new InMemoryPlaybookStore(),
+    signer,
+    apiBase: opts.apiBase ?? process.env.TRUSTY_SQUIRE_API_BASE ?? "https://trusty-squire-api.fly.dev",
+  });
   await fastify.register(registerSkillsRoute, {
     store: skillStore,
     signer,
@@ -292,11 +300,13 @@ if (import.meta.url === `file://${process.argv[1]}`) {
     process.env.REGISTRY_DATABASE_URL !== undefined &&
     process.env.REGISTRY_DATABASE_URL.length > 0
   ) {
+    const { PrismaPlaybookStore } = await import("./prisma-playbook-store.js");
     const { PrismaSkillStore } = await import("./prisma-skill-store.js");
     const { PrismaExtractFailureStore } = await import("./prisma-extract-failure-store.js");
     const { PrismaBotFailureStore } = await import("./prisma-bot-failure-store.js");
     const { PrismaProvisionEventStore } = await import("./prisma-provision-event-store.js");
     serverOpts = {
+      playbookStore: await PrismaPlaybookStore.fromEnv(),
       skillStore: await PrismaSkillStore.fromEnv(),
       extractFailureStore: await PrismaExtractFailureStore.fromEnv(),
       // Phase 5 — without this, every restart wipes the 14-day

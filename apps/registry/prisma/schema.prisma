@@ -539,3 +539,42 @@ model OpenIssue {
   @@index([status])
   @@index([service])
 }
+
+model PlaybookRecord {
+  id                   String                  @id
+  domain               String
+  verb                 String
+  version              Int
+  title                String
+  notes                String
+  code                 String
+  allowed_origins      String[]
+  status               String                  @default("active")
+  runs_succeeded       Int                     @default(0)
+  runs_failed          Int                     @default(0)
+  consecutive_failures Int                     @default(0)
+  signature            String
+  signed_by            String
+  signed_at            DateTime
+  account_id           String
+  created_at           DateTime                @default(now())
+  outcomes             PlaybookOutcomeRecord[]
+
+  // The partial unique index for active versions lives in the migration.
+  @@unique([domain, verb, version])
+  @@index([account_id, created_at])
+}
+
+model PlaybookOutcomeRecord {
+  id          String         @id @default(uuid())
+  account_id  String
+  run_id      String
+  playbook_id String
+  playbook    PlaybookRecord @relation(fields: [playbook_id], references: [id])
+  outcome     String
+  reason      String?
+  created_at  DateTime       @default(now())
+
+  @@unique([account_id, run_id])
+  @@index([playbook_id, created_at])
+}

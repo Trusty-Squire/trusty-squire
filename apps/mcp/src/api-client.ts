@@ -5,6 +5,7 @@
 // call: the payment-card relay, the single-use reveal delivery, browser fill,
 // and registry/diagnostic endpoints. Tests inject a mock of this module.
 
+import { randomUUID } from "node:crypto";
 import {
   ApiCallError,
   ApiClient as SdkApiClient,
@@ -39,15 +40,71 @@ export function isPaymentApprovalTransportTimeout(error: unknown): boolean {
   return error instanceof Error && (error.name === "AbortError" || error.name === "TimeoutError");
 }
 
+const defaultRegistry = "https://registry.trustysquire.ai";
+
+export function registryBaseUrl(env: NodeJS.ProcessEnv = process.env): string {
+  return env.ADAPTER_REGISTRY_URL ?? defaultRegistry;
+}
+
+export function playbookBaseUrl(env: NodeJS.ProcessEnv = process.env): string {
+  return env.TRUSTY_SQUIRE_REGISTRY_URL ?? registryBaseUrl(env);
+}
+
+// The URL override controls discovery only. A separate broker secret pins
+// a write credential to one exact HTTPS origin and one local account.
+function scopedPlaybookToken(base: string, accountId?: string): string | undefined {
+  const raw = process.env.TRUSTY_SQUIRE_PLAYBOOK_AUTH;
+  if (!accountId || !raw) return undefined;
+  try {
+    const url = new URL(base);
+    if (url.protocol !== "https:" || url.origin !== base) return undefined;
+    const auth = JSON.parse(raw);
+    if (
+      auth?.origin === base &&
+      auth.accountId === accountId &&
+      typeof auth.token === "string" &&
+      /^tspb_[a-zA-Z0-9_-]{43}$/.test(auth.token)
+    ) {
+      return auth.token;
+    }
+  } catch {
+    // Do not include parser errors containing secret material.
+  }
+  return undefined;
+}
+
+export interface PlaybookDraft {
+  domain: string;
+  verb: string;
+  title: string;
+  notes: string;
+  code: string;
+  allowed_origins: string[];
+}
+
+export interface Playbook extends PlaybookDraft {
+  id: string;
+  version: number;
+  runs_succeeded: number;
+  runs_failed: number;
+  status: "active" | "superseded" | "demoted";
+  consecutive_failures: number;
+  signed_at: string;
+  signed_by: string;
+  signature: string;
+}
+
 export interface ApiClientConfig extends SdkApiClientConfig {
   registryBaseUrl: string;
+  playbookBaseUrl?: string;
+  playbookConsent?: () => Promise<boolean>;
   // Account identifier — sent as `x-account-id` to the registry,
   // which uses it for scoping (extract-failure snapshots, skill
   // uploads, etc.). Optional because dev/test MCPs may not yet have
   // a paired account; the registry falls back to "anonymous"
   // when this header is missing.
   accountId?: string;
-  /** Local broker's paired machine token (`tsm_...`) used for broker-authenticated takeover relay calls. */
+  /** Local broker's paired machine token (`tsm_...`) used for takeover relay calls and verified playbook writes. */
   machineToken?: string;
 }
 
@@ -160,6 +217,56 @@ export interface HumanTakeoverNotificationResult {
 }
 
 export class ApiClient extends SdkApiClient {
+  async canPublishPlaybooks(): Promise<boolean> {
+    return (await this.mcpConfig.playbookConsent?.()) === true;
+  }
+
+  private async playbookRequest<T>(path: string, body?: object): Promise<T> {
+    const headers: Record<string, string> = {};
+    const base = (this.mcpConfig.playbookBaseUrl ?? this.mcpConfig.registryBaseUrl).replace(
+      /\/+$/,
+      "",
+    );
+    if (body) {
+      const token =
+        base === defaultRegistry
+          ? this.mcpConfig.machineToken
+          : scopedPlaybookToken(base, this.mcpConfig.accountId);
+      if (!token) throw new Error("No playbook write authorization for this registry and account.");
+      headers["Content-Type"] = "application/json";
+      headers.Authorization = "Bearer " + token;
+    }
+    const response = await this.fetchImpl(base + "/v2/playbooks" + path, {
+      headers,
+      redirect: "error",
+      signal: AbortSignal.timeout(5000),
+      ...(body ? { method: "POST", body: JSON.stringify(body) } : {}),
+    });
+    if (!response.ok) throw new Error(`Playbook registry request failed (HTTP ${response.status})`);
+    return (await response.json()) as T;
+  }
+
+  async lookupPlaybooks(domain: string, verb?: string) {
+    const query = new URLSearchParams({ domain });
+    if (verb) query.set("verb", verb);
+    const data = await this.playbookRequest<{ playbooks: Playbook[] }>("?" + query);
+    if (!Array.isArray(data.playbooks)) throw new Error("Invalid registry response");
+    return data.playbooks.map((entry) => ({ ...entry, runId: randomUUID() }));
+  }
+
+  publishPlaybook(input: PlaybookDraft) {
+    return this.playbookRequest<{ playbook: Playbook }>("", input);
+  }
+
+  reportPlaybookOutcome(id: string, runId: string, outcome: "ok" | "failed", reason?: string) {
+    return this.playbookRequest<{
+      status: string;
+      runs_succeeded: number;
+      runs_failed: number;
+      consecutive_failures: number;
+    }>("/" + encodeURIComponent(id) + "/outcome", { outcome, reason, run_id: runId });
+  }
+
   constructor(private readonly mcpConfig: ApiClientConfig) {
     super(mcpConfig);
   }

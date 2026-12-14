@@ -123,6 +123,12 @@ importers:
       '@trusty-squire/skill-schema':
         specifier: workspace:0.1.7
         version: link:../../packages/skill-schema
+      acorn:
+        specifier: ^8.16.0
+        version: 8.16.0
+      acorn-walk:
+        specifier: ^8.3.5
+        version: 8.3.5
       better-sqlite3:
         specifier: ^12.10.0
         version: 12.11.1
@@ -202,6 +208,12 @@ importers:
       '@trusty-squire/skill-schema':
         specifier: workspace:*
         version: link:../../packages/skill-schema
+      acorn:
+        specifier: ^8.16.0
+        version: 8.16.0
+      acorn-walk:
+        specifier: ^8.3.5
+        version: 8.3.5
       canonicalize:
         specifier: ^2.0.0
         version: 2.1.0
@@ -211,6 +223,9 @@ importers:
       semver:
         specifier: ^7.6.3
         version: 7.8.0
+      tldts:
+        specifier: ^7.0.30
+        version: 7.0.30
       zod:
         specifier: ^3.23.8
         version: 3.25.76
@@ -2756,13 +2771,11 @@ packages:
     engines: {node: '>=0.4.0'}
     dependencies:
       acorn: 8.16.0
-    dev: true
 
   /acorn@8.16.0:
     resolution: {integrity: sha512-UVJyE9MttOsBQIDKw1skb9nAwQuR5wuGD3+82K6JgJlm/Y+KI92oNsMNGZCYdDsVtRHSak0pcV5Dno5+4jh9sw==}
     engines: {node: '>=0.4.0'}
     hasBin: true
-    dev: true
 
   /ajv-formats@2.1.1(ajv@8.20.0):
     resolution: {integrity: sha512-Wx0Kx52hxE7C18hkMEggYlEifqWZtYaRgouJor+WMdPnQyEK13vgEWyVNup7SoeeoLMsr4kf5h6dOW11I15MUA==}
