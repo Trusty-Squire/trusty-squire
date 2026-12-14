@@ -16,6 +16,7 @@ const api = vi.hoisted(() => {
   return { apiGet: vi.fn(), apiPost: vi.fn(), ApiError };
 });
 const router = vi.hoisted(() => ({ replace: vi.fn() }));
+const navigation = vi.hoisted(() => ({ navigateTo: vi.fn() }));
 const vouchflow = vi.hoisted(() => ({ signPayload: vi.fn() }));
 const pairing = vi.hoisted(() => ({
   getPairingState: vi.fn(),
@@ -28,6 +29,7 @@ vi.mock("next/navigation", () => ({
   useRouter: () => router,
   usePathname: () => "/vault/fetch/fetch_1",
 }));
+vi.mock("../../../../lib/navigation", () => navigation);
 vi.mock("../../../../lib/api", () => ({
   ApiError: api.ApiError,
   apiGet: api.apiGet,
@@ -283,7 +285,7 @@ describe("credential fetch approval page", () => {
     await user.click(await screen.findByRole("button", { name: "Approve reveal" }));
 
     await waitFor(() =>
-      expect(router.replace).toHaveBeenCalledWith("/login?next=/vault/fetch/fetch_1"),
+      expect(navigation.navigateTo).toHaveBeenCalledWith("/login?next=/vault/fetch/fetch_1"),
     );
     expect(screen.queryByText(/mandate_signer_not_authorized/)).toBeNull();
     // One attempt, never a retry loop.
@@ -391,7 +393,14 @@ describe("credential fetch approval page", () => {
   // A passkey enrolled mid-flow claims this browser, so the refusal that
   // follows is a wrong-account one — bouncing to login could not help.
   it("treats a passkey enrolled mid-flow as a claim, then explains rather than redirects", async () => {
-    pairing.getPairingState.mockResolvedValueOnce({ enrolled: false, deviceId: null });
+    vouchflow.signPayload
+      .mockRejectedValueOnce(
+        Object.assign(new Error("Recovery required"), {
+          code: "passkey_recovery_required",
+          reason: "unregistered_passkey",
+        }),
+      )
+      .mockResolvedValue({ assertion: "signed-fetch-jws" });
     // The mount claim finds nothing enrolled yet; only the setup below claims.
     pairing.registerEnrolledDevice.mockResolvedValueOnce(false).mockResolvedValue(true);
     render(<CredentialFetchApprovalPage />);
@@ -399,7 +408,7 @@ describe("credential fetch approval page", () => {
 
     await user.click(await screen.findByRole("button", { name: "Approve reveal" }));
     await user.click(await screen.findByRole("button", { name: /set up passkey/i }));
-    await waitFor(() => expect(pairing.registerEnrolledDevice).toHaveBeenCalled());
+    await waitFor(() => expect(pairing.registerEnrolledDevice).toHaveBeenCalledTimes(2));
 
     api.apiPost.mockRejectedValue(new api.ApiError("mandate_signer_not_authorized", 403));
     await user.click(await screen.findByRole("button", { name: "Approve reveal" }));
@@ -407,17 +416,95 @@ describe("credential fetch approval page", () => {
     await waitFor(() =>
       expect(screen.getByText(/request belongs to another Trusty Squire account/i)).toBeTruthy(),
     );
-    expect(router.replace).not.toHaveBeenCalled();
+    expect(navigation.navigateTo).not.toHaveBeenCalled();
   });
 
-  it("does not submit when no passkey is enrolled", async () => {
-    pairing.getPairingState.mockResolvedValue({ enrolled: false });
+  it("signs directly without login even when local IndexedDB enrollment is cold", async () => {
+    pairing.getPairingState.mockResolvedValue({ enrolled: false, deviceId: null });
     render(<CredentialFetchApprovalPage />);
     const user = userEvent.setup();
+
+    await user.click(await screen.findByRole("button", { name: "Approve reveal" }));
+    await waitFor(() => expect(vouchflow.signPayload).toHaveBeenCalledTimes(1));
+    expect(api.apiPost).toHaveBeenCalledWith("/v1/vault/fetch-approvals/fetch_1/approve", {
+      jws: "signed-fetch-jws",
+    });
+    expect(await screen.findByText(/agent can now read this secret once/i)).toBeTruthy();
+  });
+
+  it("reveals PasskeySetup when signPayload fails with recovery required", async () => {
+    vouchflow.signPayload.mockRejectedValueOnce(
+      Object.assign(new Error("Recovery required"), {
+        code: "passkey_recovery_required",
+        reason: "unregistered_passkey",
+      }),
+    );
+    render(<CredentialFetchApprovalPage />);
+    const user = userEvent.setup();
+
     await user.click(await screen.findByRole("button", { name: "Approve reveal" }));
     expect(api.apiPost).not.toHaveBeenCalled();
     const setup = await screen.findByRole("button", { name: /set up passkey/i });
     expect(setup.classList.contains("btn-primary")).toBe(true);
+  });
+
+  it("preserves Approve reveal on cold-cache not_found_or_cancelled while offering setup", async () => {
+    vouchflow.signPayload.mockRejectedValueOnce(
+      Object.assign(new Error("Passkey recovery could not complete."), {
+        code: "passkey_recovery_required",
+        reason: "not_found_or_cancelled",
+      }),
+    );
+    render(<CredentialFetchApprovalPage />);
+    const user = userEvent.setup();
+
+    await user.click(await screen.findByRole("button", { name: "Approve reveal" }));
+    expect(await screen.findByText(/cancelled or no passkey was found/i)).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Approve reveal" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Sign in and set up passkey" })).toBeTruthy();
+  });
+
+  it("keeps Approve reveal and hides setup when biometric signing is cancelled", async () => {
+    vouchflow.signPayload.mockRejectedValueOnce(
+      Object.assign(new Error("Cancelled"), { code: "biometric_cancelled" }),
+    );
+    render(<CredentialFetchApprovalPage />);
+    const user = userEvent.setup();
+
+    await user.click(await screen.findByRole("button", { name: "Approve reveal" }));
+    expect(await screen.findByText(/Passkey verification was cancelled/i)).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Approve reveal" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: /set up passkey/i })).toBeNull();
+  });
+
+  it("redirects top-level on 401 and keeps setup visible if claim returns false", async () => {
+    vouchflow.signPayload.mockRejectedValueOnce(
+      Object.assign(new Error("Recovery required"), {
+        code: "passkey_recovery_required",
+        reason: "unregistered_passkey",
+      }),
+    );
+    const originalGet = api.apiGet.getMockImplementation()!;
+    api.apiGet
+      .mockImplementationOnce(originalGet)
+      .mockRejectedValueOnce(new api.ApiError("web_session_required", 401));
+    render(<CredentialFetchApprovalPage />);
+    const user = userEvent.setup();
+
+    await user.click(await screen.findByRole("button", { name: "Approve reveal" }));
+    await user.click(await screen.findByRole("button", { name: "Sign in and set up passkey" }));
+
+    await waitFor(() =>
+      expect(navigation.navigateTo).toHaveBeenCalledWith("/login?next=/vault/fetch/fetch_1"),
+    );
+    expect(pairing.pairDevice).not.toHaveBeenCalled();
+
+    // When signed in (200) and claim returns false, keep setup visible with error.
+    api.apiGet.mockImplementation(originalGet);
+    pairing.registerEnrolledDevice.mockResolvedValue(false);
+    await user.click(screen.getByRole("button", { name: "Sign in and set up passkey" }));
+    expect(await screen.findByText(/couldn't verify this device's passkey/i)).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Sign in and set up passkey" })).toBeTruthy();
   });
 
   it("keeps a removed browser unclaimed on mount and requires explicit re-enrollment", async () => {

@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useState } from "react";
-import { useParams, useRouter } from "next/navigation";
+import { useParams } from "next/navigation";
 import { decryptCard, type E2EBlob } from "@trusty-squire/vault/e2e";
 import { sealToRecipient } from "@trusty-squire/vault/hpke";
 import { WrongAccountNotice } from "../../../components/WrongAccountNotice";
@@ -10,14 +10,21 @@ import { CardEntry } from "../../../components/CardEntry";
 import { PasskeySetup } from "../../../components/PasskeySetup";
 import { ApiError, apiGet, apiPost } from "../../../lib/api";
 import { CARD_UNLOCK_FAILED, cardUnlockError, errorText } from "../../../lib/error-text";
+import { navigateTo } from "../../../lib/navigation";
 import { formatCardIdentity } from "../../../lib/wallet";
 import {
-  getPairingState,
+  BIOMETRIC_CANCELLED_MESSAGE,
+  DEVICE_CLAIM_FAILED_MESSAGE,
+  isAmbiguousPasskeyRecovery,
+  isBiometricCancelled,
+  isPasskeyRecoveryRequired,
   isPaymentPasskeyUnavailable,
+  isUnlinkedSigningDevice,
   pairDevice,
+  PASSKEY_RECOVERY_CANCELLED_OR_MISSING_MESSAGE,
   registerEnrolledDevice,
+  WRONG_ACCOUNT_DEVICE_MESSAGE,
 } from "../../../lib/pairing";
-import { isUnlinkedSigningDevice, WRONG_ACCOUNT_DEVICE_MESSAGE } from "../../../lib/pairing";
 import { getVouchflow } from "../../../lib/vouchflow";
 import {
   hostStatus,
@@ -112,7 +119,6 @@ function formatAmount(amountCents: number, currency: string): string {
 
 export default function PaymentApprovalPage() {
   const { id } = useParams<{ id: string }>();
-  const router = useRouter();
   const [ceremony, setCeremony] = useState<CeremonyApproval | null>(null);
   const [approval, setApproval] = useState<Approval | null>(null);
   const [submitted, setSubmitted] = useState(false);
@@ -126,6 +132,7 @@ export default function PaymentApprovalPage() {
   } | null>(null);
   const [cardMetadataError, setCardMetadataError] = useState<string | null>(null);
   const [needsPasskeySetup, setNeedsPasskeySetup] = useState(false);
+  const [offerPasskeySetup, setOfferPasskeySetup] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [jitOrigin, setJitOrigin] = useState<boolean | null>(null);
 
@@ -155,8 +162,8 @@ export default function PaymentApprovalPage() {
       requireWindow();
       return;
     }
-    router.replace(loginUrl(`/vault/pay/${encodeURIComponent(id)}`));
-  }, [id, inSheet, loginUrl, requireWindow, router]);
+    navigateTo(loginUrl(`/vault/pay/${encodeURIComponent(id)}`));
+  }, [id, inSheet, loginUrl, requireWindow]);
 
   useEffect(() => {
     let cancelled = false;
@@ -249,12 +256,6 @@ export default function PaymentApprovalPage() {
         requireWindow();
         return;
       }
-      const pairing = await getPairingState();
-      if (!pairing.enrolled) {
-        if (inSheet) requireWindow();
-        else setNeedsPasskeySetup(true);
-        return;
-      }
       const publicKeyHash = await crypto.subtle.digest(
         "SHA-256",
         fromBase64Url(ceremony.operator_pubkey),
@@ -306,13 +307,29 @@ export default function PaymentApprovalPage() {
       });
       setSubmitted(true);
       setNeedsPasskeySetup(false);
+      setOfferPasskeySetup(false);
     } catch (err) {
-      if (inSheet && (isFramePasskeyFailure(err) || isPaymentPasskeyUnavailable(err))) {
+      if (
+        inSheet &&
+        (isFramePasskeyFailure(err) ||
+          isPasskeyRecoveryRequired(err) ||
+          isPaymentPasskeyUnavailable(err))
+      ) {
         requireWindow();
         return;
       }
-      if (isPaymentPasskeyUnavailable(err)) {
+      if (isAmbiguousPasskeyRecovery(err)) {
+        setOfferPasskeySetup(true);
+        setError(PASSKEY_RECOVERY_CANCELLED_OR_MISSING_MESSAGE);
+        return;
+      }
+      if (isPasskeyRecoveryRequired(err) || isPaymentPasskeyUnavailable(err)) {
         setNeedsPasskeySetup(true);
+        setOfferPasskeySetup(false);
+        return;
+      }
+      if (isBiometricCancelled(err)) {
+        setError(BIOMETRIC_CANCELLED_MESSAGE);
         return;
       }
       setError(
@@ -351,8 +368,12 @@ export default function PaymentApprovalPage() {
     try {
       await apiGet("/v1/vault/e2e");
       await pairDevice({ forceNew });
-      await registerEnrolledDevice();
+      const claimed = await registerEnrolledDevice();
+      if (!claimed) {
+        throw new Error(DEVICE_CLAIM_FAILED_MESSAGE);
+      }
       setNeedsPasskeySetup(false);
+      setOfferPasskeySetup(false);
     } catch (err) {
       if (err instanceof ApiError && err.status === 401) {
         redirectToLogin();
@@ -511,14 +532,24 @@ export default function PaymentApprovalPage() {
             {needsCard || jitReviewBlocked ? null : needsPasskeySetup ? (
               <PasskeySetup onSetup={setUpPasskey} busy={busy || denying} cardName={cardLine} />
             ) : (
-              <button
-                className={`${styles.btn} ${styles.btnPay}`}
-                type="button"
-                onClick={() => void prepareApproval()}
-                disabled={busy || denying}
-              >
-                {busy ? "Approving…" : "Approve payment"}
-              </button>
+              <>
+                <button
+                  className={`${styles.btn} ${styles.btnPay}`}
+                  type="button"
+                  onClick={() => void prepareApproval()}
+                  disabled={busy || denying}
+                >
+                  {busy ? "Approving…" : "Approve payment"}
+                </button>
+                {offerPasskeySetup && (
+                  <PasskeySetup
+                    onSetup={setUpPasskey}
+                    busy={busy || denying}
+                    cardName={cardLine}
+                    variant="secondary"
+                  />
+                )}
+              </>
             )}
             <button
               className={`${styles.btn} ${styles.btnDangerOutline}`}

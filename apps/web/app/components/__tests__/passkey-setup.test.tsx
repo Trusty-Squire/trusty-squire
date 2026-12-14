@@ -50,3 +50,17 @@ it("retries recovery and requires a card-specific confirmation before creating",
   await waitFor(() => expect(onSetup).toHaveBeenCalledTimes(3));
   expect(onSetup).toHaveBeenLastCalledWith(true);
 });
+
+it("renders setup failures visibly as alerts and supports secondary styling", async () => {
+  const onSetup = vi.fn().mockRejectedValueOnce(new Error("Device claim failed."));
+  const user = userEvent.setup();
+  render(<PasskeySetup onSetup={onSetup} variant="secondary" />);
+
+  const button = screen.getByRole("button", { name: "Sign in and set up passkey" });
+  expect(button.classList.contains("btn-secondary")).toBe(true);
+
+  await user.click(button);
+  const alert = await screen.findByRole("alert");
+  expect(alert.textContent).toBe("Device claim failed.");
+  expect(screen.getByRole("button", { name: "Sign in and set up passkey" })).toBeTruthy();
+});

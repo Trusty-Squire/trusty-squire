@@ -159,6 +159,21 @@ describe("fetch approval page in another app's sheet", () => {
     });
   });
 
+  it("hands off to a window when passkey recovery fails inside an embedded sheet", async () => {
+    openAs(`?embed=sheet&return_origin=${encodeURIComponent(APP)}`);
+    vouchflow.signPayload.mockRejectedValue(
+      Object.assign(new Error("Passkey recovery could not complete."), {
+        code: "passkey_recovery_required",
+        reason: "not_found_or_cancelled",
+      }),
+    );
+    render(<CredentialFetchApprovalPage />);
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole("button", { name: "Approve reveal" }));
+    expect(await screen.findByRole("button", { name: "Continue in a new window" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: /set up passkey/i })).toBeNull();
+  });
+
   it("ignores an embed request whose return origin is not https", async () => {
     openAs("?embed=sheet&return_origin=http%3A%2F%2Fevil.test");
     render(<CredentialFetchApprovalPage />);
