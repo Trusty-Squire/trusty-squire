@@ -72,6 +72,8 @@ The worker exposes only \`browser\`, \`page\`, and \`vault\` globals (plus bound
 
 For signup identity fields, call \`page.fillIdentity(target, field)\` with field \`first_name\`, \`last_name\`, \`full_name\`, \`birthday\`, or \`country\` instead of typing or asking the user: the broker types the value from the signed-in Google account's profile (legal name, else display name; country only from an explicit home address; \`select: true\` for dropdowns) and returns \`{ status: "filled", field, source }\` or \`{ status: "needs_value", field, reason }\`, never the value. A \`value\` you pass wins over the profile. On \`needs_value\`, ask the user for that field; never invent identity values.
 
+A page \`target\` is an element from \`page.observe()\`, its \`ref\` string, \`{ kind: "ref", ref }\`, or \`{ kind: "selector", selector }\`.
+
 Same-origin \`page.evaluate()\` is permitted; cross-origin \`frame.evaluate()\` is hard-refused. Secrets stay inside the privileged broker; payments and sensitive credential actions require approval and durable WAL journaling. Pass \`url\` (plus optional \`profile\` for an isolated durable profile or \`ephemeral: true\` for a disposable context) to start a browser session, \`sessionId\` to continue one, or omit all to run sessionless vault calls. Pass \`close: true\` when done. Returns bounded output and structured \`receipts\`."
 `;
 
