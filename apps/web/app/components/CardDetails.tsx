@@ -3,7 +3,8 @@
 import { decryptCard, type E2EBlob } from "@trusty-squire/vault/e2e";
 import { apiGet } from "../lib/api";
 import { cardUnlockError } from "../lib/error-text";
-import { evaluatePrf } from "../lib/passkey";
+import { approvalErrorMessage } from "../lib/pairing";
+import { getVouchflow } from "../lib/vouchflow";
 import { type CardMeta } from "../lib/wallet";
 
 // The stored blob shape (CardEntry writes it): the E2E ciphertext plus the
@@ -57,9 +58,23 @@ export async function unlockCard(cardId: string): Promise<RevealedCard> {
     const { blob } = await apiGet<{ blob: string }>(`/v1/vault/e2e/${cardId}`);
     const stored = JSON.parse(blob) as StoredCard;
     try {
-      key = await evaluatePrf(fromBase64(stored.prf_salt));
-    } catch {
-      throw new Error("This device can't use passkeys, or the request was cancelled.");
+      const sign = await getVouchflow().signPayload({
+        context: "vault_card_reveal",
+        payload: { card_id: cardId },
+        minConfidence: "low",
+        prfSalt: fromBase64(stored.prf_salt),
+      });
+      key = sign.prfResult;
+    } catch (err) {
+      if (err instanceof Error && (
+        err.name === "NotAllowedError" || ("code" in err && err.code === "biometric_cancelled")
+      )) {
+        throw new Error("Passkey verification was cancelled. Your card is still hidden.");
+      }
+      throw new Error(approvalErrorMessage(err, "Couldn't verify your passkey."));
+    }
+    if (key === undefined) {
+      throw new Error("This passkey couldn't unlock your card (PRF unavailable).");
     }
     let decrypted: Record<string, unknown>;
     try {
