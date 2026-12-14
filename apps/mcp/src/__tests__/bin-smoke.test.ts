@@ -284,7 +284,7 @@ describe("launched through a bin symlink", () => {
       saved_at: new Date().toISOString(),
     });
     const profile = path.join(home, ".trusty-squire", "chrome-profile");
-    await fs.mkdir(profile, { recursive: true });
+    await fs.mkdir(profile, { recursive: true, mode: 0o700 });
     await fs.writeFile(
       path.join(profile, "trusty-squire-broker-account.json"),
       JSON.stringify({ version: 1, accountId: "smoke-account" }),

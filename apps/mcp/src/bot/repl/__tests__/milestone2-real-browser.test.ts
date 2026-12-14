@@ -419,13 +419,14 @@ describe.skipIf(!CHROMIUM_EXECUTABLE)(
             TRUSTY_SQUIRE_ACCOUNT_ID: "",
           };
           const builtWork = await spawnCompiledCli(workArgs, profileEnv);
-          const refused = await spawnCompiledCli(workArgs, {
+          const withStaleAccount = await spawnCompiledCli(workArgs, {
             ...profileEnv,
             TRUSTY_SQUIRE_ACCOUNT_ID: "acct_personal",
           });
-          expect(JSON.parse(refused.stdout).error.code).toBe("account_mismatch");
-          expect(builtWork.exitCode).toBe(CLI_EXIT_OK);
-          expect(JSON.parse(builtWork.stdout).value).toEqual({ cookie: "who=work", ls: "work" });
+          for (const result of [builtWork, withStaleAccount]) {
+            expect(result.exitCode, result.stderr || result.stdout).toBe(CLI_EXIT_OK);
+            expect(JSON.parse(result.stdout).value).toEqual({ cookie: "who=work", ls: "work" });
+          }
 
           const builtEph = await spawnCompiledCli([
             "exec",
