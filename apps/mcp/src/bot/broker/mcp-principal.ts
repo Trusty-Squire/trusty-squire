@@ -30,6 +30,8 @@ export class InProcessOperatorPrincipal implements OperatorRpcTransport {
     readonly principal: BrokerPrincipal,
     private readonly operator: OperatorBroker,
     private readonly guard: SessionGuard,
+    /** Named profile opened when a REPL session asks for neither a profile nor ephemeral. */
+    private readonly defaultProfile?: string,
   ) {}
 
   private async account(): Promise<BrokerAccount | undefined> {
@@ -149,6 +151,8 @@ export class InProcessOperatorPrincipal implements OperatorRpcTransport {
     if (this.closed) throw new BrokerRefusal("broker_lost", "MCP connection is closed");
     if (signal?.aborted) throw signal.reason;
     const account = await this.account();
+    const profile =
+      options?.profile ?? (options?.ephemeral === true ? undefined : this.defaultProfile);
     const onAbort = () => this.operator.cancel(this.principal, requestId);
     signal?.addEventListener("abort", onAbort, { once: true });
     try {
@@ -169,7 +173,7 @@ export class InProcessOperatorPrincipal implements OperatorRpcTransport {
                     {
                       serviceUrl: url,
                       repl: true,
-                      ...(options?.profile !== undefined ? { profile: options.profile } : {}),
+                      ...(profile !== undefined ? { profile } : {}),
                       ...(options?.ephemeral === true ? { ephemeral: true } : {}),
                       ...(options?.ephemeralIdleTtlMs !== undefined
                         ? { ephemeralIdleTtlMs: options.ephemeralIdleTtlMs }

@@ -44,7 +44,7 @@ jobs:
           node-version: 20.11.0
           cache: pnpm
       - name: Install MCP dependency tree
-        run: pnpm install --frozen-lockfile --filter '@trusty-squire/mcp...' --filter '@trusty-squire/api...' --filter '@trusty-squire/web...'
+        run: pnpm install --frozen-lockfile --filter 'trusty-squire' --filter '@trusty-squire/mcp...' --filter '@trusty-squire/api...' --filter '@trusty-squire/web...'
       - name: Install production sign-in display helpers
         run: sudo apt-get update && sudo apt-get install -y xvfb x11vnc novnc websockify
       - name: Build MCP workspace dependencies

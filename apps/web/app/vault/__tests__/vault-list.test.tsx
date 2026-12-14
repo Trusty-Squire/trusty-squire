@@ -122,6 +122,9 @@ function mockLists(
     }
     if (path === "/v1/vault/credentials") return Promise.resolve({ credentials: creds });
     if (path === "/v1/vault/e2e") return Promise.resolve(cards);
+    if (path === "/v1/vault/e2e/card_legacy") {
+      return Promise.resolve({ blob: JSON.stringify({ prf_salt: btoa("legacy") }) });
+    }
     if (path.includes("type=vault.payment_executed")) {
       if (paymentEvents instanceof Error) return Promise.reject(paymentEvents);
       return Promise.resolve({ events: paymentEvents, next_before: null });
@@ -152,6 +155,7 @@ describe("vault console v4 — Payment Cards, Credentials & Approvals", () => {
     mockLists([FULL_CARD], [SAMPLE_CRED]);
     const { container } = render(<VaultPage />);
     await waitFor(() => expect(screen.getByText("Payment Cards")).toBeTruthy());
+    expect(screen.queryByText("Payment")).toBeNull();
     expect(screen.queryByText(/Already keep logins/)).toBeNull();
     const text = container.textContent ?? "";
     expect(text.indexOf("Payment Cards")).toBeGreaterThanOrEqual(0);
@@ -464,6 +468,14 @@ describe("vault console v4 — Payment Cards, Credentials & Approvals", () => {
     render(<VaultPage />);
     await waitFor(() => expect(screen.getByText("Old card")).toBeTruthy());
     expect(screen.getByText(/Re-add to show/)).toBeTruthy();
+    const user = userEvent.setup();
+    await user.click(screen.getByRole("button", { name: "Actions for Old card" }));
+    await user.click(screen.getByRole("menuitem", { name: "Show details" }));
+    expect(mandate.signPayload).toHaveBeenCalledWith(expect.objectContaining({
+      payload: { card_id: LEGACY_CARD.id },
+      prfSalt: new TextEncoder().encode("legacy"),
+    }));
+    expect((await screen.findByRole("alert")).textContent).toContain("PRF unavailable");
   });
 
   it("shows an actionable empty-cards state, not a bare 'No saved cards.'", async () => {

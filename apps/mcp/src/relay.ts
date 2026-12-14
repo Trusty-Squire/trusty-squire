@@ -2,6 +2,8 @@ import { randomUUID } from "node:crypto";
 import { createConnection, type Socket } from "node:net";
 import { ensureSharedMcp } from "./bot/broker/discovery.js";
 import { sharedMcpSocketPath } from "./bot/broker/mcp-socket-path.js";
+import { encodeRelayIdentity, isRelayProfileAck } from "./bot/broker/mcp-relay-identity.js";
+import { PROFILE_ENV_VAR, resolveProfileFromEnv } from "./profile-env.js";
 import { VERSION } from "./version.js";
 
 type RpcFrame = { id?: string | number; method?: string; error?: unknown };
@@ -22,6 +24,15 @@ export async function runRelay(): Promise<void> {
   const agentId = (process.env.TRUSTY_SQUIRE_AGENT_IDENTITY ?? "unknown").trim();
   if (!agentId || agentId.length > 128 || agentId.includes("\n") || agentId.includes("\r"))
     throw new Error("TRUSTY_SQUIRE_AGENT_IDENTITY must be a single line of at most 128 characters");
+  // A relay pinned to a named profile waits for the broker to acknowledge it
+  // before forwarding anything, so it never runs against the default account.
+  const profile = resolveProfileFromEnv();
+  const accountId = (process.env.TRUSTY_SQUIRE_ACCOUNT_ID ?? "").trim();
+  const identityLine = encodeRelayIdentity({
+    agentId,
+    ...(profile !== undefined ? { profile } : {}),
+    ...(accountId.length > 0 ? { accountId } : {}),
+  });
 
   const controller = new AbortController();
   let failStartup: (error: Error) => void = () => undefined;
@@ -102,9 +113,15 @@ export async function runRelay(): Promise<void> {
     if (socket !== undefined && socket !== peer) socket.destroy();
     socket = peer;
     output = Buffer.alloc(0);
-    peer.once("connect", () => {
-      delayMs = 100;
-      peer.write(`${agentId}\n`);
+    let awaitingAck = profile !== undefined;
+    let ackTimer: NodeJS.Timeout | undefined;
+    const refuse = (message: string) => {
+      if (ackTimer) clearTimeout(ackTimer);
+      process.stderr.write(`[trusty-squire] relay: ${message}\n`);
+      if (!connectedOnce) failStartup(new Error(message));
+      peer.destroy();
+    };
+    const start = () => {
       if (connectedOnce && initialize) {
         replayId = `trusty-squire-relay-${randomUUID()}`;
         const frame = JSON.parse(initialize) as RpcFrame;
@@ -115,10 +132,40 @@ export async function runRelay(): Promise<void> {
       }
       connectedOnce = true;
       if (startupTimer) clearTimeout(startupTimer);
+    };
+    peer.once("connect", () => {
+      delayMs = 100;
+      peer.write(`${identityLine}\n`);
+      if (!awaitingAck) {
+        start();
+        return;
+      }
+      ackTimer = setTimeout(
+        () =>
+          refuse(
+            `the running Trusty Squire broker did not acknowledge ${PROFILE_ENV_VAR}=${profile}; ` +
+              "upgrade and restart the broker service. Refusing to fall back to the default profile.",
+          ),
+        5_000,
+      );
     });
     peer.on("data", (chunk: Buffer) => {
       output = frames(chunk, output, (line) => {
+        if (peer.destroyed) return;
         const frame = JSON.parse(line) as RpcFrame;
+        if (awaitingAck) {
+          if (!isRelayProfileAck(frame, profile!)) {
+            refuse(
+              `the running Trusty Squire broker does not support ${PROFILE_ENV_VAR}=${profile}; ` +
+                "upgrade and restart the broker service. Refusing to fall back to the default profile.",
+            );
+            return;
+          }
+          awaitingAck = false;
+          if (ackTimer) clearTimeout(ackTimer);
+          start();
+          return;
+        }
         if (replayId !== undefined && frame.id === replayId) {
           replayId = undefined;
           if (frame.error) {
@@ -138,6 +185,7 @@ export async function runRelay(): Promise<void> {
       if (!stopped) process.stderr.write(`[trusty-squire] relay: ${error.message}\n`);
     });
     peer.once("close", () => {
+      if (ackTimer) clearTimeout(ackTimer);
       if (socket !== peer || stopped) return;
       socket = undefined;
       ready = false;

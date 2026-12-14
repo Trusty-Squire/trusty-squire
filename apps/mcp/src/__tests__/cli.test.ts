@@ -209,6 +209,45 @@ describe("strict command flags", () => {
     expect(parseArgs(["profiles", "--json"])).toMatchObject({ command: "profiles", json: true });
   });
 
+  it("uses TRUSTY_SQUIRE_PROFILE only when no profile flag is given", () => {
+    vi.stubEnv("TRUSTY_SQUIRE_PROFILE", "testing");
+    try {
+      expect(parseArgs(["connect"])).toMatchObject({
+        profileName: "testing",
+        explicitProfileName: "testing",
+      });
+      expect(parseArgs(["connect"]).newProfile).toBeUndefined();
+      expect(parseArgs(["connect", "--new-profile=foo"])).toMatchObject({
+        newProfile: true,
+        profileName: "foo",
+      });
+      expect(parseArgs(["connect", "--profile-name=work"]).profileName).toBe("work");
+      expect(parseArgs(["connect", "--profile", "default"])).toMatchObject({
+        explicitProfileName: "default",
+      });
+      expect(parseArgs(["connect", "--profile", "default"]).profileName).toBeUndefined();
+      expect(parseArgs(["logout"]).profileName).toBeUndefined();
+
+      vi.stubEnv("TRUSTY_SQUIRE_PROFILE", "default");
+      const fallback = parseArgs(["connect"]);
+      expect(fallback.profileName).toBeUndefined();
+      expect(fallback.explicitProfileName).toBeUndefined();
+
+      vi.stubEnv("TRUSTY_SQUIRE_PROFILE", "../etc");
+      const warning = vi.spyOn(console, "warn").mockImplementation(() => {});
+      const error = vi.spyOn(console, "error").mockImplementation(() => {});
+      try {
+        expect(() => parseArgs(["connect"])).toThrow(/Invalid TRUSTY_SQUIRE_PROFILE/);
+        expect(parseArgs(["connect", "--profile-name=work"]).profileName).toBe("work");
+      } finally {
+        warning.mockRestore();
+        error.mockRestore();
+      }
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it("accepts both value forms for connect, settings, and logout", () => {
     for (const argv of [
       ["connect", "--target=claude-code"],
