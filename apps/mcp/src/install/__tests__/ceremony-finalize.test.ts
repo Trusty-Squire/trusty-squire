@@ -8,6 +8,7 @@ import {
   finalizeCeremonyClaim,
   storeTwoCaptchaKey,
   writeAgentConfig,
+  writeCeremonyAgentConfigs,
 } from "../ceremony-finalize.js";
 import { readProfileSignInRecord } from "../../bot/provider-identity.js";
 
@@ -128,6 +129,39 @@ it("treats an unwritable skills directory as non-fatal during writeAgentConfig",
   const hermesConfig = await readFile(AGENTS.hermes.config_path(), "utf8");
   expect(hermesConfig).toContain("squire");
 });
+
+it.each([
+  ["account", { TRUSTY_SQUIRE_ACCOUNT_ID: "account-other" }],
+  ["profile", { TRUSTY_SQUIRE_PROFILE_DIR: "/profiles/other" }],
+] as const)(
+  "refreshes SKILL.md but keeps the MCP binding on a preserved %s conflict",
+  async (_kind, binding) => {
+    const env = { TRUSTY_SQUIRE_AGENT_IDENTITY: "cursor", ...binding };
+    await AGENTS.cursor.writeConfig({ command: "npx", args: ["server"], env });
+    const before = await readFile(AGENTS.cursor.config_path(), "utf8");
+    await mkdir(dirname(AGENTS.cursor.skill_path()), { recursive: true });
+    await writeFile(AGENTS.cursor.skill_path(), "outdated skill");
+
+    await writeCeremonyAgentConfigs(
+      [
+        {
+          target: "cursor",
+          configPath: AGENTS.cursor.config_path(),
+          skillPath: AGENTS.cursor.skill_path(),
+          profileDir: "/profiles/mine",
+          preserveExistingBinding: true,
+        },
+      ],
+      { api_base_url: "https://api.invalid", saved_at: "t", account_id: "account-1" },
+      { quiet: true },
+    );
+
+    expect(await readFile(AGENTS.cursor.config_path(), "utf8")).toBe(before);
+    expect(await readFile(AGENTS.cursor.skill_path(), "utf8")).toBe(
+      await readFile(bundledSkillPath(), "utf8"),
+    );
+  },
+);
 
 it("bounds a vault POST whose server never responds", { timeout: 10_000 }, async () => {
   const server = createServer(() => undefined);
