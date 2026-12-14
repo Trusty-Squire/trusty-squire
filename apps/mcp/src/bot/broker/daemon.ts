@@ -413,7 +413,9 @@ export async function runBrokerDaemon(): Promise<void> {
   let listener: { close(): Promise<void> } | undefined;
   let mcpListener: { close(): Promise<void> } | undefined;
   try {
-    const guard = createSessionGuard();
+    // The shared broker serves every profile, so a TRUSTY_SQUIRE_PROFILE it
+    // inherited from whichever client started it must not pin it.
+    const guard = createSessionGuard({ profile: null });
     // Best effort: an enrolled machine publishes its account so the daemon's own
     // tool handlers and the account-session-missing surface keep working. An
     // unenrolled machine publishes nothing and serves anyway.

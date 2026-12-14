@@ -22,6 +22,7 @@ import {
   type WireReplWorkerHostOptions,
 } from "../bot/repl/worker-host.js";
 import { createSessionGuard, type SessionGuard } from "../session-guard.js";
+import { resolveProfileAccountId, resolveProfileFromEnv } from "../profile-env.js";
 
 export const CLI_EXIT_OK = 0;
 export const CLI_EXIT_RUNTIME_ERROR = 1;
@@ -371,11 +372,45 @@ async function readStreamAll(stream: Readable): Promise<string> {
   return Buffer.concat(chunks).toString("utf8");
 }
 
+/** TRUSTY_SQUIRE_PROFILE, ignoring a malformed value (reported where it is applied). */
+function envProfile(env: NodeJS.ProcessEnv): string | undefined {
+  try {
+    return resolveProfileFromEnv(env);
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Fill in TRUSTY_SQUIRE_PROFILE when no --profile or --ephemeral was given, so
+ * the env behaves exactly like --profile. Returns the refusal for a bad value.
+ */
+function applyEnvProfile(
+  parsed: { profile?: string; ephemeral: boolean },
+  env: NodeJS.ProcessEnv,
+): BrokerRefusal | undefined {
+  if (parsed.profile !== undefined || parsed.ephemeral) return undefined;
+  try {
+    const profile = resolveProfileFromEnv(env);
+    if (profile !== undefined) parsed.profile = profile;
+    return undefined;
+  } catch (err) {
+    return err instanceof BrokerRefusal
+      ? err
+      : new BrokerRefusal("invalid_profile", err instanceof Error ? err.message : String(err));
+  }
+}
+
 async function resolveAccount(io: AccountIo, profile?: string): Promise<BrokerAccount | undefined> {
   const explicit = io.env.TRUSTY_SQUIRE_ACCOUNT_ID?.trim();
+  // A profile pinned by TRUSTY_SQUIRE_PROFILE must resolve to its own bound
+  // account; it never falls back to the default session.
+  const pinnedByEnv = profile !== undefined && profile === envProfile(io.env);
   const bound =
     profile && !io.guard && !explicit
-      ? await readBrokerAccountBinding(resolveNamedProfileDir(profile))
+      ? pinnedByEnv
+        ? await resolveProfileAccountId(profile)
+        : await readBrokerAccountBinding(resolveNamedProfileDir(profile))
       : null;
   const guard = io.guard ?? createSessionGuard({ accountId: explicit || bound || undefined });
   const session = await guard.bind().catch(() => null);
@@ -1422,9 +1457,15 @@ async function runFetchSubcommand(
     return CLI_EXIT_USAGE_ERROR;
   }
 
-  const account = await resolveAccount(io);
+  let account: BrokerAccount | undefined;
   let client: BrokerClient;
   try {
+    // fetch opens no browser profile, but a pinned process still acts only as
+    // that profile's account.
+    const fetchProfile: { profile?: string; ephemeral: boolean } = { ephemeral: false };
+    const envError = applyEnvProfile(fetchProfile, io.env);
+    if (envError) throw envError;
+    account = await resolveAccount(io, fetchProfile.profile);
     client = await connectRpcBroker(parsed.socketPath, io.env, account);
   } catch (err) {
     const code = err instanceof BrokerRefusal ? err.code : "broker_unavailable";
@@ -1527,6 +1568,11 @@ export async function runReplCli(argv: readonly string[], rawIo: ReplCliIo = {})
       stdout.write(replUsage());
       return CLI_EXIT_OK;
     }
+    const envProfileError = applyEnvProfile(parsed, env);
+    if (envProfileError) {
+      writeCliError(envProfileError.code, envProfileError.message, parsed.json, stdout, stderr);
+      return CLI_EXIT_RUNTIME_ERROR;
+    }
     // `repl` keeps sessions alive via broker handoff unless `--close` is specified.
     const closeOnExit = parsed.close;
     if (parsed.code !== undefined) {
@@ -1597,6 +1643,11 @@ export async function runReplCli(argv: readonly string[], rawIo: ReplCliIo = {})
     if (parsed.help) {
       stdout.write(execUsage());
       return CLI_EXIT_OK;
+    }
+    const envProfileError = applyEnvProfile(parsed, env);
+    if (envProfileError) {
+      writeCliError(envProfileError.code, envProfileError.message, parsed.json, stdout, stderr);
+      return CLI_EXIT_RUNTIME_ERROR;
     }
     let code: string | undefined = parsed.code;
     if (code === undefined && parsed.filePath !== undefined) {
