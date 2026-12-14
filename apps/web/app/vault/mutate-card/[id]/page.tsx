@@ -10,6 +10,7 @@ import { ApiError, apiGet, apiPost } from "../../../lib/api";
 import { cardUnlockError, errorText } from "../../../lib/error-text";
 import { navigateTo } from "../../../lib/navigation";
 import {
+  approvalErrorMessage,
   BIOMETRIC_CANCELLED_MESSAGE,
   DEVICE_CLAIM_FAILED_MESSAGE,
   DEVICE_ENROLLMENT_REQUIRED_MESSAGE,
@@ -59,8 +60,20 @@ interface CardMutationCeremony {
   after: CardMetadata | null;
   expires_at: string;
   blob: string | null;
+  prf_salt?: string | null;
+  unlock_payload?: unknown;
+  unlock_payload_sha256?: string | null;
   payload: unknown;
   payload_sha256: string;
+}
+
+function fromBase64(value: string): Uint8Array<ArrayBuffer> {
+  const decoded = atob(value);
+  const bytes = new Uint8Array(decoded.length);
+  for (let index = 0; index < decoded.length; index += 1) {
+    bytes[index] = decoded.charCodeAt(index);
+  }
+  return bytes;
 }
 
 // What the decrypted blob contains. The CVV is prefilled into the edit form
@@ -98,6 +111,7 @@ function billingObject(value: unknown): Record<string, string> {
 export default function CardMutationApprovalPage() {
   const { id } = useParams<{ id: string }>();
   const [ceremony, setCeremony] = useState<CardMutationCeremony | null>(null);
+  const [unlockedBlob, setUnlockedBlob] = useState<string | null>(null);
   const [decrypted, setDecrypted] = useState<DecryptedCard | null>(null);
   const [busy, setBusy] = useState(false);
   const [denying, setDenying] = useState(false);
@@ -132,8 +146,7 @@ export default function CardMutationApprovalPage() {
   const { embed, requireWindow, loginUrl } = embedState;
   const inSheet = embed?.mode === "sheet";
 
-  // Card edits need a signed-in session, which another app's sheet cannot
-  // carry; a window of our own can.
+  // Sign-in cannot complete inside another app's sheet; a window of our own can.
   const redirectToLogin = useCallback(() => {
     if (inSheet) {
       requireWindow();
@@ -142,10 +155,11 @@ export default function CardMutationApprovalPage() {
     navigateTo(loginUrl(`/vault/mutate-card/${encodeURIComponent(id)}`));
   }, [id, inSheet, loginUrl, requireWindow]);
 
-  // Attempt an automatic first-time claim when already signed in so a legacy
-  // browser works on the first click, without silently re-enrolling a browser
-  // that was explicitly removed from Settings.
-  type MountClaimOutcome = "claimed" | "unclaimed" | "enrollment_required" | "unauthorized";
+  // A signed-in browser opening this link attempts an automatic first-time claim
+  // (refreshes an already-claimed device or binds an unseen browser). Signed-out
+  // visits stay unclaimed without redirecting; removed browsers are refused by
+  // the server (409) and require explicit re-enrollment.
+  type MountClaimOutcome = "claimed" | "unclaimed" | "enrollment_required";
   const claimPromiseRef = useRef<Promise<MountClaimOutcome> | null>(null);
   const claimOutcomeRef = useRef<MountClaimOutcome>("unclaimed");
   useEffect(() => {
@@ -159,10 +173,6 @@ export default function CardMutationApprovalPage() {
         if (isDeviceEnrollmentRequired(caught)) {
           claimOutcomeRef.current = "enrollment_required";
           return "enrollment_required";
-        }
-        if (caught instanceof ApiError && caught.status === 401) {
-          claimOutcomeRef.current = "unauthorized";
-          return "unauthorized";
         }
         claimOutcomeRef.current = "unclaimed";
         return "unclaimed";
@@ -189,41 +199,39 @@ export default function CardMutationApprovalPage() {
       })
       .catch((caught: unknown) => {
         if (cancelled) return;
-        if (caught instanceof ApiError && caught.status === 401) {
-          redirectToLogin();
-          return;
-        }
         setError(errorText(caught, "Failed to load approval."));
       });
     return () => {
       cancelled = true;
     };
-  }, [fetchCeremony, redirectToLogin]);
+  }, [fetchCeremony]);
 
-  // Decrypt into the edit form. This is the same passkey PRF ceremony the
-  // wallet's reveal uses — the only way the PAN can exist outside the blob.
+  // Unlock the card ciphertext with a passkey-signed owner mandate and decrypt
+  // into the edit form locally (reusing the PRF key returned by the same tap
+  // when available).
   const startEditing = useCallback(async () => {
     if (
       ceremony === null ||
       ceremony.status !== "pending" ||
       ceremony.operation !== "edit_card" ||
-      ceremony.blob === null
+      (ceremony.blob === null &&
+        (ceremony.unlock_payload === null || ceremony.unlock_payload === undefined))
     ) {
       return;
     }
     setBusy(true);
     setError(null);
+    let claimedNow = claimOutcomeRef.current === "claimed";
+    let enrollmentRequiredNow = claimOutcomeRef.current === "enrollment_required";
     try {
       const claimState = await resolveClaimState();
+      claimedNow = claimState === "claimed";
+      enrollmentRequiredNow = claimState === "enrollment_required";
       if (inSheet && !passkeysAllowedHere()) {
         requireWindow();
         return;
       }
-      if (claimState === "unauthorized") {
-        redirectToLogin();
-        return;
-      }
-      if (claimState === "enrollment_required") {
+      if (enrollmentRequiredNow) {
         if (inSheet) {
           requireWindow();
         } else {
@@ -233,13 +241,30 @@ export default function CardMutationApprovalPage() {
         }
         return;
       }
-      const stored = JSON.parse(ceremony.blob) as StoredCard;
-      const salt = atob(stored.prf_salt);
-      const saltBytes = new Uint8Array(salt.length);
-      for (let index = 0; index < salt.length; index += 1) {
-        saltBytes[index] = salt.charCodeAt(index);
+      let blobText = ceremony.blob;
+      let key: Uint8Array | undefined;
+      if (blobText === null) {
+        const prfSalt =
+          typeof ceremony.prf_salt === "string" && ceremony.prf_salt.length > 0
+            ? fromBase64(ceremony.prf_salt)
+            : undefined;
+        const signed = await getVouchflow().signPayload({
+          context: "vault_credential_mutation",
+          payload: ceremony.unlock_payload,
+          minConfidence: "low",
+          ...(prfSalt !== undefined ? { prfSalt } : {}),
+        });
+        const unlocked = await apiPost<{ blob: string }>(
+          `/v1/vault/card-mutation-approvals/${encodeURIComponent(ceremony.approval_id)}/unlock`,
+          { jws: signed.assertion },
+        );
+        blobText = unlocked.blob;
+        key = signed.prfResult;
       }
-      const key = await evaluatePrf(saltBytes);
+      const stored = JSON.parse(blobText) as StoredCard;
+      if (key === undefined) {
+        key = await evaluatePrf(fromBase64(stored.prf_salt));
+      }
       try {
         let card: Record<string, unknown>;
         try {
@@ -247,6 +272,7 @@ export default function CardMutationApprovalPage() {
         } catch (decryptFailure) {
           throw new Error(cardUnlockError(decryptFailure));
         }
+        setUnlockedBlob(blobText);
         setDecrypted({
           pan: asString(card.pan),
           exp_month: asString(card.exp_month),
@@ -277,7 +303,21 @@ export default function CardMutationApprovalPage() {
         key.fill(0);
       }
     } catch (caught) {
-      if (caught instanceof ApiError && caught.status === 401) {
+      if (isUnlinkedSigningDevice(caught)) {
+        if (enrollmentRequiredNow) {
+          if (inSheet) {
+            requireWindow();
+          } else {
+            setNeedsPasskeySetup(true);
+            setOfferPasskeySetup(false);
+            setError(DEVICE_ENROLLMENT_REQUIRED_MESSAGE);
+          }
+          return;
+        }
+        if (claimedNow) {
+          setError(WRONG_ACCOUNT_DEVICE_MESSAGE);
+          return;
+        }
         redirectToLogin();
         return;
       }
@@ -313,7 +353,7 @@ export default function CardMutationApprovalPage() {
         }
         return;
       }
-      setError(errorText(caught, "Couldn't open this card for editing."));
+      setError(approvalErrorMessage(caught, "Couldn't open this card for editing."));
     } finally {
       setBusy(false);
     }
@@ -331,17 +371,17 @@ export default function CardMutationApprovalPage() {
     }
     setBusy(true);
     setError(null);
+    let claimedNow = claimOutcomeRef.current === "claimed";
+    let enrollmentRequiredNow = claimOutcomeRef.current === "enrollment_required";
     try {
       const claimState = await resolveClaimState();
+      claimedNow = claimState === "claimed";
+      enrollmentRequiredNow = claimState === "enrollment_required";
       if (inSheet && !passkeysAllowedHere()) {
         requireWindow();
         return;
       }
-      if (claimState === "unauthorized") {
-        redirectToLogin();
-        return;
-      }
-      if (claimState === "enrollment_required") {
+      if (enrollmentRequiredNow) {
         if (inSheet) {
           requireWindow();
         } else {
@@ -364,7 +404,21 @@ export default function CardMutationApprovalPage() {
       setNeedsPasskeySetup(false);
       setOfferPasskeySetup(false);
     } catch (caught) {
-      if (caught instanceof ApiError && caught.status === 401) {
+      if (isUnlinkedSigningDevice(caught)) {
+        if (enrollmentRequiredNow) {
+          if (inSheet) {
+            requireWindow();
+          } else {
+            setNeedsPasskeySetup(true);
+            setOfferPasskeySetup(false);
+            setError(DEVICE_ENROLLMENT_REQUIRED_MESSAGE);
+          }
+          return;
+        }
+        if (claimedNow) {
+          setError(WRONG_ACCOUNT_DEVICE_MESSAGE);
+          return;
+        }
         redirectToLogin();
         return;
       }
@@ -391,11 +445,7 @@ export default function CardMutationApprovalPage() {
         setError(BIOMETRIC_CANCELLED_MESSAGE);
         return;
       }
-      setError(
-        isUnlinkedSigningDevice(caught)
-          ? WRONG_ACCOUNT_DEVICE_MESSAGE
-          : errorText(caught, "Approval failed."),
-      );
+      setError(approvalErrorMessage(caught, "Approval failed."));
     } finally {
       setBusy(false);
     }
@@ -407,6 +457,7 @@ export default function CardMutationApprovalPage() {
     try {
       await apiPost(`/v1/approvals/${encodeURIComponent(id)}/deny`, {});
       setDecrypted(null);
+      setUnlockedBlob(null);
       setCeremony((current) => current === null ? null : { ...current, status: "denied" });
     } catch (caught) {
       if (caught instanceof ApiError && caught.status === 401) {
@@ -458,16 +509,19 @@ export default function CardMutationApprovalPage() {
   const saveEdits = useCallback(
     async (event: React.FormEvent) => {
       event.preventDefault();
+      const activeBlob = unlockedBlob ?? ceremony?.blob ?? null;
       if (
         ceremony === null ||
         decrypted === null ||
         ceremony.status !== "pending" ||
-        ceremony.blob === null
+        activeBlob === null
       ) {
         return;
       }
       setBusy(true);
       setError(null);
+      let claimedNow = claimOutcomeRef.current === "claimed";
+      let enrollmentRequiredNow = claimOutcomeRef.current === "enrollment_required";
       try {
         const expiryMatch = expiry.match(/^(\d{2})\s*\/\s*(\d{2})$/);
         if (expiryMatch === null) {
@@ -494,22 +548,16 @@ export default function CardMutationApprovalPage() {
           cvv,
           billing: { line1, line2, city, state, postal_code: postalCode, country },
         };
-        const stored = JSON.parse(ceremony.blob) as StoredCard;
-        const salt = atob(stored.prf_salt);
-        const saltBytes = new Uint8Array(salt.length);
-        for (let index = 0; index < salt.length; index += 1) {
-          saltBytes[index] = salt.charCodeAt(index);
-        }
+        const stored = JSON.parse(activeBlob) as StoredCard;
+        const saltBytes = fromBase64(stored.prf_salt);
         const claimState = await resolveClaimState();
+        claimedNow = claimState === "claimed";
+        enrollmentRequiredNow = claimState === "enrollment_required";
         if (inSheet && !passkeysAllowedHere()) {
           requireWindow();
           return;
         }
-        if (claimState === "unauthorized") {
-          redirectToLogin();
-          return;
-        }
-        if (claimState === "enrollment_required") {
+        if (enrollmentRequiredNow) {
           if (inSheet) {
             requireWindow();
           } else {
@@ -556,13 +604,28 @@ export default function CardMutationApprovalPage() {
           );
           setCeremony(await fetchCeremony());
           setDecrypted(null);
+          setUnlockedBlob(null);
           setNeedsPasskeySetup(false);
           setOfferPasskeySetup(false);
         } finally {
           key.fill(0);
         }
       } catch (caught) {
-        if (caught instanceof ApiError && caught.status === 401) {
+        if (isUnlinkedSigningDevice(caught)) {
+          if (enrollmentRequiredNow) {
+            if (inSheet) {
+              requireWindow();
+            } else {
+              setNeedsPasskeySetup(true);
+              setOfferPasskeySetup(false);
+              setError(DEVICE_ENROLLMENT_REQUIRED_MESSAGE);
+            }
+            return;
+          }
+          if (claimedNow) {
+            setError(WRONG_ACCOUNT_DEVICE_MESSAGE);
+            return;
+          }
           redirectToLogin();
           return;
         }
@@ -589,16 +652,12 @@ export default function CardMutationApprovalPage() {
           setError(BIOMETRIC_CANCELLED_MESSAGE);
           return;
         }
-        setError(
-          isUnlinkedSigningDevice(caught)
-            ? WRONG_ACCOUNT_DEVICE_MESSAGE
-            : errorText(caught, "Approval failed."),
-        );
+        setError(approvalErrorMessage(caught, "Approval failed."));
       } finally {
         setBusy(false);
       }
     },
-    [ceremony, city, country, cvv, decrypted, expiry, fetchCeremony, inSheet, label, line1, line2, name, pan, postalCode, redirectToLogin, requireWindow, resolveClaimState, state],
+    [ceremony, city, country, cvv, decrypted, expiry, fetchCeremony, inSheet, label, line1, line2, name, pan, postalCode, redirectToLogin, requireWindow, resolveClaimState, state, unlockedBlob],
   );
 
   const isDelete = ceremony?.operation === "delete_card";
