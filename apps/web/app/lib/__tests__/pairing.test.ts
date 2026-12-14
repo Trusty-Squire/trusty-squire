@@ -31,22 +31,6 @@ describe("pairDevice", () => {
     expect(client.enroll).toHaveBeenCalledWith(undefined);
   });
 
-  it("surfaces unsupported Android PRF when capability detection throws", async () => {
-    client.getEnrollmentState.mockResolvedValue({ enrolled: false, deviceId: null });
-    client.checkSupport.mockResolvedValue({ platformAuthenticator: true });
-    vi.stubGlobal("window", {
-      PublicKeyCredential: {
-        getClientCapabilities: vi.fn().mockRejectedValue(new Error("unsupported")),
-      },
-    });
-
-    await expect(pairDevice()).rejects.toThrow(
-      "This device can't set up payments — a platform passkey with PRF is required.",
-    );
-    expect(client.enroll).not.toHaveBeenCalled();
-    vi.unstubAllGlobals();
-  });
-
   it("creates a new passkey only with the explicit forceNew option", async () => {
     client.getEnrollmentState.mockResolvedValue({ enrolled: true, deviceId: "dev_1" });
     await pairDevice({ forceNew: true });

@@ -17,7 +17,6 @@ const api = vi.hoisted(() => {
 });
 const router = vi.hoisted(() => ({ replace: vi.fn() }));
 const vouchflow = vi.hoisted(() => ({ signPayload: vi.fn() }));
-const navigation = vi.hoisted(() => ({ navigateTo: vi.fn() }));
 const pairing = vi.hoisted(() => ({
   getPairingState: vi.fn(),
   pairDevice: vi.fn(),
@@ -45,7 +44,6 @@ vi.mock("../../../../lib/pairing", async (importOriginal) => ({
   registerEnrolledDevice: pairing.registerEnrolledDevice,
 }));
 
-vi.mock("../../../../lib/navigation", () => navigation);
 import CredentialFetchApprovalPage from "../page";
 
 const ceremony = {
@@ -285,7 +283,7 @@ describe("credential fetch approval page", () => {
     await user.click(await screen.findByRole("button", { name: "Approve reveal" }));
 
     await waitFor(() =>
-      expect(navigation.navigateTo).toHaveBeenCalledWith("/login?next=/vault/fetch/fetch_1"),
+      expect(router.replace).toHaveBeenCalledWith("/login?next=/vault/fetch/fetch_1"),
     );
     expect(screen.queryByText(/mandate_signer_not_authorized/)).toBeNull();
     // One attempt, never a retry loop.
@@ -396,9 +394,6 @@ describe("credential fetch approval page", () => {
     pairing.getPairingState.mockResolvedValueOnce({ enrolled: false, deviceId: null });
     // The mount claim finds nothing enrolled yet; only the setup below claims.
     pairing.registerEnrolledDevice.mockResolvedValueOnce(false).mockResolvedValue(true);
-    vouchflow.signPayload.mockRejectedValueOnce(
-      Object.assign(new Error("recover passkey"), { code: "passkey_recovery_required" }),
-    );
     render(<CredentialFetchApprovalPage />);
     const user = userEvent.setup();
 
@@ -415,17 +410,14 @@ describe("credential fetch approval page", () => {
     expect(router.replace).not.toHaveBeenCalled();
   });
 
-  it("signs a recoverable passkey even when local enrollment state is empty", async () => {
+  it("does not submit when no passkey is enrolled", async () => {
     pairing.getPairingState.mockResolvedValue({ enrolled: false });
     render(<CredentialFetchApprovalPage />);
     const user = userEvent.setup();
     await user.click(await screen.findByRole("button", { name: "Approve reveal" }));
-    await waitFor(() => expect(vouchflow.signPayload).toHaveBeenCalledTimes(1));
-    await waitFor(() => expect(api.apiPost).toHaveBeenCalledWith(
-      "/v1/vault/fetch-approvals/fetch_1/approve",
-      { jws: "signed-fetch-jws" },
-    ));
-    expect(screen.queryByRole("button", { name: /set up passkey/i })).toBeNull();
+    expect(api.apiPost).not.toHaveBeenCalled();
+    const setup = await screen.findByRole("button", { name: /set up passkey/i });
+    expect(setup.classList.contains("btn-primary")).toBe(true);
   });
 
   it("keeps a removed browser unclaimed on mount and requires explicit re-enrollment", async () => {

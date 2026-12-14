@@ -129,16 +129,12 @@ export async function pairDevice(options: { forceNew?: boolean } = {}): Promise<
       prfSupported?: boolean;
     };
     const sdkPrf = prfSupport.prf ?? prfSupport.prfSupported;
-    let capabilities: PublicKeyCredentialClientCapabilities | undefined;
-    if (sdkPrf === undefined) {
-      try {
-        capabilities = await window.PublicKeyCredential?.getClientCapabilities?.();
-      } catch {
-        // Older Android Chrome builds may expose this method but reject it.
-        // Treat that as unsupported and show the setup error in the caller.
-        capabilities = {};
-      }
-    }
+    const capabilities =
+      sdkPrf === undefined
+        ? await window.PublicKeyCredential.getClientCapabilities?.().catch(
+            (): PublicKeyCredentialClientCapabilities => ({}),
+          )
+        : undefined;
     const prfAvailable = sdkPrf ?? capabilities?.["extension:prf"] ?? false;
     if (!prfAvailable) {
       throw new Error(SUPPORT_ERROR);

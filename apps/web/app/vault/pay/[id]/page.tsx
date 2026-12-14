@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useState } from "react";
-import { useParams } from "next/navigation";
+import { useParams, useRouter } from "next/navigation";
 import { decryptCard, type E2EBlob } from "@trusty-squire/vault/e2e";
 import { sealToRecipient } from "@trusty-squire/vault/hpke";
 import { WrongAccountNotice } from "../../../components/WrongAccountNotice";
@@ -12,13 +12,12 @@ import { ApiError, apiGet, apiPost } from "../../../lib/api";
 import { CARD_UNLOCK_FAILED, cardUnlockError, errorText } from "../../../lib/error-text";
 import { formatCardIdentity } from "../../../lib/wallet";
 import {
-  isPasskeyRecoveryRequired,
+  getPairingState,
   isPaymentPasskeyUnavailable,
   pairDevice,
   registerEnrolledDevice,
 } from "../../../lib/pairing";
 import { isUnlinkedSigningDevice, WRONG_ACCOUNT_DEVICE_MESSAGE } from "../../../lib/pairing";
-import { navigateTo } from "../../../lib/navigation";
 import { getVouchflow } from "../../../lib/vouchflow";
 import {
   hostStatus,
@@ -113,6 +112,7 @@ function formatAmount(amountCents: number, currency: string): string {
 
 export default function PaymentApprovalPage() {
   const { id } = useParams<{ id: string }>();
+  const router = useRouter();
   const [ceremony, setCeremony] = useState<CeremonyApproval | null>(null);
   const [approval, setApproval] = useState<Approval | null>(null);
   const [submitted, setSubmitted] = useState(false);
@@ -155,8 +155,8 @@ export default function PaymentApprovalPage() {
       requireWindow();
       return;
     }
-    navigateTo(loginUrl(`/vault/pay/${encodeURIComponent(id)}`));
-  }, [id, inSheet, loginUrl, requireWindow]);
+    router.replace(loginUrl(`/vault/pay/${encodeURIComponent(id)}`));
+  }, [id, inSheet, loginUrl, requireWindow, router]);
 
   useEffect(() => {
     let cancelled = false;
@@ -249,6 +249,12 @@ export default function PaymentApprovalPage() {
         requireWindow();
         return;
       }
+      const pairing = await getPairingState();
+      if (!pairing.enrolled) {
+        if (inSheet) requireWindow();
+        else setNeedsPasskeySetup(true);
+        return;
+      }
       const publicKeyHash = await crypto.subtle.digest(
         "SHA-256",
         fromBase64Url(ceremony.operator_pubkey),
@@ -305,7 +311,7 @@ export default function PaymentApprovalPage() {
         requireWindow();
         return;
       }
-      if (isPasskeyRecoveryRequired(err) || isPaymentPasskeyUnavailable(err)) {
+      if (isPaymentPasskeyUnavailable(err)) {
         setNeedsPasskeySetup(true);
         return;
       }
@@ -343,8 +349,8 @@ export default function PaymentApprovalPage() {
     setBusy(true);
     setError(null);
     try {
-      await pairDevice({ forceNew });
       await apiGet("/v1/vault/e2e");
+      await pairDevice({ forceNew });
       await registerEnrolledDevice();
       setNeedsPasskeySetup(false);
     } catch (err) {

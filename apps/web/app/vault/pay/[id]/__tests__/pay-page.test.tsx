@@ -17,7 +17,6 @@ const api = vi.hoisted(() => {
 });
 const router = vi.hoisted(() => ({ push: vi.fn(), replace: vi.fn() }));
 const vouchflow = vi.hoisted(() => ({ signPayload: vi.fn() }));
-const navigation = vi.hoisted(() => ({ navigateTo: vi.fn() }));
 const vault = vi.hoisted(() => ({ decryptCard: vi.fn() }));
 const pairing = vi.hoisted(() => ({
   getPairingState: vi.fn(),
@@ -71,7 +70,6 @@ vi.mock("../../../../components/CardEntry", () => ({
   ),
 }));
 
-vi.mock("../../../../lib/navigation", () => navigation);
 import PaymentApprovalPage from "../page";
 
 // The ceremony response carries the server-bound card needed for authorization.
@@ -367,7 +365,7 @@ describe("pay page — JIT add-card ceremony", () => {
     await userEvent.setup().click(await screen.findByRole("button", { name: "Deny" }));
 
     await waitFor(() =>
-      expect(navigation.navigateTo).toHaveBeenCalledWith("/login?next=/vault/pay/appr_1"),
+      expect(router.replace).toHaveBeenCalledWith("/login?next=/vault/pay/appr_1"),
     );
   });
 
@@ -558,7 +556,6 @@ describe("pay page — single payment authorization", () => {
 
   it("signs the displayed canonical values exactly once and submits without OAuth", async () => {
     bound = true;
-    pairing.getPairingState.mockResolvedValue({ enrolled: false });
     render(<PaymentApprovalPage />);
     const user = userEvent.setup();
     await user.click(await screen.findByRole("button", { name: /Approve payment/ }));
@@ -602,13 +599,9 @@ describe("pay page — single payment authorization", () => {
     expect(router.push).not.toHaveBeenCalled();
   });
 
-  it("shows setup only when passkey signing reports that no recoverable passkey exists", async () => {
+  it("uses OAuth only as the setup fallback when no PRF passkey is enrolled", async () => {
     bound = true;
     pairing.getPairingState.mockResolvedValue({ enrolled: false });
-    pairing.isPaymentPasskeyUnavailable.mockReturnValue(true);
-    vouchflow.signPayload.mockRejectedValue(Object.assign(new Error("No passkey"), {
-      code: "platform_authenticator_unavailable",
-    }));
     render(<PaymentApprovalPage />);
     const user = userEvent.setup();
     await user.click(await screen.findByRole("button", { name: /Approve payment/ }));

@@ -50,19 +50,3 @@ it("retries recovery and requires a card-specific confirmation before creating",
   await waitFor(() => expect(onSetup).toHaveBeenCalledTimes(3));
   expect(onSetup).toHaveBeenLastCalledWith(true);
 });
-
-it("shows feedback when a user cancels new passkey creation", async () => {
-  const onSetup = vi.fn().mockRejectedValue(
-    Object.assign(new Error("Recovery required"), { code: "passkey_recovery_required" }),
-  );
-  apiGet.mockResolvedValue([]);
-  vi.spyOn(window, "confirm").mockReturnValue(false);
-  const user = userEvent.setup();
-  render(<PasskeySetup onSetup={onSetup} />);
-
-  await user.click(screen.getByRole("button", { name: "Sign in and set up passkey" }));
-  await user.click(await screen.findByRole("button", { name: "Create a new passkey" }));
-
-  expect(onSetup).toHaveBeenCalledTimes(1);
-  expect(screen.getByText("Passkey setup was cancelled.")).toBeTruthy();
-});

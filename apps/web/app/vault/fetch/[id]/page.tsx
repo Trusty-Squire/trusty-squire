@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import { useParams } from "next/navigation";
+import { useParams, useRouter } from "next/navigation";
 import { WrongAccountNotice } from "../../../components/WrongAccountNotice";
 import { ApprovalFrame, ApprovalRows, useApprovalEmbed } from "../../../components/ApprovalFrame";
 import { PasskeySetup } from "../../../components/PasskeySetup";
@@ -10,15 +10,13 @@ import { errorText } from "../../../lib/error-text";
 import {
   approvalErrorMessage,
   DEVICE_ENROLLMENT_REQUIRED_MESSAGE,
+  getPairingState,
   isDeviceEnrollmentRequired,
-  isPasskeyRecoveryRequired,
-  isPaymentPasskeyUnavailable,
   isUnlinkedSigningDevice,
   pairDevice,
   registerEnrolledDevice,
   WRONG_ACCOUNT_DEVICE_MESSAGE,
 } from "../../../lib/pairing";
-import { navigateTo } from "../../../lib/navigation";
 import { getVouchflow } from "../../../lib/vouchflow";
 import {
   hostStatus,
@@ -44,6 +42,7 @@ interface FetchCeremony {
 
 export default function CredentialFetchApprovalPage() {
   const { id } = useParams<{ id: string }>();
+  const router = useRouter();
   const [ceremony, setCeremony] = useState<FetchCeremony | null>(null);
   const [busy, setBusy] = useState(false);
   const [denying, setDenying] = useState(false);
@@ -67,8 +66,8 @@ export default function CredentialFetchApprovalPage() {
       requireWindow();
       return;
     }
-    navigateTo(loginUrl(`/vault/fetch/${encodeURIComponent(id)}`));
-  }, [id, inSheet, loginUrl, requireWindow]);
+    router.replace(loginUrl(`/vault/fetch/${encodeURIComponent(id)}`));
+  }, [id, inSheet, loginUrl, requireWindow, router]);
 
   // A signed-in browser opening this link attempts an automatic first-time claim
   // (refreshes an already-claimed device or binds an unseen browser). Removed
@@ -139,6 +138,12 @@ export default function CredentialFetchApprovalPage() {
         }
         return;
       }
+      const pairing = await getPairingState();
+      if (!pairing.enrolled) {
+        if (inSheet) requireWindow();
+        else setNeedsPasskeySetup(true);
+        return;
+      }
       const signed = await getVouchflow().signPayload({
         context: "vault_credential_fetch",
         payload: ceremony.payload,
@@ -176,11 +181,6 @@ export default function CredentialFetchApprovalPage() {
         requireWindow();
         return;
       }
-      if (isPasskeyRecoveryRequired(caught) || isPaymentPasskeyUnavailable(caught)) {
-        if (inSheet) requireWindow();
-        else setNeedsPasskeySetup(true);
-        return;
-      }
       setError(approvalErrorMessage(caught, "Approval failed."));
     } finally {
       setBusy(false);
@@ -216,8 +216,8 @@ export default function CredentialFetchApprovalPage() {
     setBusy(true);
     setError(null);
     try {
-      await pairDevice({ forceNew });
       await apiGet("/v1/vault/e2e");
+      await pairDevice({ forceNew });
       // Setting up here needed a session (the /v1/vault/e2e probe above), so
       // this is the moment the new device can be claimed for the account — and
       // a claim that lands here counts, or the next refusal would send a human
