@@ -18,6 +18,8 @@ import {
   resolveTargetProvider,
   type VaultCaptureParams,
   type VaultCaptureResult,
+  type VaultEnrollTotpParams,
+  type VaultEnrollTotpResult,
   type VaultFetchParams,
   type VaultFetchResult,
   type VaultListFilter,
@@ -199,6 +201,43 @@ export class VaultProviderRouter implements ReplVaultProvider {
       this.ceremonyGate?.registerSecretMarker(otp.code);
     }
     return otp;
+  }
+
+  async enrollTotp(params: VaultEnrollTotpParams): Promise<VaultEnrollTotpResult> {
+    const rawSecret = params.secret;
+    const trimmed = rawSecret.trim();
+    if (trimmed.length > 0) {
+      this.ceremonyGate?.registerSecretMarker(rawSecret);
+      if (trimmed !== rawSecret) this.ceremonyGate?.registerSecretMarker(trimmed);
+      if (trimmed.toLowerCase().startsWith("otpauth://")) {
+        try {
+          const parsedUri = new URL(trimmed);
+          const seedParam = parsedUri.searchParams.get("secret")?.trim();
+          if (seedParam && seedParam.length > 0) {
+            this.ceremonyGate?.registerSecretMarker(seedParam);
+          }
+        } catch {
+          // Malformed URI; raw string already registered.
+        }
+      }
+    }
+    const adapter = this.pickProvider({
+      provider: params.provider,
+      ref: params.reference ?? params.sourceId,
+      account: params.account,
+      fallbackDefault: this.defaultProvider,
+    });
+    if (adapter.enrollTotp === undefined) {
+      throw new BrokerRefusal(
+        "vault_enroll_totp_not_supported",
+        `vault.enrollTotp is not supported by vault provider "${adapter.id}"`,
+      );
+    }
+    const res = await adapter.enrollTotp(params);
+    return {
+      ...res,
+      provider: res.provider ?? adapter.id,
+    };
   }
 
   async resolveCardSecret(cardId: string, approvalId: string): Promise<VaultCardSecret | null> {

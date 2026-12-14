@@ -28,7 +28,6 @@ export default function NewCredentialPage() {
   const [password, setPassword] = useState("");
   const [reveal, setReveal] = useState(false);
   const [totpSecret, setTotpSecret] = useState("");
-  const [requireVouchflowFor2fa, setRequireVouchflowFor2fa] = useState(true);
   // One field for a login: the website (sign-in URL or host). It names the
   // credential (service), becomes the required login host, and — when a full
   // URL is pasted — the signin_url. Collapses what used to be Service + Sign-in
@@ -86,7 +85,6 @@ export default function NewCredentialPage() {
             return;
           }
           loginFields.totp_secret = checked.normalized;
-          payload.require_vouchflow_for_2fa = requireVouchflowFor2fa;
         }
         payload.fields = loginFields;
         payload.login_hosts = [host];
@@ -152,7 +150,6 @@ export default function NewCredentialPage() {
       username,
       password,
       totpSecret,
-      requireVouchflowFor2fa,
       website,
       router,
     ],
@@ -245,8 +242,6 @@ export default function NewCredentialPage() {
                 optional
                 value={totpSecret}
                 onChange={setTotpSecret}
-                requireVouchflow={requireVouchflowFor2fa}
-                onRequireVouchflowChange={setRequireVouchflowFor2fa}
                 disabled={busy}
               />
             </>

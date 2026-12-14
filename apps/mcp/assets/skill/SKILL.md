@@ -109,6 +109,7 @@ After verifying a new workflow, opted-in users can share it with `playbooks({act
   `share({ pageId?, reason? })`, `stopShare({ pageId? })`, `dialogs()`,
   `answerDialog(action, { dialogId?, promptText? })` (`"accept"` | `"dismiss"`)
 - `vault`: `list(filter?)`, `cards()`, `login(params)`, `otp(params)`,
+  `enrollTotp({ sourceId?, service?, reference?, name?, secret, origin? })`,
   `verifyEmail(params)`, `pay(params)`, `capture(params)`,
   `captureFromPage({ contextId, pageId, docGen, expectedOrigin, target, strategy?, name, label?, kind?, fieldName?, authShape?, operationId })`,
   `fetch(params)`, `grant(params)`, `revoke(params)`, `reveal(params)`
@@ -133,13 +134,44 @@ After verifying a new workflow, opted-in users can share it with `playbooks({act
    source }` or `{ status: "needs_value", field, reason }` and never the value.
    A `value` you pass wins over the profile. On `needs_value`, ask the user for
    that field; never invent identity values.
-4. **Authenticate & verify email**: use `vault.login(...)`, `vault.otp(...)`, and
-   `vault.verifyEmail(...)` rather than asking the user for passwords in chat.
-5. **Hand off human gates with `page.share`**: when you hit a hard CAPTCHA, 2FA,
-   passkey, phone verification, or a choice only the user should make, call
-   `await page.share({ reason: "..." })` and give the user the returned `shareUrl`.
-   After the user confirms they finished, call `await page.stopShare()` and
-   re-observe before continuing.
+4. **Authenticate, enroll built-in 2FA, & verify email**: use `vault.login(...)`,
+   `vault.otp(...)`, and `vault.verifyEmail(...)` rather than asking the user for
+   passwords or authenticator codes in chat. When a site offers or requires
+   enabling authenticator-app 2FA (TOTP) during signup or security setup, **always
+   choose the authenticator app option and enroll it into Trusty Squire Vault
+   hands-free** instead of handing off to the user:
+   - Reveal the site's setup key (Base32 secret or `otpauth://totp/...` URI) and
+     observe the verification form (`page.observe()`).
+   - Attach the seed (additive-only: attaches when no TOTP seed exists yet; or
+     include `totp_secret` when saving a new login via `vault.capture({ kind: "login", ... })`)
+     and immediately fill and submit the verification code with `vault.otp(...)`:
+
+     ```js
+     const obs = await page.observe();
+     const enrolled = await vault.enrollTotp({
+       service: new URL(obs.origin).hostname, // or pass reference / sourceId / name
+       secret: setupKey,
+       origin: obs.origin,
+     });
+     await vault.otp({
+       contextId: obs.contextId,
+       pageId: obs.pageId,
+       docGen: obs.docGen,
+       sourceId: enrolled.reference,
+       topOrigin: obs.origin,
+       target: { kind: "ref", ref: codeInputRef },
+       submitTarget: { kind: "ref", ref: verifyButtonRef },
+     });
+     ```
+
+   - Subsequent logins fill 2FA automatically via `vault.otp(...)` with no
+     Vouchflow prompt.
+5. **Hand off human-only gates with `page.share`**: reserve
+   `await page.share({ reason: "..." })` for hard CAPTCHAs, SMS/phone
+   verification, hardware passkeys, or choices only the user should make — do
+   **not** hand off authenticator-app (TOTP) 2FA setup or login when you can use
+   `vault.enrollTotp(...)` and `vault.otp(...)`. After the user confirms they
+   finished, call `await page.stopShare()` and re-observe before continuing.
 6. **Protect & capture newly revealed secrets without exposing them**:
    ordinary `page.observe()` or `page.screenshot()` can return rendered API keys
    into your context, and capturing afterward cannot undo that leak. Before

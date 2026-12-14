@@ -59,8 +59,12 @@ vi.mock("../../lib/pairing", () => ({
   registerEnrolledDevice: vi.fn(async () => true),
 }));
 
+const vouchflowMocks = vi.hoisted(() => ({
+  signPayload: vi.fn(async () => ({ assertion: "signed_mutation_jws" })),
+}));
+
 vi.mock("../../lib/vouchflow", () => ({
-  getVouchflow: () => ({ signPayload: vi.fn() }),
+  getVouchflow: () => ({ signPayload: vouchflowMocks.signPayload }),
 }));
 
 import { TotpInput } from "../../components/TotpInput";
@@ -126,18 +130,10 @@ afterEach(() => {
 });
 
 describe("TotpInput", () => {
-  it("validates Base32 and otpauth://totp keys and defaults Vouchflow checkbox to ON", () => {
+  it("validates Base32 and otpauth://totp keys without rendering any Vouchflow gating checkbox", () => {
     const onChange = vi.fn();
-    const onToggle = vi.fn();
     const { rerender } = render(
-      <TotpInput
-        id="test-totp"
-        optional
-        value=""
-        onChange={onChange}
-        requireVouchflow={true}
-        onRequireVouchflowChange={onToggle}
-      />,
+      <TotpInput id="test-totp" optional value="" onChange={onChange} />,
     );
 
     expect(screen.queryByRole("checkbox")).toBeNull();
@@ -148,8 +144,6 @@ describe("TotpInput", () => {
         optional
         value="otpauth://hotp/Test?secret=JBSWY3DPEHPK3PXP&counter=1"
         onChange={onChange}
-        requireVouchflow={true}
-        onRequireVouchflowChange={onToggle}
       />,
     );
     expect(screen.getByRole("alert").textContent).toContain("HOTP");
@@ -160,16 +154,11 @@ describe("TotpInput", () => {
         optional
         value="otpauth://totp/GitHub:alice@example.com?secret=JBSWY3DPEHPK3PXP&issuer=GitHub"
         onChange={onChange}
-        requireVouchflow={true}
-        onRequireVouchflowChange={onToggle}
       />,
     );
     expect(screen.getByRole("status").textContent).toContain("Valid 6-digit TOTP");
     expect(screen.getByRole("status").textContent).toContain("GitHub");
-    const checkbox = screen.getByRole("checkbox") as HTMLInputElement;
-    expect(checkbox.checked).toBe(true);
-    fireEvent.click(checkbox);
-    expect(onToggle).toHaveBeenCalledWith(false);
+    expect(screen.queryByRole("checkbox")).toBeNull();
   });
 
   it("decodes a real QR PNG image locally through the jsQR fallback decoder (BarcodeDetector absent)", async () => {
@@ -227,8 +216,8 @@ describe("TotpInput", () => {
   });
 });
 
-describe("VaultPage Add 2FA modal default policy", () => {
-  it("defaults Require Vouchflow to ON when attaching the first 2FA key to an existing Website Login", async () => {
+describe("VaultPage 2FA UI", () => {
+  it("attaches 2FA without Vouchflow gating controls and displays plain 2FA badge", async () => {
     apiMocks.apiGet.mockImplementation(async (url: string) => {
       if (url === "/v1/auth/me") {
         return {
@@ -249,10 +238,32 @@ describe("VaultPage Add 2FA modal default policy", () => {
               allowed_hosts: [],
               auth_strategy: "username_password",
               login_hosts: ["github.com"],
-              // List API reports false before TOTP is attached
               has_totp: false,
               require_vouchflow_for_2fa: false,
               favicon_domain: "github.com",
+              created_at: "2026-12-10T00:00:00.000Z",
+              rotated_at: null,
+              last_retrieved_at: null,
+              retrieval_count: 0,
+              last_changed_at: "2026-12-10T00:00:00.000Z",
+              age_days: 4,
+              stale: false,
+            },
+            {
+              id: "cred_login_2",
+              reference: "vault://acct_1/gitlab.com/default",
+              service: "gitlab.com",
+              label: "default",
+              field_names: ["login", "password", "totp_secret"],
+              key_name: null,
+              type: "username_password",
+              allowed_hosts: [],
+              auth_strategy: "username_password",
+              login_hosts: ["gitlab.com"],
+              has_totp: true,
+              // Even if a legacy row has true, badge MUST be plain "2FA"
+              require_vouchflow_for_2fa: true,
+              favicon_domain: "gitlab.com",
               created_at: "2026-12-10T00:00:00.000Z",
               rotated_at: null,
               last_retrieved_at: null,
@@ -282,30 +293,135 @@ describe("VaultPage Add 2FA modal default policy", () => {
       field_names: ["login", "password", "totp_secret"],
       rotated_at: "2026-12-14T19:00:00.000Z",
       has_totp: true,
-      require_vouchflow_for_2fa: true,
+      require_vouchflow_for_2fa: false,
     });
 
     render(<VaultPage />);
+
+    // Login row with 2FA shows plain "2FA", never "2FA · Vouchflow"
+    expect(await screen.findByText("2FA")).toBeTruthy();
+    expect(screen.queryByText(/2FA\s*·\s*Vouchflow/i)).toBeNull();
 
     const actionsBtn = await screen.findByRole("button", { name: "Actions for github.com" });
     fireEvent.click(actionsBtn);
     const add2faBtn = await screen.findByRole("menuitem", { name: "Add 2FA" });
     fireEvent.click(add2faBtn);
 
-    const checkbox = (await screen.findByRole("checkbox")) as HTMLInputElement;
-    // Must default to checked (ON) even though list API reported require_vouchflow_for_2fa: false
-    expect(checkbox.checked).toBe(true);
-
-    const keyInput = screen.getByLabelText("Authenticator key (2FA)");
+    const keyInput = await screen.findByLabelText("Authenticator key (2FA)");
+    expect(screen.queryByRole("checkbox")).toBeNull();
     fireEvent.change(keyInput, { target: { value: "JBSWY3DPEHPK3PXP" } });
+    expect(screen.queryByRole("checkbox")).toBeNull();
 
-    // Save WITHOUT touching the checkbox
     fireEvent.click(screen.getByRole("button", { name: "Save 2FA key" }));
 
     await waitFor(() => {
       expect(apiMocks.apiPut).toHaveBeenCalledWith("/v1/vault/credentials/cred_login_1/totp", {
         totp_secret: "JBSWY3DPEHPK3PXP",
-        require_vouchflow_for_2fa: true,
+      });
+    });
+  });
+
+  it("omits the obsolete Vouchflow 2FA checkbox in Edit modal while preserving label/host Vouchflow approval flow", async () => {
+    apiMocks.apiGet.mockImplementation(async (url: string) => {
+      if (url === "/v1/auth/me") {
+        return {
+          account: { id: "acct_1", email: "alice@example.com", display_name: "Alice" },
+        };
+      }
+      if (url === "/v1/vault/credentials") {
+        return {
+          credentials: [
+            {
+              id: "cred_login_2",
+              reference: "vault://acct_1/gitlab.com/default",
+              service: "gitlab.com",
+              label: "default",
+              field_names: ["login", "password", "totp_secret"],
+              key_name: null,
+              type: "username_password",
+              allowed_hosts: [],
+              auth_strategy: "username_password",
+              login_hosts: ["gitlab.com"],
+              has_totp: true,
+              require_vouchflow_for_2fa: false,
+              favicon_domain: "gitlab.com",
+              created_at: "2026-12-10T00:00:00.000Z",
+              rotated_at: null,
+              last_retrieved_at: null,
+              retrieval_count: 0,
+              last_changed_at: "2026-12-10T00:00:00.000Z",
+              age_days: 4,
+              stale: false,
+            },
+          ],
+        };
+      }
+      if (url === "/v1/vault/mutation-approvals/apr_mut_1/ceremony") {
+        return { payload: { approval_id: "apr_mut_1", operation: "edit" } };
+      }
+      if (url === "/v1/status") return { billing_enabled: false };
+      if (url === "/v1/auth/whoami") {
+        return {
+          signed_in: true,
+          email: "alice@example.com",
+          display_name: "Alice",
+          identities: ["google"],
+        };
+      }
+      if (url === "/v1/vault/e2e") return [];
+      if (url === "/v1/account/oauth-identities") return { identities: [] };
+      if (url.startsWith("/v1/vault/audit")) return { events: [], next_before: null };
+      return {};
+    });
+    apiMocks.apiPost.mockImplementation(async (url: string) => {
+      if (url === "/v1/vault/mutation-approvals") {
+        return { approval_id: "apr_mut_1" };
+      }
+      if (url === "/v1/vault/mutation-approvals/apr_mut_1/approve") {
+        return { status: "approved" };
+      }
+      return {};
+    });
+
+    render(<VaultPage />);
+
+    const actionsBtn = await screen.findByRole("button", { name: "Actions for gitlab.com" });
+    fireEvent.click(actionsBtn);
+    const editBtn = await screen.findByRole("menuitem", { name: "Edit" });
+    fireEvent.click(editBtn);
+
+    const labelInput = await screen.findByLabelText("Label");
+    const hostsInput = screen.getByLabelText("Sign-in hosts");
+
+    // Obsolete Vouchflow 2FA checkbox must not appear in Edit modal
+    expect(screen.queryByRole("checkbox")).toBeNull();
+    expect(screen.queryByText(/Require Vouchflow passkey approval for 2FA codes/i)).toBeNull();
+
+    // Updating label + sign-in hosts still follows the Vouchflow mutation approval flow
+    fireEvent.change(labelInput, { target: { value: "work" } });
+    fireEvent.change(hostsInput, { target: { value: "gitlab.com\nauth.gitlab.com" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
+
+    await waitFor(() => {
+      expect(apiMocks.apiPost).toHaveBeenCalledWith("/v1/vault/mutation-approvals", {
+        operation: "edit",
+        reference: "vault://acct_1/gitlab.com/default",
+        changes: {
+          label: "work",
+          login_hosts: { mode: "replace", hosts: ["gitlab.com", "auth.gitlab.com"] },
+        },
+      });
+    });
+    await waitFor(() => {
+      expect(vouchflowMocks.signPayload).toHaveBeenCalledWith({
+        context: "vault_credential_mutation",
+        payload: { approval_id: "apr_mut_1", operation: "edit" },
+        minConfidence: "low",
+      });
+    });
+    await waitFor(() => {
+      expect(apiMocks.apiPost).toHaveBeenCalledWith("/v1/vault/mutation-approvals/apr_mut_1/approve", {
+        jws: "signed_mutation_jws",
       });
     });
   });

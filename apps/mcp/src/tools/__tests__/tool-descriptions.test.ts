@@ -99,6 +99,8 @@ describe("v2.0 repl and payment guidance survives cleanup", () => {
     expect(replTool.meta).toMatchObject({ "anthropic/alwaysLoad": true });
     expect(SERVER_INSTRUCTIONS).toContain("list_credentials");
     expect(SERVER_INSTRUCTIONS).toContain("vault.captureFromPage");
+    expect(SERVER_INSTRUCTIONS).toContain("vault.enrollTotp");
+    expect(SERVER_INSTRUCTIONS).toContain("vault.otp");
     expect(SERVER_INSTRUCTIONS).toContain("page.share");
     expect(SERVER_INSTRUCTIONS).toMatch(/signup|provisioning|OAuth/i);
     expect(SERVER_INSTRUCTIONS).toMatch(/do NOT ask them to do it manually/i);
