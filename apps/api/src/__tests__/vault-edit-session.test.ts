@@ -217,23 +217,16 @@ describe("single-ceremony edit_token and unified PATCH /v1/vault/credentials/:id
       client_key: "lulu_live_9a4f8c21",
     });
 
-    // Activity audit rows carry the signingDeviceId and approvalId.
+    // Single attributed Activity audit row carries signingDeviceId, approvalId, and updated label.
     const audits = await deps.vaultAuditStore.list(accountId, { reference: cred.reference });
-    const metaAudit = audits.find(
-      (e) =>
-        e.type === VAULT_AUDIT_TYPES.metadataEdited &&
-        e.payload.approval_id === opened.approvalId,
-    );
-    expect(metaAudit).toBeDefined();
-    expect(metaAudit?.payload.signing_device_id).toBe(OWNER_SIGNING_DEVICE_ID);
-    expect(metaAudit?.payload.label).toBe("prod");
-
     const rotatedAudit = audits.find(
       (e) =>
         e.type === VAULT_AUDIT_TYPES.rotated && e.payload.approval_id === opened.approvalId,
     );
     expect(rotatedAudit).toBeDefined();
     expect(rotatedAudit?.payload.signing_device_id).toBe(OWNER_SIGNING_DEVICE_ID);
+    expect(rotatedAudit?.payload.label).toBe("prod");
+    expect(rotatedAudit?.payload.service).toBe("lulu.com");
 
     // Reusing the same edit_token fails with 409 edit_token_consumed.
     const replay = await server.inject({
@@ -423,22 +416,113 @@ describe("single-ceremony edit_token and unified PATCH /v1/vault/credentials/:id
     expect(stored?.metadata.login_hosts).toEqual(["lulu.com", "account.lulu.com"]);
   });
 
-  it("preserves backward-compatible field-only PATCH without edit_token", async () => {
+  it("preserves backward-compatible field-only PATCH names without edit_token and rejects __proto__", async () => {
     const cred = await createCred(cookie, {
       service: "Anthropic",
       fields: { api_key: "sk-ant-1" },
     });
 
+    const longLegacyName = ` ${"x".repeat(130)} `;
     const patch = await server.inject({
       method: "PATCH",
       url: `/v1/vault/credentials/${cred.id}`,
       headers: { cookie, "content-type": "application/json" },
-      payload: { fields: { api_key: "sk-ant-2" } },
+      payload: { fields: { [longLegacyName]: "sk-ant-2" } },
     });
     expect(patch.statusCode).toBe(200);
     expect(typeof (patch.json() as { rotated_at: string }).rotated_at).toBe("string");
 
     const revealed = await completeFetchApproval({ cookie }, cred.reference);
-    expect(revealed.fields).toEqual({ api_key: "sk-ant-2" });
+    expect(revealed.fields).toEqual({ [longLegacyName]: "sk-ant-2" });
+
+    // Rejects __proto__ explicitly in unified Edit instead of silently dropping it.
+    const protoRes = await server.inject({
+      method: "PATCH",
+      url: `/v1/vault/credentials/${cred.id}`,
+      headers: { cookie, "content-type": "application/json" },
+      payload: JSON.stringify({
+        edit_token: revealed.editToken,
+        fields: JSON.parse('{"__proto__":"evil","api_key":"ok"}'),
+      }),
+    });
+    expect([400]).toContain(protoRes.statusCode);
+  });
+
+  it("rolls back both fields and metadata if Activity audit fails and allows retry with the same edit_token", async () => {
+    const cred = await createCred(cookie, {
+      service: "lulu.com",
+      label: "default",
+      fields: { username: "ops@whitejade.xyz", password: "original-password" },
+      observed_hosts: ["lulu.com"],
+    });
+
+    const opened = await completeFetchApproval({ cookie }, cred.reference);
+    expect(opened.editToken).toBeDefined();
+
+    // Force the Activity audit write to fail during the unified Save.
+    const origRecord = deps.vaultAuditStore.record.bind(deps.vaultAuditStore);
+    const spy = vi.spyOn(deps.vaultAuditStore, "record").mockImplementationOnce(async () => {
+      throw new Error("simulated_audit_outage");
+    });
+
+    const failedSave = await server.inject({
+      method: "PATCH",
+      url: `/v1/vault/credentials/${cred.id}`,
+      headers: { cookie, "content-type": "application/json" },
+      payload: {
+        edit_token: opened.editToken,
+        label: "prod",
+        allowed_hosts: ["lulu.com", "api.lulu.com"],
+        fields: { username: "ops@whitejade.xyz", password: "mutated-password" },
+      },
+    });
+    expect(failedSave.statusCode).toBe(500);
+    spy.mockRestore();
+
+    // Original credential MUST remain completely intact (fields, field_names, rotated_at, label, hosts).
+    const afterFailure = await deps.credentialStore.findActive(cred.reference);
+    expect(afterFailure?.label).toBe("default");
+    expect(afterFailure?.allowed_hosts).toEqual(["lulu.com"]);
+    expect(afterFailure?.field_names).toEqual(["username", "password"]);
+    expect(afterFailure?.rotated_at).toBeNull();
+
+    const checkOriginal = await completeFetchApproval({ cookie }, cred.reference);
+    expect(checkOriginal.fields).toEqual({
+      username: "ops@whitejade.xyz",
+      password: "original-password",
+    });
+
+    // The SAME original edit_token remains valid and commits cleanly on retry.
+    const retrySave = await server.inject({
+      method: "PATCH",
+      url: `/v1/vault/credentials/${cred.id}`,
+      headers: { cookie, "content-type": "application/json" },
+      payload: {
+        edit_token: opened.editToken,
+        label: "prod",
+        allowed_hosts: ["lulu.com", "api.lulu.com"],
+        fields: { username: "ops@whitejade.xyz", password: "mutated-password" },
+      },
+    });
+    expect(retrySave.statusCode).toBe(200);
+    expect(origRecord).toBeTypeOf("function");
+
+    const afterRetry = await deps.credentialStore.findActive(cred.reference);
+    expect(afterRetry?.label).toBe("prod");
+    expect(afterRetry?.allowed_hosts).toEqual(["lulu.com", "api.lulu.com"]);
+    expect(afterRetry?.rotated_at).not.toBeNull();
+
+    const checkUpdated = await completeFetchApproval({ cookie }, cred.reference);
+    expect(checkUpdated.fields).toEqual({
+      username: "ops@whitejade.xyz",
+      password: "mutated-password",
+    });
+
+    const audits = await deps.vaultAuditStore.list(accountId, { reference: cred.reference });
+    const editAudit = audits.find(
+      (e) => e.type === VAULT_AUDIT_TYPES.rotated && e.payload.approval_id === opened.approvalId,
+    );
+    expect(editAudit).toBeDefined();
+    expect(editAudit?.payload.signing_device_id).toBe(OWNER_SIGNING_DEVICE_ID);
   });
 });

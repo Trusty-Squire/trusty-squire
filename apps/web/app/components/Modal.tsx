@@ -29,6 +29,7 @@ export function Modal({
   onClose,
   preventClose = false,
   returnFocusRef,
+  variant = "default",
   footer,
   className,
   bodyClassName,
@@ -39,6 +40,7 @@ export function Modal({
   onClose: () => void;
   preventClose?: boolean;
   returnFocusRef?: RefObject<HTMLElement | null>;
+  variant?: "default" | "ledger";
   footer?: ReactNode;
   className?: string;
   bodyClassName?: string;
@@ -107,9 +109,14 @@ export function Modal({
     return () => window.removeEventListener("keydown", onKey);
   }, [onClose, preventClose]);
 
+  const isLedger = variant === "ledger";
+  const backdropClass = isLedger ? styles.backdrop : "modal-backdrop";
+  const baseDialogClass = isLedger ? styles.dialog : "modal";
+  const dialogClass = className !== undefined ? `${baseDialogClass} ${className}` : baseDialogClass;
+
   return (
     <div
-      className={styles.backdrop}
+      className={backdropClass}
       onClick={() => {
         if (!preventClose) onClose();
       }}
@@ -117,23 +124,38 @@ export function Modal({
     >
       <div
         ref={dialogRef}
-        className={className !== undefined ? `${styles.dialog} ${className}` : styles.dialog}
+        className={dialogClass}
         role="dialog"
         aria-modal="true"
         aria-labelledby={titleId}
         tabIndex={-1}
         onClick={(e) => e.stopPropagation()}
       >
-        <div className={styles.head}>
-          <h2 id={titleId} className={styles.title}>
-            {title}
-          </h2>
-          {subtitle !== undefined && <p className={styles.sub}>{subtitle}</p>}
-        </div>
-        <div className={bodyClassName !== undefined ? `${styles.body} ${bodyClassName}` : styles.body}>
-          {children}
-        </div>
-        {footer !== undefined && <div className={styles.foot}>{footer}</div>}
+        {isLedger ? (
+          <>
+            <div className={styles.head}>
+              <h2 id={titleId} className={styles.title}>
+                {title}
+              </h2>
+              {subtitle !== undefined && <p className={styles.sub}>{subtitle}</p>}
+            </div>
+            <div
+              className={
+                bodyClassName !== undefined ? `${styles.body} ${bodyClassName}` : styles.body
+              }
+            >
+              {children}
+            </div>
+            {footer !== undefined && <div className={styles.foot}>{footer}</div>}
+          </>
+        ) : (
+          <>
+            <h2 id={titleId}>{title}</h2>
+            {subtitle !== undefined && <p className="modal-sub">{subtitle}</p>}
+            {children}
+            {footer !== undefined && footer}
+          </>
+        )}
       </div>
     </div>
   );

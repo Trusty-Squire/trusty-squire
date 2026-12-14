@@ -2066,7 +2066,7 @@ function validateEditFieldRows(
   const invalidNameIds = new Set<string>();
   const invalidValueIds = new Set<string>();
   const seen = new Set<string>();
-  const map: Record<string, string> = {};
+  const entries: Array<[string, string]> = [];
 
   let hardError: string | null = null;
   let softError: string | null = null;
@@ -2088,20 +2088,28 @@ function validateEditFieldRows(
     if (!hasName && hasValue) {
       if (showAllHalfFilled || row.touched) {
         invalidNameIds.add(row.id);
-        if (softError === null) softError = "Enter a field name for every value.";
-      } else if (softError === null) {
-        softError = "Enter a field name for every value.";
       }
+      if (softError === null) softError = "Enter a field name for every value.";
+      continue;
+    }
+
+    if (trimmedName === "__proto__") {
+      invalidNameIds.add(row.id);
+      if (hardError === null) hardError = 'Field name "__proto__" is not allowed.';
+      continue;
+    }
+
+    if (trimmedName.length > 120) {
+      invalidNameIds.add(row.id);
+      if (hardError === null) hardError = "Field name must be 120 characters or fewer.";
       continue;
     }
 
     if (hasName && !hasValue) {
       if (showAllHalfFilled || row.touched) {
         invalidValueIds.add(row.id);
-        if (softError === null) softError = `Enter a value for "${trimmedName}".`;
-      } else if (softError === null) {
-        softError = `Enter a value for "${trimmedName}".`;
       }
+      if (softError === null) softError = `Enter a value for "${trimmedName}".`;
       continue;
     }
 
@@ -2111,7 +2119,7 @@ function validateEditFieldRows(
       continue;
     }
     seen.add(trimmedName);
-    map[trimmedName] = row.value;
+    entries.push([trimmedName, row.value]);
   }
 
   if (populatedCount === 0) {
@@ -2128,7 +2136,7 @@ function validateEditFieldRows(
     error: visibleError,
     invalidNameIds,
     invalidValueIds,
-    map: hasAnyIssue ? null : map,
+    map: hasAnyIssue ? null : Object.fromEntries(entries),
     hasAnyIssue,
   };
 }
@@ -2310,10 +2318,11 @@ function EditCredentialModal({
   ]);
 
   const activeError = validation.error ?? serverError;
-  const saveDisabled = busy || validation.error !== null;
+  const saveDisabled = busy || validation.hasAnyIssue;
 
   return (
     <Modal
+      variant="ledger"
       title={`Edit ${cred.service ?? "credential"}`}
       onClose={onClose}
       preventClose={busy}
@@ -2409,7 +2418,6 @@ function EditCredentialModal({
                     placeholder="name"
                     aria-label={isTrailing ? "New field name" : `Field ${index + 1} name`}
                     aria-invalid={nameInvalid ? "true" : undefined}
-                    maxLength={120}
                     autoComplete="off"
                     spellCheck={false}
                     disabled={busy}

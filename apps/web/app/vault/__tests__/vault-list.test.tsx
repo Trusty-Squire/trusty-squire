@@ -625,6 +625,10 @@ describe("vault console v4 — Payment Cards, Credentials & Approvals", () => {
     const user = userEvent.setup();
     await user.click(screen.getByRole("button", { name: "Actions for OpenAI" }));
     await user.click(screen.getByRole("menuitem", { name: "Delete" }));
+    // DeleteModal preserves the default shared modal classes (ledger styling is scoped strictly to Edit).
+    const deleteDialog = screen.getByRole("dialog", { name: "Delete OpenAI?" });
+    expect(deleteDialog.className).toBe("modal");
+    expect(deleteDialog.parentElement?.className).toBe("modal-backdrop");
     await user.click(screen.getByRole("button", { name: "Delete credential" }));
 
     await waitFor(() =>
@@ -670,6 +674,10 @@ describe("vault console v4 — Payment Cards, Credentials & Approvals", () => {
     const user = userEvent.setup();
     await user.click(screen.getByRole("button", { name: "Actions for OpenAI" }));
     await user.click(screen.getByRole("menuitem", { name: "Delete" }));
+    // DeleteModal preserves the default shared modal classes (ledger styling is scoped strictly to Edit).
+    const deleteDialog = screen.getByRole("dialog", { name: "Delete OpenAI?" });
+    expect(deleteDialog.className).toBe("modal");
+    expect(deleteDialog.parentElement?.className).toBe("modal-backdrop");
     await user.click(screen.getByRole("button", { name: "Delete credential" }));
 
     await waitFor(() => expect(screen.getByRole("alert").textContent).toContain("cancelled"));
@@ -1045,9 +1053,10 @@ describe("vault console v4 — Payment Cards, Credentials & Approvals", () => {
     expect(within(dialog).getByRole("alert").textContent).toContain("Add at least one field.");
     expect(saveBtn().disabled).toBe(true);
 
-    // 3. Half-filled row (name without value) triggers inline error on blur/save.
+    // 3. Name-first incomplete row disables Save IMMEDIATELY (even before blur), then alerts on blur.
     const freshName = within(dialog).getByLabelText("New field name");
     await user.type(freshName, "api_key");
+    expect(saveBtn().disabled).toBe(true);
     const labelInput = within(dialog).getByLabelText("Label");
     await user.click(labelInput);
     expect(within(dialog).getByRole("alert").textContent).toContain('Enter a value for "api_key".');
@@ -1055,6 +1064,25 @@ describe("vault console v4 — Payment Cards, Credentials & Approvals", () => {
 
     // Fill the value -> validation clears and Save re-enables.
     await user.type(within(dialog).getByLabelText("api_key value"), "sk_updated");
+    expect(within(dialog).queryByRole("alert")).toBeNull();
+    expect(saveBtn().disabled).toBe(false);
+
+    // 3b. Value-first incomplete row also disables Save IMMEDIATELY before blur, then alerts on blur.
+    const valueFirst = within(dialog).getByLabelText("New field value");
+    await user.type(valueFirst, "orphan_secret");
+    expect(saveBtn().disabled).toBe(true);
+    await user.click(labelInput);
+    expect(within(dialog).getByRole("alert").textContent).toContain("Enter a field name for every value.");
+    expect(saveBtn().disabled).toBe(true);
+
+    // 3c. Forbidden field name "__proto__" is rejected inline before Save.
+    const orphanName = within(dialog).getByLabelText("Field 2 name");
+    await user.type(orphanName, "__proto__");
+    expect(within(dialog).getByRole("alert").textContent).toContain('Field name "__proto__" is not allowed.');
+    expect(saveBtn().disabled).toBe(true);
+
+    // Remove the invalid 2nd row -> clean single valid field remains.
+    await user.click(within(dialog).getByRole("button", { name: "Remove __proto__ field" }));
     expect(within(dialog).queryByRole("alert")).toBeNull();
     expect(saveBtn().disabled).toBe(false);
 

@@ -15,16 +15,23 @@
 // (agent or web console) goes through routes/credential-fetch.ts and requires a
 // passkey-signed Vouchflow approval per fetch.
 
+import { Buffer } from "node:buffer";
 import { z } from "zod";
 import { ulid } from "ulid";
 import type { FastifyPluginAsync, FastifyReply, FastifyRequest } from "fastify";
 import {
+  aadForDek,
+  aadForValue,
   CredentialNotFoundError,
+  encryptAesGcm,
   FieldExistsError,
+  generateKey,
   RestoreConflictError,
   deriveAllowedHosts,
   normalizeCredentialHosts,
   VAULT_AUDIT_TYPES,
+  type KMSClient,
+  type VaultAuditEventInput,
   type VaultAuditType,
 } from "@trusty-squire/vault";
 import type { ApiDeps } from "../services/deps.js";
@@ -38,6 +45,8 @@ import {
   type CredentialMutationMetadata,
 } from "../services/credential-metadata.js";
 import type { CredentialEditTokenPayload } from "../services/credential-edit-token.js";
+import { PrismaCredentialStore } from "../services/prisma-credential-store.js";
+import { notifyVaultAuditAfterCommit } from "../services/vault-notify.js";
 
 const AUDIT_TYPE_VALUES = Object.values(VAULT_AUDIT_TYPES) as [VaultAuditType, ...VaultAuditType[]];
 
@@ -175,28 +184,65 @@ function fieldsFrom(b: {
   return { value: b.value! };
 }
 
-function normalizePatchFields(b: {
+function hasOwnProtoKey(rawBody: unknown): boolean {
+  if (rawBody === null || typeof rawBody !== "object" || Array.isArray(rawBody)) return false;
+  const rawFields = (rawBody as Record<string, unknown>).fields;
+  if (rawFields === null || typeof rawFields !== "object" || Array.isArray(rawFields)) return false;
+  return Object.prototype.hasOwnProperty.call(rawFields, "__proto__");
+}
+
+function normalizeEditFields(b: {
   value?: string | undefined;
   fields?: Record<string, string> | undefined;
-}): { ok: true; fields: Record<string, string> } | { ok: false; error: string } {
+}): { ok: true; fields: Record<string, string>; fieldNames: string[] } | { ok: false; error: string } {
   if (b.fields === undefined) {
-    return { ok: true, fields: { value: b.value! } };
+    const out = Object.create(null) as Record<string, string>;
+    out.value = b.value!;
+    return { ok: true, fields: out, fieldNames: ["value"] };
   }
-  const normalized: Record<string, string> = {};
+  // Null-prototype map prevents prototype-property collisions while checking
+  // keys; reject "__proto__" explicitly so it is never silently dropped on
+  // decrypt (coerceFieldMap) or Zod parsing.
+  const normalized = Object.create(null) as Record<string, string>;
+  const fieldNames: string[] = [];
   for (const [rawName, val] of Object.entries(b.fields)) {
     const name = rawName.trim();
-    if (name.length === 0 || name.length > 120) {
+    if (name.length === 0 || name.length > 120 || name === "__proto__") {
       return { ok: false, error: "invalid_field_name" };
     }
     if (Object.prototype.hasOwnProperty.call(normalized, name)) {
       return { ok: false, error: "duplicate_field_name" };
     }
     normalized[name] = val;
+    fieldNames.push(name);
   }
-  if (Object.keys(normalized).length === 0) {
+  if (fieldNames.length === 0) {
     return { ok: false, error: "fields_required" };
   }
-  return { ok: true, fields: normalized };
+  return { ok: true, fields: normalized, fieldNames };
+}
+
+async function encryptCredentialFields(
+  kms: KMSClient,
+  reference: string,
+  accountId: string,
+  fields: Record<string, string>,
+): Promise<{ ciphertext: Buffer; encrypted_dek: Buffer; account_kek_blob: Buffer }> {
+  const aadValue = aadForValue(reference, accountId);
+  const aadDek = aadForDek(reference, accountId);
+  const kek = generateKey();
+  const dek = generateKey();
+  const plaintext = Buffer.from(JSON.stringify(fields), "utf8");
+  try {
+    const ciphertext = encryptAesGcm(dek, plaintext, aadValue);
+    const encryptedDek = encryptAesGcm(kek, dek, aadDek);
+    const accountKekBlob = await kms.encrypt(kek);
+    return { ciphertext, encrypted_dek: encryptedDek, account_kek_blob: accountKekBlob };
+  } finally {
+    kek.fill(0);
+    dek.fill(0);
+    plaintext.fill(0);
+  }
 }
 
 function sameMetadata(
@@ -389,6 +435,10 @@ export const registerVaultRoute: FastifyPluginAsync<{
     async (req, reply) => {
       const auth = req.auth!;
       if (auth.kind !== "web") return;
+      if (hasOwnProtoKey(req.body)) {
+        reply.code(400).send({ error: "invalid_field_name" });
+        return;
+      }
       const parsed = patchBody.safeParse(req.body);
       if (!parsed.success) {
         reply.code(400).send({ error: "invalid_request", issues: parsed.error.issues });
@@ -410,6 +460,25 @@ export const registerVaultRoute: FastifyPluginAsync<{
         data.allowed_hosts !== undefined ||
         data.login_hosts !== undefined;
 
+      // Backward-compatible legacy field-only PATCH (no metadata, no edit_token):
+      // preserve exact pre-existing field names without trimming or 120-char rejection.
+      if (!hasMetadataInput && data.edit_token === undefined) {
+        try {
+          const result = await opts.deps.vault.replaceFields(
+            target.reference,
+            auth.account_id,
+            fieldsFrom(data),
+          );
+          return reply.code(200).send(result);
+        } catch (err) {
+          if (err instanceof CredentialNotFoundError) {
+            reply.code(404).send({ error: "credential_not_found" });
+            return;
+          }
+          throw err;
+        }
+      }
+
       // Any metadata modification on PATCH must be backed by a valid, unconsumed
       // KMS-sealed edit_token minted from a live Vouchflow fetch approval for
       // this exact (account, credential).
@@ -418,32 +487,31 @@ export const registerVaultRoute: FastifyPluginAsync<{
         return;
       }
 
-      let editTokenPayload: CredentialEditTokenPayload | null = null;
-      if (data.edit_token !== undefined) {
-        const verified = await opts.deps.credentialEditTokens.verify(data.edit_token, {
-          accountId: auth.account_id,
-          credentialId: target.id,
-          reference: target.reference,
+      const verified = await opts.deps.credentialEditTokens.verify(data.edit_token!, {
+        accountId: auth.account_id,
+        credentialId: target.id,
+        reference: target.reference,
+      });
+      if (!verified.ok) {
+        reply.code(verified.error === "edit_token_consumed" ? 409 : 401).send({
+          error: verified.error,
         });
-        if (!verified.ok) {
-          reply.code(verified.error === "edit_token_consumed" ? 409 : 401).send({
-            error: verified.error,
-          });
-          return;
-        }
-        editTokenPayload = verified.payload;
+        return;
       }
+      const editTokenPayload: CredentialEditTokenPayload = verified.payload;
 
       // Validate fields BEFORE writing anything so validation errors never
       // partially mutate the credential or consume the edit_token.
       let normalizedFields: Record<string, string> | null = null;
+      let normalizedFieldNames: string[] | null = null;
       if (hasFieldsInput) {
-        const checked = normalizePatchFields(data);
+        const checked = normalizeEditFields(data);
         if (!checked.ok) {
           reply.code(400).send({ error: checked.error });
           return;
         }
         normalizedFields = checked.fields;
+        normalizedFieldNames = checked.fieldNames;
       }
 
       // Validate metadata (host normalization + label uniqueness) BEFORE writing.
@@ -493,123 +561,185 @@ export const registerVaultRoute: FastifyPluginAsync<{
         }
       }
 
-      if (
-        editTokenPayload !== null &&
-        !opts.deps.credentialEditTokens.beginCommit(editTokenPayload.tokenId)
-      ) {
+      if (!opts.deps.credentialEditTokens.beginCommit(editTokenPayload.tokenId)) {
         reply.code(409).send({ error: "edit_token_consumed" });
         return;
       }
 
+      const now = opts.deps.now?.() ?? new Date();
       const service = typeof target.metadata.service === "string" ? target.metadata.service : null;
-      let metadataWritten = false;
-      let nextMetadataObject: Record<string, unknown> | null = null;
-      try {
-        if (metadataChanged) {
-          nextMetadataObject = metadataAfterEdit(target.metadata, nextMeta);
-          const updated = await opts.deps.credentialStore.updateMetadata(
-            target.reference,
-            {
-              label: target.label,
-              allowed_hosts: target.allowed_hosts,
-              metadata: target.metadata,
-            },
-            {
-              label: nextMeta.label,
-              allowed_hosts: nextMeta.allowed_hosts,
-              metadata: nextMetadataObject,
-            },
-          );
-          if (updated === "conflict") {
-            if (editTokenPayload !== null) {
-              opts.deps.credentialEditTokens.abortCommit(editTokenPayload.tokenId);
-            }
-            reply.code(409).send({ error: "credential_name_conflict" });
-            return;
-          }
-          if (updated === "changed") {
-            if (editTokenPayload !== null) {
-              opts.deps.credentialEditTokens.abortCommit(editTokenPayload.tokenId);
-            }
-            reply.code(409).send({ error: "credential_metadata_changed" });
-            return;
-          }
-          metadataWritten = true;
-        }
 
-        let rotateResult: { rotated_at: string } | null = null;
-        if (normalizedFields !== null) {
-          rotateResult = await opts.deps.vault.replaceFields(
-            target.reference,
-            auth.account_id,
-            normalizedFields,
-            editTokenPayload !== null
-              ? {
-                  task_id: null,
-                  agent_identity: null,
-                  invocation_id: editTokenPayload.approvalId,
-                  purpose: "credential_edit",
-                }
-              : undefined,
-          );
-          if (editTokenPayload !== null) {
-            const recentRotated = await opts.deps.vaultAuditStore.list(auth.account_id, {
-              reference: target.reference,
-              type: VAULT_AUDIT_TYPES.rotated,
-              limit: 5,
-            });
-            const matching = recentRotated.find(
-              (entry) => entry.payload.attribution?.invocation_id === editTokenPayload.approvalId,
-            );
-            if (matching !== undefined) {
-              await opts.deps.vaultAuditStore.amend(matching.id, {
-                approval_id: editTokenPayload.approvalId,
-                label: nextMeta.label,
-                ...(service !== null ? { service } : {}),
-                ...(editTokenPayload.signingDeviceId !== null
-                  ? { signing_device_id: editTokenPayload.signingDeviceId }
-                  : {}),
-              });
-            }
-          }
-        }
-
-        if (metadataChanged && editTokenPayload !== null) {
-          await opts.deps.vaultAuditStore.record({
-            account_id: auth.account_id,
-            type: VAULT_AUDIT_TYPES.metadataEdited,
-            payload: {
-              reference: target.reference,
-              requester: "user",
-              ...(service !== null ? { service } : {}),
-              label: nextMeta.label,
-              approval_id: editTokenPayload.approvalId,
-              ...(editTokenPayload.signingDeviceId !== null
-                ? { signing_device_id: editTokenPayload.signingDeviceId }
-                : {}),
-            },
-          });
-        }
-
-        if (editTokenPayload !== null) {
-          opts.deps.credentialEditTokens.commitSuccess(
-            editTokenPayload.tokenId,
-            editTokenPayload.exp,
-          );
-        }
-
+      // No-op commit (nothing changed): consume token and return current state.
+      if (normalizedFields === null && !metadataChanged) {
+        opts.deps.credentialEditTokens.commitSuccess(editTokenPayload.tokenId, editTokenPayload.exp);
         return reply.code(200).send({
-          ...(rotateResult !== null ? rotateResult : {}),
           id: target.id,
           reference: target.reference,
           label: nextMeta.label,
           allowed_hosts: nextMeta.allowed_hosts,
           login_hosts: nextMeta.login_hosts,
-          field_names:
-            normalizedFields !== null ? Object.keys(normalizedFields) : target.field_names,
+          field_names: target.field_names,
+        });
+      }
+
+      // Encrypt the replacement secret envelope BEFORE touching storage so KMS
+      // errors abort cleanly without mutating the credential.
+      let secretUpdate:
+        | {
+            ciphertext: Buffer;
+            encrypted_dek: Buffer;
+            account_kek_blob: Buffer;
+            field_names: string[];
+            rotatedAt: Date;
+          }
+        | undefined;
+      try {
+        if (normalizedFields !== null && normalizedFieldNames !== null) {
+          const envelope = await encryptCredentialFields(
+            opts.deps.kms,
+            target.reference,
+            auth.account_id,
+            normalizedFields,
+          );
+          secretUpdate = {
+            ...envelope,
+            field_names: normalizedFieldNames,
+            rotatedAt: now,
+          };
+        }
+      } catch (err) {
+        opts.deps.credentialEditTokens.abortCommit(editTokenPayload.tokenId);
+        throw err;
+      }
+
+      const nextMetadataObject = metadataChanged
+        ? metadataAfterEdit(target.metadata, nextMeta)
+        : undefined;
+      const auditEvent: VaultAuditEventInput = {
+        account_id: auth.account_id,
+        type:
+          secretUpdate !== undefined
+            ? VAULT_AUDIT_TYPES.rotated
+            : VAULT_AUDIT_TYPES.metadataEdited,
+        payload: {
+          reference: target.reference,
+          requester: "user",
+          purpose: "credential_edit",
+          attribution: {
+            task_id: null,
+            agent_identity: null,
+            invocation_id: editTokenPayload.approvalId,
+            purpose: "credential_edit",
+          },
+          ...(service !== null ? { service } : {}),
+          label: nextMeta.label,
+          approval_id: editTokenPayload.approvalId,
+          ...(editTokenPayload.signingDeviceId !== null
+            ? { signing_device_id: editTokenPayload.signingDeviceId }
+            : {}),
+        },
+      };
+
+      // Commit fields, metadata, and the attributed Activity event atomically:
+      // Prisma uses one DB transaction; in-memory rolls back BOTH secret
+      // envelope and metadata if the audit write or any step fails.
+      let metadataWritten = false;
+      let secretWritten = false;
+      try {
+        if (opts.deps.credentialStore instanceof PrismaCredentialStore) {
+          const committed = await opts.deps.credentialStore.commitCredentialEdit({
+            reference: target.reference,
+            accountId: auth.account_id,
+            expected: {
+              label: target.label,
+              allowed_hosts: target.allowed_hosts,
+              metadata: target.metadata,
+            },
+            ...(metadataChanged && nextMetadataObject !== undefined
+              ? {
+                  metadata: {
+                    label: nextMeta.label,
+                    allowed_hosts: nextMeta.allowed_hosts,
+                    metadata: nextMetadataObject,
+                  },
+                }
+              : {}),
+            ...(secretUpdate !== undefined ? { secret: secretUpdate } : {}),
+            auditEvent,
+            now,
+          });
+          if (committed === "conflict") {
+            opts.deps.credentialEditTokens.abortCommit(editTokenPayload.tokenId);
+            reply.code(409).send({ error: "credential_name_conflict" });
+            return;
+          }
+          if (committed === "changed") {
+            opts.deps.credentialEditTokens.abortCommit(editTokenPayload.tokenId);
+            reply.code(409).send({ error: "credential_metadata_changed" });
+            return;
+          }
+          notifyVaultAuditAfterCommit(opts.deps.vaultAuditStore, auditEvent);
+        } else {
+          if (metadataChanged && nextMetadataObject !== undefined) {
+            const updated = await opts.deps.credentialStore.updateMetadata(
+              target.reference,
+              {
+                label: target.label,
+                allowed_hosts: target.allowed_hosts,
+                metadata: target.metadata,
+              },
+              {
+                label: nextMeta.label,
+                allowed_hosts: nextMeta.allowed_hosts,
+                metadata: nextMetadataObject,
+              },
+            );
+            if (updated === "conflict") {
+              opts.deps.credentialEditTokens.abortCommit(editTokenPayload.tokenId);
+              reply.code(409).send({ error: "credential_name_conflict" });
+              return;
+            }
+            if (updated === "changed") {
+              opts.deps.credentialEditTokens.abortCommit(editTokenPayload.tokenId);
+              reply.code(409).send({ error: "credential_metadata_changed" });
+              return;
+            }
+            metadataWritten = true;
+          }
+
+          if (secretUpdate !== undefined) {
+            await opts.deps.credentialStore.replaceSecret(target.reference, secretUpdate);
+            secretWritten = true;
+          }
+
+          await opts.deps.vaultAuditStore.record(auditEvent);
+        }
+
+        opts.deps.credentialEditTokens.commitSuccess(editTokenPayload.tokenId, editTokenPayload.exp);
+
+        return reply.code(200).send({
+          ...(secretUpdate !== undefined ? { rotated_at: secretUpdate.rotatedAt.toISOString() } : {}),
+          id: target.id,
+          reference: target.reference,
+          label: nextMeta.label,
+          allowed_hosts: nextMeta.allowed_hosts,
+          login_hosts: nextMeta.login_hosts,
+          field_names: secretUpdate !== undefined ? secretUpdate.field_names : target.field_names,
         });
       } catch (err) {
-        if (metadataWritten && nextMetadataObject !== null) {
+        if (secretWritten) {
+          // Restore exact original envelope (including null rotated_at when never rotated).
+          await opts.deps.credentialStore
+            .replaceSecret(target.reference, {
+              ciphertext: target.ciphertext,
+              encrypted_dek: target.encrypted_dek,
+              account_kek_blob: target.account_kek_blob,
+              field_names: target.field_names,
+              rotatedAt: target.rotated_at as unknown as Date,
+            })
+            .catch(() => undefined);
+        }
+        if (metadataWritten && nextMetadataObject !== undefined) {
           await opts.deps.credentialStore
             .updateMetadata(
               target.reference,
@@ -626,9 +756,7 @@ export const registerVaultRoute: FastifyPluginAsync<{
             )
             .catch(() => undefined);
         }
-        if (editTokenPayload !== null) {
-          opts.deps.credentialEditTokens.abortCommit(editTokenPayload.tokenId);
-        }
+        opts.deps.credentialEditTokens.abortCommit(editTokenPayload.tokenId);
         if (err instanceof CredentialNotFoundError) {
           reply.code(404).send({ error: "credential_not_found" });
           return;

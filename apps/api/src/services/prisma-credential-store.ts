@@ -7,10 +7,12 @@
 
 import type { Buffer } from "node:buffer";
 import {
+  attributedVaultAuditPayload,
   CredentialSlotConflictError,
   VAULT_AUDIT_TYPES,
   type CredentialRecord,
   type CredentialStore,
+  type VaultAuditEventInput,
 } from "@trusty-squire/vault";
 import { ulid } from "ulid";
 import type { ApiPrismaClient } from "./api-prisma-client.js";
@@ -287,6 +289,86 @@ export class PrismaCredentialStore implements CredentialStore {
         },
       });
       return result.count > 0 ? "updated" : "changed";
+    } catch (error) {
+      if (isPrismaUniqueConstraintError(error)) return "conflict";
+      throw error;
+    }
+  }
+
+  // Atomically commit unified edit changes (metadata + encrypted secret fields
+  // + attributed Activity audit event) inside a single Postgres transaction so
+  // an audit or DB failure never leaves a partially updated credential.
+  async commitCredentialEdit(input: {
+    reference: string;
+    accountId: string;
+    expected: {
+      label: string;
+      allowed_hosts: string[];
+      metadata: Record<string, unknown>;
+    };
+    metadata?: {
+      label: string;
+      allowed_hosts: string[];
+      metadata: Record<string, unknown>;
+    };
+    secret?: {
+      ciphertext: Buffer;
+      encrypted_dek: Buffer;
+      account_kek_blob: Buffer;
+      field_names: string[];
+      rotatedAt: Date;
+    };
+    auditEvent: VaultAuditEventInput;
+    now: Date;
+  }): Promise<"updated" | "changed" | "conflict"> {
+    try {
+      return await this.prisma.$transaction(async (tx) => {
+        const result = await tx.credential.updateMany({
+          where: {
+            reference: input.reference,
+            account_id: input.accountId,
+            deleted_at: null,
+            label: input.expected.label,
+            allowed_hosts: { equals: input.expected.allowed_hosts },
+            metadata: { equals: input.expected.metadata },
+          },
+          data: {
+            ...(input.metadata !== undefined
+              ? {
+                  label: input.metadata.label,
+                  allowed_hosts: input.metadata.allowed_hosts,
+                  metadata: input.metadata.metadata,
+                }
+              : {}),
+            ...(input.secret !== undefined
+              ? {
+                  ciphertext: input.secret.ciphertext,
+                  encrypted_dek: input.secret.encrypted_dek,
+                  account_kek_blob: input.secret.account_kek_blob,
+                  field_names: input.secret.field_names,
+                  rotated_at: input.secret.rotatedAt,
+                }
+              : {}),
+          },
+        });
+        if (result.count === 0) return "changed";
+        const auditId = input.auditEvent.idempotency_key ?? ulid();
+        const payload = attributedVaultAuditPayload(
+          input.auditEvent.payload,
+          input.auditEvent.type,
+          auditId,
+        );
+        await tx.vaultAuditEvent.create({
+          data: {
+            id: auditId,
+            account_id: input.auditEvent.account_id,
+            type: input.auditEvent.type,
+            payload: payload as unknown as Record<string, unknown>,
+            emitted_at: input.now,
+          },
+        });
+        return "updated";
+      });
     } catch (error) {
       if (isPrismaUniqueConstraintError(error)) return "conflict";
       throw error;
