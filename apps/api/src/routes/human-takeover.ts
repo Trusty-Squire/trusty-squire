@@ -14,9 +14,12 @@
 //                                      handback or session close (bound to the
 //                                      originating broker token + session_id).
 
-import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
+import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
-import type { HumanTakeoverStore } from "../services/human-takeover-store.js";
+import type {
+  HumanTakeoverAttemptRecord,
+  HumanTakeoverStore,
+} from "../services/human-takeover-store.js";
 import type { MachineTokenStore } from "../services/machine-tokens.js";
 import { extractMachineToken } from "./install.js";
 
@@ -24,7 +27,129 @@ export const TAKEOVER_MAX_TTL_MS = 30 * 60 * 1000;
 export const TAKEOVER_DEFAULT_TTL_MS = 10 * 60 * 1000;
 const CSRF_COOKIE_NAME = "ts_takeover_csrf";
 const ATTEMPT_ID_RE = /^[A-Za-z0-9_-]{12,64}$/;
+const CAPABILITY_TOKEN_RE = /^[A-Za-z0-9_-]{32,128}$/;
 const SHARE_PATH_RE = /^\/s\/[A-Za-z0-9_-]{16,128}\/$/;
+const PREVIEW_BOT_UA_RE =
+  /\b(?:TelegramBot|Slackbot|WhatsApp|facebookexternalhit|Facebot|Twitterbot|Discordbot|LinkedInBot|SkypeUriPreview|Applebot)\b/i;
+
+function deriveTakeoverCapabilityKey(secret: string): Buffer {
+  return createHmac("sha256", secret)
+    .update("trusty-squire:telegram-takeover-key:v1", "utf8")
+    .digest();
+}
+
+export function mintTelegramTakeoverCapability(
+  secret: string,
+  attemptId: string,
+  accountId: string,
+): string {
+  return createHmac("sha256", deriveTakeoverCapabilityKey(secret))
+    .update(`telegram-takeover-v1:${attemptId}:${accountId}`, "utf8")
+    .digest("base64url");
+}
+
+export function verifyTelegramTakeoverCapability(
+  secret: string,
+  attemptId: string,
+  accountId: string,
+  candidate: string,
+): boolean {
+  if (!CAPABILITY_TOKEN_RE.test(candidate)) return false;
+  const expected = mintTelegramTakeoverCapability(secret, attemptId, accountId);
+  return constantTimeEquals(expected, candidate);
+}
+
+function headerToString(value: string | string[] | undefined): string {
+  if (Array.isArray(value)) return value.join(", ");
+  return typeof value === "string" ? value : "";
+}
+
+function isPrefetchOrPreviewRequest(req: FastifyRequest): "head" | "prefetch" | "bot" | null {
+  if (req.method === "HEAD") return "head";
+  const purpose = headerToString(req.headers.purpose).toLowerCase();
+  const secPurpose = headerToString(req.headers["sec-purpose"]).toLowerCase();
+  const xPurpose = headerToString(req.headers["x-purpose"]).toLowerCase();
+  const xMoz = headerToString(req.headers["x-moz"]).toLowerCase();
+  if (
+    purpose.includes("prefetch") ||
+    purpose.includes("preview") ||
+    secPurpose.includes("prefetch") ||
+    secPurpose.includes("preview") ||
+    secPurpose.includes("prerender") ||
+    xPurpose.includes("prefetch") ||
+    xPurpose.includes("preview") ||
+    xMoz === "prefetch"
+  ) {
+    return "prefetch";
+  }
+  const userAgent = headerToString(req.headers["user-agent"]);
+  if (PREVIEW_BOT_UA_RE.test(userAgent)) return "bot";
+  return null;
+}
+
+function unavailableTakeoverCopy(
+  attempt: HumanTakeoverAttemptRecord | null,
+  current: Date,
+): {
+  title: string;
+  message: string;
+  reason: "revoked" | "redeemed" | "expired" | "unavailable";
+} {
+  if (attempt !== null && attempt.redeemed_at !== null) {
+    return {
+      title: "Link already opened",
+      message: "This single-use browser handoff link was already opened.",
+      reason: "redeemed",
+    };
+  }
+  if (
+    attempt !== null &&
+    attempt.revoked_at !== null &&
+    attempt.revoked_at.getTime() < attempt.expires_at.getTime()
+  ) {
+    return {
+      title: "Browser session ended",
+      message: "The agent closed this browser handoff before it was opened.",
+      reason: "revoked",
+    };
+  }
+  if (attempt !== null && attempt.expires_at.getTime() <= current.getTime()) {
+    return {
+      title: "Link expired",
+      message: "This browser handoff link expired before it was opened.",
+      reason: "expired",
+    };
+  }
+  if (attempt !== null && attempt.revoked_at !== null) {
+    return {
+      title: "Browser session ended",
+      message: "The agent closed this browser handoff before it was opened.",
+      reason: "revoked",
+    };
+  }
+  return {
+    title: "Link expired or already used",
+    message: "This single-use browser handoff link is no longer active.",
+    reason: "unavailable",
+  };
+}
+
+function sendUnavailableTakeover(
+  req: FastifyRequest,
+  reply: FastifyReply,
+  attempt: HumanTakeoverAttemptRecord | null,
+  current: Date,
+): void {
+  const copy = unavailableTakeoverCopy(attempt, current);
+  if (prefersHtml(req)) {
+    reply
+      .code(410)
+      .type("text/html; charset=utf-8")
+      .send(renderStatusHtml(copy.title, copy.message));
+    return;
+  }
+  reply.code(410).send({ error: "takeover_unavailable", reason: copy.reason });
+}
 
 export function isValidAttemptId(value: string): boolean {
   return ATTEMPT_ID_RE.test(value);
@@ -257,11 +382,16 @@ export async function registerHumanTakeoverRoutes(
     humanTakeoverStore: HumanTakeoverStore;
     machineTokenStore: MachineTokenStore;
     webBaseUrl: string;
+    capabilitySecret?: string;
     now?: () => Date;
   },
 ): Promise<void> {
   const now = (): Date => opts.now?.() ?? new Date();
   const webBaseUrl = opts.webBaseUrl.replace(/\/$/, "");
+  const capabilitySecret =
+    opts.capabilitySecret !== undefined && opts.capabilitySecret.length > 0
+      ? opts.capabilitySecret
+      : undefined;
 
   // Scoped parser for the confirmation `<form method="POST">` submission.
   fastify.addContentTypeParser(
@@ -277,96 +407,132 @@ export async function registerHumanTakeoverRoutes(
     },
   );
 
-  fastify.get<{ Params: { attemptId: string } }>("/t/:attemptId", async (req, reply) => {
-    applyRelaySecurityHeaders(reply);
-    const { attemptId } = req.params;
-    if (!isValidAttemptId(attemptId)) {
-      reply.code(404).send({ error: "not_found" });
-      return;
-    }
-
-    // Require owner web session BEFORE touching or disclosing anything about
-    // the attempt. Unauthenticated link previews and scanners stop right here.
-    if (req.auth?.kind !== "web") {
-      if (req.method === "GET" && prefersHtml(req)) {
-        const next = encodeURIComponent(`/t/${attemptId}`);
-        return reply.code(302).redirect(`${webBaseUrl}/login?next=${next}`);
-      }
-      reply.code(401).send({ error: "web_session_required" });
-      return;
-    }
-
-    const attempt = await opts.humanTakeoverStore.findById(attemptId);
-    if (attempt === null) {
-      if (prefersHtml(req)) {
-        reply
-          .code(404)
-          .type("text/html; charset=utf-8")
-          .send(renderStatusHtml("Link not found", "This live browser handoff link does not exist."));
+  fastify.get<{ Params: { attemptId: string }; Querystring: { k?: string | string[] } }>(
+    "/t/:attemptId",
+    async (req, reply) => {
+      applyRelaySecurityHeaders(reply);
+      const { attemptId } = req.params;
+      if (!isValidAttemptId(attemptId)) {
+        reply.code(404).send({ error: "not_found" });
         return;
       }
-      reply.code(404).send({ error: "not_found" });
-      return;
-    }
 
-    if (attempt.account_id !== req.auth.account_id) {
-      if (prefersHtml(req)) {
-        reply
-          .code(403)
-          .type("text/html; charset=utf-8")
-          .send(
-            renderStatusHtml(
-              "Access denied",
-              "This live browser handoff belongs to a different Trusty Squire account.",
-            ),
-          );
+      // Telegram DM zero-login capability handoff (`?k=<cap>`).
+      // Reject HEAD, browser prefetch, and link-preview bots BEFORE redeeming
+      // so the owner's real tap succeeds cleanly without consuming the link.
+      const rawCap = typeof req.query?.k === "string" ? req.query.k : undefined;
+      if (rawCap !== undefined && rawCap.length > 0 && capabilitySecret !== undefined) {
+        const previewKind = isPrefetchOrPreviewRequest(req);
+        if (previewKind === "head" || previewKind === "prefetch") {
+          reply.code(204).send();
+          return;
+        }
+        if (previewKind === "bot") {
+          reply.code(403).send({ error: "preview_not_allowed" });
+          return;
+        }
+
+        const attempt = await opts.humanTakeoverStore.findById(attemptId);
+        if (
+          attempt !== null &&
+          verifyTelegramTakeoverCapability(capabilitySecret, attempt.id, attempt.account_id, rawCap)
+        ) {
+          const current = now();
+          if (
+            attempt.revoked_at !== null ||
+            attempt.redeemed_at !== null ||
+            attempt.expires_at.getTime() <= current.getTime()
+          ) {
+            sendUnavailableTakeover(req, reply, attempt, current);
+            return;
+          }
+          const redeemed = await opts.humanTakeoverStore.redeemOnce({
+            id: attemptId,
+            accountId: attempt.account_id,
+            now: current,
+          });
+          if (redeemed === null) {
+            const latest = await opts.humanTakeoverStore.findById(attemptId);
+            sendUnavailableTakeover(req, reply, latest, current);
+            return;
+          }
+          return reply.code(303).redirect(redeemed.upstream_ticket_url);
+        }
+        // Invalid or mismatched capability token falls through to standard
+        // web-session auth so attempt existence/state is never leaked.
+      }
+
+      // Require owner web session BEFORE touching or disclosing anything about
+      // the attempt. Unauthenticated link previews and scanners stop right here.
+      if (req.auth?.kind !== "web") {
+        if (req.method === "GET" && prefersHtml(req)) {
+          const next = encodeURIComponent(`/t/${attemptId}`);
+          return reply.code(302).redirect(`${webBaseUrl}/login?next=${next}`);
+        }
+        reply.code(401).send({ error: "web_session_required" });
         return;
       }
-      reply.code(403).send({ error: "forbidden" });
-      return;
-    }
 
-    const current = now();
-    if (
-      attempt.revoked_at !== null ||
-      attempt.redeemed_at !== null ||
-      attempt.expires_at.getTime() <= current.getTime()
-    ) {
-      if (prefersHtml(req)) {
-        reply
-          .code(410)
-          .type("text/html; charset=utf-8")
-          .send(
-            renderStatusHtml(
-              "Link expired or already used",
-              "This single-use browser handoff link is no longer active.",
-            ),
-          );
+      const attempt = await opts.humanTakeoverStore.findById(attemptId);
+      if (attempt === null) {
+        if (prefersHtml(req)) {
+          reply
+            .code(404)
+            .type("text/html; charset=utf-8")
+            .send(renderStatusHtml("Link not found", "This live browser handoff link does not exist."));
+          return;
+        }
+        reply.code(404).send({ error: "not_found" });
         return;
       }
-      reply.code(410).send({ error: "takeover_unavailable" });
-      return;
-    }
 
-    const csrfToken = randomBytes(24).toString("base64url");
-    reply.setCookie(CSRF_COOKIE_NAME, csrfToken, {
-      httpOnly: true,
-      secure: process.env.NODE_ENV === "production",
-      sameSite: "strict",
-      path: `/t/${attemptId}`,
-      maxAge: 300,
-    });
+      if (attempt.account_id !== req.auth.account_id) {
+        if (prefersHtml(req)) {
+          reply
+            .code(403)
+            .type("text/html; charset=utf-8")
+            .send(
+              renderStatusHtml(
+                "Access denied",
+                "This live browser handoff belongs to a different Trusty Squire account.",
+              ),
+            );
+          return;
+        }
+        reply.code(403).send({ error: "forbidden" });
+        return;
+      }
 
-    const html = renderTakeoverConfirmationHtml({
-      attemptId: attempt.id,
-      realOrigin: attempt.real_origin,
-      service: attempt.service,
-      quotedReason: attempt.quoted_reason,
-      csrfToken,
-      expiresAtIso: attempt.expires_at.toISOString(),
-    });
-    reply.code(200).type("text/html; charset=utf-8").send(html);
-  });
+      const current = now();
+      if (
+        attempt.revoked_at !== null ||
+        attempt.redeemed_at !== null ||
+        attempt.expires_at.getTime() <= current.getTime()
+      ) {
+        sendUnavailableTakeover(req, reply, attempt, current);
+        return;
+      }
+
+      const csrfToken = randomBytes(24).toString("base64url");
+      reply.setCookie(CSRF_COOKIE_NAME, csrfToken, {
+        httpOnly: true,
+        secure: process.env.NODE_ENV === "production",
+        sameSite: "strict",
+        path: `/t/${attemptId}`,
+        maxAge: 300,
+      });
+
+      const html = renderTakeoverConfirmationHtml({
+        attemptId: attempt.id,
+        realOrigin: attempt.real_origin,
+        service: attempt.service,
+        quotedReason: attempt.quoted_reason,
+        csrfToken,
+        expiresAtIso: attempt.expires_at.toISOString(),
+      });
+      reply.code(200).type("text/html; charset=utf-8").send(html);
+    },
+  );
 
   fastify.post<{ Params: { attemptId: string } }>("/t/:attemptId/open", async (req, reply) => {
     applyRelaySecurityHeaders(reply);
@@ -400,25 +566,16 @@ export async function registerHumanTakeoverRoutes(
 
     reply.clearCookie(CSRF_COOKIE_NAME, { path: `/t/${attemptId}` });
 
+    const current = now();
     const redeemed = await opts.humanTakeoverStore.redeemOnce({
       id: attemptId,
       accountId: req.auth.account_id,
-      now: now(),
+      now: current,
     });
     if (redeemed === null) {
-      if (prefersHtml(req)) {
-        reply
-          .code(410)
-          .type("text/html; charset=utf-8")
-          .send(
-            renderStatusHtml(
-              "Link expired or already used",
-              "This single-use browser handoff link can no longer be opened.",
-            ),
-          );
-        return;
-      }
-      reply.code(410).send({ error: "takeover_unavailable" });
+      const latest = await opts.humanTakeoverStore.findById(attemptId);
+      const ownedAttempt = latest !== null && latest.account_id === req.auth.account_id ? latest : null;
+      sendUnavailableTakeover(req, reply, ownedAttempt, current);
       return;
     }
 

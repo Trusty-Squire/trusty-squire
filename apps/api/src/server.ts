@@ -7,7 +7,7 @@
 import { createRequire } from "node:module";
 import { performance } from "node:perf_hooks";
 import type { Writable } from "node:stream";
-import Fastify, { type FastifyInstance } from "fastify";
+import Fastify, { type FastifyInstance, type FastifyRequest } from "fastify";
 import fastifyCookie from "@fastify/cookie";
 import { startMetricsServer } from "./metrics-server.js";
 import { makeAuthMiddleware } from "./auth/middleware.js";
@@ -74,6 +74,9 @@ export interface BuildServerOpts {
   // Optional ShareGateway host allowlist and test seam for deterministic short-code generation.
   allowedShareHosts?: readonly string[];
   generateShareShortCode?: () => string;
+  // Dedicated secret for minting/verifying Telegram takeover capability tokens.
+  // Never falls back to sessionSecret; when absent, Telegram links stay gated behind web sign-in.
+  takeoverCapabilitySecret?: string;
 }
 
 // Base URL of the web app that install/approval links point at. The
@@ -175,6 +178,22 @@ export async function buildServer(opts: BuildServerOpts = {}): Promise<FastifyIn
   const billingEnabled =
     process.env.BILLING_ENABLED === "true" || process.env.BILLING_ENABLED === "1";
 
+  // Omit query strings on takeover relay routes (/t/*) — keyed off the matched
+  // route pattern AND decoded pathname — so capability tokens cannot leak into
+  // server logs under any path or query encoding (/%74/..., ?%6b=..., etc.).
+  const sanitizeLoggedRequestUrl = (rawUrl: string, routeUrl?: string): string => {
+    const queryIndex = rawUrl.indexOf("?");
+    if (queryIndex === -1) return rawUrl;
+    const pathname = rawUrl.slice(0, queryIndex);
+    if (routeUrl?.startsWith("/t/")) return pathname;
+    try {
+      if (decodeURIComponent(pathname).startsWith("/t/")) return pathname;
+    } catch {
+      return pathname;
+    }
+    return rawUrl;
+  };
+
   const logger =
     opts.logStream === undefined &&
     (process.env.VITEST === "true" || process.env.NODE_ENV === "test")
@@ -182,6 +201,19 @@ export async function buildServer(opts: BuildServerOpts = {}): Promise<FastifyIn
       : {
           level: opts.logStream === undefined ? (process.env.LOG_LEVEL ?? "info") : "debug",
           redact: { paths: [...SECRET_REDACT_PATHS], censor: "[redacted]" },
+          serializers: {
+            req(request: FastifyRequest) {
+              return {
+                method: request.method,
+                url: sanitizeLoggedRequestUrl(request.url, request.routeOptions?.url),
+                hostname: request.hostname,
+                remoteAddress: request.ip,
+                ...(request.socket?.remotePort !== undefined
+                  ? { remotePort: request.socket.remotePort }
+                  : {}),
+              };
+            },
+          },
           ...(opts.logStream !== undefined ? { stream: opts.logStream } : {}),
         };
   const fastify = Fastify({ logger });
@@ -258,6 +290,16 @@ export async function buildServer(opts: BuildServerOpts = {}): Promise<FastifyIn
   });
   const notifyEmailForwarder = opts.emailForwarder ?? deps.emailForwarder;
   const pwaBaseUrl = defaultPwaBaseUrl();
+  // Zero-login Telegram capability links require a dedicated secret; never fall
+  // back to SESSION_JWT_SECRET (fly.toml carries a public placeholder). When
+  // unset, Telegram links stay gated behind web sign-in.
+  const rawCapabilitySecret =
+    opts.takeoverCapabilitySecret ?? process.env.TAKEOVER_CAPABILITY_SECRET;
+  const trimmedCapabilitySecret = rawCapabilitySecret?.trim();
+  const takeoverCapabilitySecret =
+    trimmedCapabilitySecret !== undefined && trimmedCapabilitySecret.length >= 16
+      ? trimmedCapabilitySecret
+      : undefined;
   await fastify.register(registerNotifyRoute, {
     requireAgent: auth.requireAgent,
     deps: {
@@ -265,6 +307,7 @@ export async function buildServer(opts: BuildServerOpts = {}): Promise<FastifyIn
       machineTokenStore: deps.machineTokenStore,
       humanTakeoverStore: deps.humanTakeoverStore,
       relayBaseUrl: pwaBaseUrl,
+      ...(takeoverCapabilitySecret !== undefined ? { takeoverCapabilitySecret } : {}),
       ...(notifyEmailForwarder !== undefined ? { emailForwarder: notifyEmailForwarder } : {}),
       ...(deps.now !== undefined ? { now: deps.now } : {}),
     },
@@ -273,6 +316,7 @@ export async function buildServer(opts: BuildServerOpts = {}): Promise<FastifyIn
     humanTakeoverStore: deps.humanTakeoverStore,
     machineTokenStore: deps.machineTokenStore,
     webBaseUrl: pwaBaseUrl,
+    ...(takeoverCapabilitySecret !== undefined ? { capabilitySecret: takeoverCapabilitySecret } : {}),
     ...(deps.now !== undefined ? { now: deps.now } : {}),
   });
   await fastify.register(registerOperatorOtpRoute, {

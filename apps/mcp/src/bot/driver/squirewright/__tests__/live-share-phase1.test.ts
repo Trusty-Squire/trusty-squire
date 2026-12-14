@@ -34,6 +34,7 @@ import {
   type TakeoverApiAdapter,
 } from "../../../broker/takeover-coordinator.js";
 import { BrokerAuthority } from "../../../broker/authority.js";
+import { OperatorBroker } from "../../../broker/operator.js";
 import { ReplBrokerBridge, type ReplVaultProvider } from "../../../repl/broker-bridge.js";
 import type { ReplDriverBackend } from "../../types.js";
 
@@ -1011,7 +1012,11 @@ describe("Model B Phase 1 — Live share security, popup adoption, cookie journa
     await coordinator.completeForSession("sess-1", { revoke: true });
     await waiting;
     expect(waiterWoke).toBe(true);
-    expect(api.revokeTakeover).toHaveBeenCalledWith("att_123456789012", "sess-1");
+    expect(api.revokeTakeover).toHaveBeenCalledWith(
+      "att_123456789012",
+      "sess-1",
+      expect.any(AbortSignal),
+    );
 
     // Local-only ShareGateway starts zero external tunnels.
     const localGateway = new ShareGateway({
@@ -1644,7 +1649,11 @@ describe("Model B Phase 1 — Live share security, popup adoption, cookie journa
     await coordinator.completeForSession("sess-silent", { revoke: true });
     await liveWait;
     expect(woke).toBe(true);
-    expect(api.revokeTakeover).toHaveBeenCalledWith("att_upgrade_123456", "sess-silent");
+    expect(api.revokeTakeover).toHaveBeenCalledWith(
+      "att_upgrade_123456",
+      "sess-silent",
+      expect.any(AbortSignal),
+    );
 
     // 1b. ReplBrokerBridge passes isolatedContextId for browser.newContext pages and supports
     //     cancellable `page.share({ waitForHandback: true })` via AbortSignal.
@@ -2199,6 +2208,7 @@ describe("Model B Phase 1 — Live share security, popup adoption, cookie journa
         expect(raceApi.revokeTakeover).toHaveBeenCalledWith(
           "att_dead_after_handback",
           "sess-owner-race",
+          expect.any(AbortSignal),
         ),
       { timeout: 2_000 },
     );
@@ -2828,5 +2838,202 @@ describe("Model B Phase 1 — Live share security, popup adoption, cookie journa
         .map((c) => String(c.params?.key ?? ""));
       expect(dispatched).toEqual(["O", "K"]);
     });
+  });
+
+  it("defers takeover cleanup across MCP client disconnect, preserves redeemed/expired outcomes, and bounds stalled remote revokes", async () => {
+    const prevLocalOnly = process.env.TRUSTY_SQUIRE_SHARE_LOCAL_ONLY;
+    process.env.TRUSTY_SQUIRE_SHARE_LOCAL_ONLY = "1";
+    const stderrLines: string[] = [];
+    const stderrSpy = vi.spyOn(process.stderr, "write").mockImplementation((chunk) => {
+      stderrLines.push(String(chunk));
+      return true;
+    });
+    cleanups.push(() => {
+      stderrSpy.mockRestore();
+      if (prevLocalOnly === undefined) delete process.env.TRUSTY_SQUIRE_SHARE_LOCAL_ONLY;
+      else process.env.TRUSTY_SQUIRE_SHARE_LOCAL_ONLY = prevLocalOnly;
+    });
+
+    const runScenario = async (mode: "handback" | "expiry" | "stalled_revoke" | "explicit_close") => {
+      stderrLines.length = 0;
+      const fake = createFakeDriver();
+      const pageHandle = {
+        contextId: asOpaqueContextId("ctx_disc"),
+        pageId: asOpaquePageId("page_disc"),
+        docGen: asDocumentGeneration(1),
+      };
+      const targetUrl = "https://accounts.shopify.com/lookup";
+      const targetOrigin = "https://accounts.shopify.com";
+      fake.setPageMeta(pageHandle.pageId, "cdp-main", targetUrl, targetOrigin);
+
+      let driverClosed = false;
+      const driverObj = fake.driver as unknown as Record<string, unknown>;
+      driverObj.listPages = async () => [{ handle: pageHandle, url: targetUrl, origin: targetOrigin }];
+      driverObj.currentPage = async () => ({ handle: pageHandle, url: targetUrl, origin: targetOrigin });
+      driverObj.navigate = async () => undefined;
+      driverObj.bindCeremonyGate = () => () => undefined;
+      driverObj.close = async () => {
+        driverClosed = true;
+      };
+      driverObj.attemptLocalCaptcha = async () => ({
+        status: "needs_owner_action" as const,
+        kind: "hcaptcha",
+        reason: "captcha_challenge_wall" as const,
+        attempts: 0,
+        frameUrl: "https://newassets.hcaptcha.com/captcha/v1/abc/static/hcaptcha.html#frame=challenge&sitekey=SECRET",
+        detail: "vision_unreadable",
+      });
+
+      const revokedCalls: Array<{ attemptId: string; sessionId: string }> = [];
+      let capturedUpstreamTicketUrl = "";
+      const attemptId = `attempt_${mode}_1234567890`;
+      // Mirrors apps/api's InMemoryHumanTakeoverStore outcome preservation semantics:
+      // once redeemed or expired, revoke must not overwrite the recorded outcome.
+      const attemptState: {
+        expiresAtMs: number;
+        redeemedAtMs: number | null;
+        revokedAtMs: number | null;
+      } = { expiresAtMs: 0, redeemedAtMs: null, revokedAtMs: null };
+      const resolveUnavailableReason = (nowMs: number): "redeemed" | "revoked" | "expired" | "active" => {
+        if (attemptState.redeemedAtMs !== null) return "redeemed";
+        if (attemptState.revokedAtMs !== null && attemptState.revokedAtMs < attemptState.expiresAtMs) {
+          return "revoked";
+        }
+        if (attemptState.expiresAtMs <= nowMs) return "expired";
+        return attemptState.revokedAtMs !== null ? "revoked" : "active";
+      };
+
+      const broker = new OperatorBroker({
+        registryBaseUrl: "https://registry.invalid",
+        takeoverRevokeTimeoutMs: 120,
+        squirewrightDriverFactory: async () => fake.driver,
+        apiFactory: () =>
+          ({
+            notifyHumanTakeover: async (input: { upstream_ticket_url: string }) => {
+              capturedUpstreamTicketUrl = input.upstream_ticket_url;
+              attemptState.expiresAtMs = Date.now() + (mode === "expiry" ? 180 : 60_000);
+              return {
+                sent: true,
+                deduped: false,
+                attempt_id: attemptId,
+                relay_url: `https://trustysquire.ai/t/${attemptId}`,
+                expires_at: new Date(attemptState.expiresAtMs).toISOString(),
+              };
+            },
+            updateTakeoverUpstream: async () => undefined,
+            revokeTakeover: async (id: string, sid: string) => {
+              revokedCalls.push({ attemptId: id, sessionId: sid });
+              if (mode === "stalled_revoke") {
+                // Simulate an indefinitely stalled API endpoint that ignores AbortSignal.
+                await new Promise<void>(() => undefined);
+              }
+              const nowMs = Date.now();
+              if (
+                attemptState.revokedAtMs === null &&
+                attemptState.redeemedAtMs === null &&
+                attemptState.expiresAtMs > nowMs
+              ) {
+                attemptState.revokedAtMs = nowMs;
+                return { revoked: true };
+              }
+              return { revoked: false };
+            },
+            listCredentials: async () => ({ credentials: [] }),
+          }) as unknown as ApiClient,
+      });
+      cleanups.push(() => broker.shutdown());
+
+      const principal = { clientId: `client_${mode}`, agentId: "agent-test" };
+      const opened = await broker.open(
+        principal,
+        {
+          serviceUrl: targetUrl,
+          ephemeral: true,
+          account: {
+            accountId: "acct_shopify",
+            agentSessionToken: "mcp_session_test",
+            apiBaseUrl: "https://api.trustysquire.test",
+            machineToken: "tsm_test",
+          },
+        },
+        `req_open_${mode}`,
+      );
+      expect(opened.observation).toMatchObject({
+        status: "needs_owner_action",
+        needsOwnerAction: {
+          reason: "captcha_challenge_wall",
+          kind: "hcaptcha",
+          detail: "vision_unreadable",
+          frameHost: "newassets.hcaptcha.com",
+          shareUrl: `https://trustysquire.ai/t/${attemptId}`,
+        },
+      });
+      expect(capturedUpstreamTicketUrl).toMatch(/^http:\/\/127\.0\.0\.1:\d+\/s\//);
+
+      if (mode === "explicit_close") {
+        // Explicit agent close before the owner opens the link -> API confirms revoked: true.
+        await broker.closeSession(principal, { sessionId: opened.sessionId }, `req_close_${mode}`);
+        await vi.waitFor(() => expect(driverClosed).toBe(true), { timeout: 3_000 });
+        expect(revokedCalls).toEqual([{ attemptId, sessionId: opened.sessionId }]);
+        expect(stderrLines.join("")).toContain(`revoked takeover ${attemptId}`);
+        expect(resolveUnavailableReason(Date.now())).toBe("revoked");
+        return;
+      }
+
+      // MCP client disconnects while owner is about to tap the Telegram link!
+      await broker.disconnect(principal, true);
+
+      // Takeover MUST NOT be revoked and browser tab/live share MUST stay alive.
+      expect(revokedCalls).toHaveLength(0);
+      expect(driverClosed).toBe(false);
+
+      if (mode === "handback") {
+        // Owner redeems the link, connects to the live share (200 OK), and hands back control.
+        attemptState.redeemedAtMs = Date.now();
+        const viewer = await openViewer(capturedUpstreamTicketUrl, "w=390&h=750&dpr=2&m=1&kb=0");
+        cleanups.push(() => viewer.ws.close());
+        await viewer.waitFor((m) => m.type === "frame");
+        viewer.ws.send(JSON.stringify({ type: "handback" }));
+        await vi.waitFor(() => expect(driverClosed).toBe(true), { timeout: 3_000 });
+        expect(revokedCalls).toEqual([{ attemptId, sessionId: opened.sessionId }]);
+        // API returned { revoked: false } because the attempt was already redeemed:
+        // broker MUST NOT log "revoked takeover" as if it revoked the row.
+        expect(stderrLines.join("")).toContain(
+          `takeover revoke no-op ${attemptId} reason=handback`,
+        );
+        expect(stderrLines.join("")).not.toContain(`revoked takeover ${attemptId}`);
+        // Reopening after redemption + handback MUST still report "redeemed", not "revoked".
+        expect(resolveUnavailableReason(Date.now())).toBe("redeemed");
+      } else if (mode === "expiry") {
+        // Owner never opens link -> takeover expiry timer fires and cleans up locally WITHOUT revoking!
+        await vi.waitFor(() => expect(driverClosed).toBe(true), { timeout: 3_000 });
+        expect(revokedCalls).toHaveLength(0);
+        expect(stderrLines.join("")).toContain(`takeover ended ${attemptId} reason=takeover_expired`);
+        expect(stderrLines.join("")).not.toContain(`revoked takeover ${attemptId}`);
+        // Reopening after broker expiry cleanup MUST report "expired", not "revoked".
+        expect(resolveUnavailableReason(Date.now())).toBe("expired");
+        // Once expired & cleaned up, the viewer ticket is gone (410/404).
+        const afterExpiryRes = await fetch(capturedUpstreamTicketUrl);
+        expect([404, 410]).toContain(afterExpiryRes.status);
+      } else {
+        // Stalled API revoke MUST NOT block local live-share / driver teardown,
+        // and MUST NOT log false revocation success.
+        const viewer = await openViewer(capturedUpstreamTicketUrl, "w=390&h=750&dpr=2&m=1&kb=0");
+        cleanups.push(() => viewer.ws.close());
+        await viewer.waitFor((m) => m.type === "frame");
+        viewer.ws.send(JSON.stringify({ type: "handback" }));
+        await vi.waitFor(() => expect(driverClosed).toBe(true), { timeout: 3_000 });
+        await vi.waitFor(
+          () => expect(stderrLines.join("")).toContain(`revoke takeover failed ${attemptId} reason=handback`),
+          { timeout: 3_000 },
+        );
+        expect(stderrLines.join("")).not.toContain(`revoked takeover ${attemptId}`);
+      }
+    };
+
+    await runScenario("handback");
+    await runScenario("explicit_close");
+    await runScenario("expiry");
+    await runScenario("stalled_revoke");
   });
 });

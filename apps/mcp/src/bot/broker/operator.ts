@@ -526,13 +526,15 @@ export class OperatorBroker implements BrokerTransportPort {
     { allowed: boolean; revision: number }
   >();
   private readonly replBridges = new Map<string, ReplBridgeEntry>();
+  private readonly deferredTakeoverCleanups = new Map<string, (reason: string) => Promise<void>>();
+  private shuttingDown = false;
   private readonly requestControllers = new Map<
     string,
     { principalId: string; controller: AbortController }
   >();
   private fallbackCustody: MultiProfileBrokerCustody | undefined;
   private readonly shareGateway: ShareGateway;
-  private readonly takeoverCoordinator = new BrokerTakeoverCoordinator();
+  private readonly takeoverCoordinator: BrokerTakeoverCoordinator;
   private readonly cookieFlushHold: CookieFlushHoldTracker;
 
   constructor(
@@ -614,10 +616,17 @@ export class OperatorBroker implements BrokerTransportPort {
       callerCaptureSink?: CallerCaptureSink;
       /** Optional named trusted caller capture sinks keyed by `sinkId`. */
       callerCaptureSinks?: Record<string, CallerCaptureSink>;
+      /** Optional bound (ms) for remote takeover revoke requests during teardown. */
+      takeoverRevokeTimeoutMs?: number;
     },
   ) {
     this.enableThirdPartyVaults = config.enableThirdPartyVaults ?? thirdPartyVaultsEnabled();
     this.assertVaultEnabled(config.defaultVaultProvider ?? "squire");
+    this.takeoverCoordinator = new BrokerTakeoverCoordinator({
+      ...(config.takeoverRevokeTimeoutMs !== undefined
+        ? { revokeTimeoutMs: config.takeoverRevokeTimeoutMs }
+        : {}),
+    });
     this.shareGateway = new ShareGateway({
       ...(config.shareTunnelFactory !== undefined
         ? { tunnelFactory: config.shareTunnelFactory }
@@ -1611,6 +1620,7 @@ export class OperatorBroker implements BrokerTransportPort {
           kind: string;
           attempts: number;
           frameUrl: string;
+          detail?: string;
         }
       | undefined;
     let captchaEscalation: { shareUrl?: string; expiresAt?: string } = {};
@@ -1900,7 +1910,21 @@ export class OperatorBroker implements BrokerTransportPort {
           process.env.TRUSTY_SQUIRE_WEB_URL ??
           process.env.TRUSTY_SQUIRE_INSTALL_BASE_URL ??
           "https://trustysquire.ai";
+        const TAKEOVER_MAX_TTL_MS = 30 * 60 * 1000;
+        const TAKEOVER_DEFAULT_TTL_MS = 10 * 60 * 1000;
         let replBridgeRef: ReplBrokerBridge | null = null;
+        let deferredDisconnect = false;
+        let deferredCleanupTimer: ReturnType<typeof setTimeout> | null = null;
+        let finalizePromise: Promise<void> | null = null;
+        const clearDeferredCleanupTimer = (): void => {
+          if (deferredCleanupTimer !== null) {
+            clearTimeout(deferredCleanupTimer);
+            deferredCleanupTimer = null;
+          }
+        };
+        let finalizeSessionRef:
+          | ((reason: string, options?: { readonly revokeRemote?: boolean }) => Promise<void>)
+          | null = null;
         const liveShareProvider = createSquirewrightLiveShareProvider(driver, {
           gateway: this.shareGateway,
           handoffBaseUrl: resolvedHandoffBaseUrl,
@@ -1920,9 +1944,17 @@ export class OperatorBroker implements BrokerTransportPort {
               this.cookieFlushHold.markHandback(ownedJournalProfileDir);
               await persistOwnedProfileCookies();
             }
-            await this.takeoverCoordinator
-              .completeForSession(id, { revoke: true })
+            const revokeTask = this.takeoverCoordinator
+              .completeForSession(id, { revoke: true, reason: "handback" })
               .catch(() => undefined);
+            if (deferredDisconnect) {
+              await Promise.allSettled([
+                finalizeSessionRef?.("handback", { revokeRemote: false }) ?? Promise.resolve(),
+                revokeTask,
+              ]);
+            } else {
+              await revokeTask;
+            }
           },
         });
         const unbindGate = driver.bindCeremonyGate(this.authority.ceremonyGate);
@@ -1955,33 +1987,57 @@ export class OperatorBroker implements BrokerTransportPort {
           }
         };
 
-        const cleanup = (): void => {
-          if (cleanedUp) return;
-          cleanedUp = true;
-          clearIdleTimer();
-          activePins.clear();
-          unbindGate();
-          defaultVault.cleanup();
-          void liveShareProvider.stopShare().catch(() => undefined);
-          void this.takeoverCoordinator
-            .completeForSession(id, { revoke: true })
-            .catch(() => undefined);
-          void releaseDriver();
+        const finalizeSession = (
+          finalizeReason: string,
+          options: { readonly revokeRemote?: boolean } = {},
+        ): Promise<void> => {
+          if (finalizePromise !== null) return finalizePromise;
+          finalizePromise = (async () => {
+            cleanedUp = true;
+            deferredDisconnect = false;
+            clearIdleTimer();
+            clearDeferredCleanupTimer();
+            this.deferredTakeoverCleanups.delete(id);
+            const bridgeEntry = this.replBridges.get(id);
+            if (bridgeEntry !== undefined) {
+              this.replBridges.delete(id);
+            }
+            // Run remote revocation (bounded) concurrently with local teardown so
+            // a stalled API revoke request never delays stopping the live share
+            // or releasing the Chrome driver.
+            const revokeTask = this.takeoverCoordinator
+              .completeForSession(id, {
+                revoke: options.revokeRemote !== false,
+                reason: finalizeReason,
+              })
+              .catch(() => undefined);
+            const localTeardown = (async () => {
+              replBridgeRef?.close(finalizeReason);
+              activePins.clear();
+              unbindGate();
+              defaultVault.cleanup();
+              await liveShareProvider.stopShare().catch(() => undefined);
+              await persistOwnedProfileCookies();
+              await releaseDriver();
+            })();
+            await Promise.allSettled([localTeardown, revokeTask]);
+          })();
+          return finalizePromise;
+        };
+        finalizeSessionRef = finalizeSession;
+
+        const cleanup = (cleanupReason = "broker_shutdown"): void => {
+          void finalizeSession(cleanupReason);
         };
 
         const armIdleTimer = (): void => {
-          if (!isEphemeral || cleanedUp) return;
+          if (!isEphemeral || cleanedUp || deferredDisconnect) return;
           clearIdleTimer();
           if (activePins.size > 0) return;
           idleTimer = setTimeout(() => {
             idleTimer = null;
-            if (cleanedUp || activePins.size > 0) return;
-            const entry = this.replBridges.get(id);
-            if (entry !== undefined) {
-              entry.bridge.close("ephemeral_idle_reaped");
-              this.replBridges.delete(id);
-            }
-            cleanup();
+            if (cleanedUp || deferredDisconnect || activePins.size > 0) return;
+            void finalizeSession("ephemeral_idle_reaped");
             void this.authority.expireSession(id).catch(() => undefined);
           }, idleTtlMs);
           idleTimer.unref();
@@ -2208,9 +2264,17 @@ export class OperatorBroker implements BrokerTransportPort {
             });
           },
           onShareStopped: async () => {
-            await this.takeoverCoordinator
-              .completeForSession(id, { revoke: true })
+            const revokeTask = this.takeoverCoordinator
+              .completeForSession(id, { revoke: true, reason: "share_stopped" })
               .catch(() => undefined);
+            if (deferredDisconnect) {
+              await Promise.allSettled([
+                finalizeSession("share_stopped", { revokeRemote: false }),
+                revokeTask,
+              ]);
+            } else {
+              await revokeTask;
+            }
           },
           ...(this.authority.ceremonyJournal !== undefined
             ? { journal: this.authority.ceremonyJournal }
@@ -2258,6 +2322,11 @@ export class OperatorBroker implements BrokerTransportPort {
                 kind: captchaOwnerAction.kind,
                 reason: captchaOwnerAction.reason,
                 pageUrl: landed.url,
+                frameUrl: captchaOwnerAction.frameUrl,
+                attempts: captchaOwnerAction.attempts,
+                ...(captchaOwnerAction.detail !== undefined
+                  ? { detail: captchaOwnerAction.detail }
+                  : {}),
               },
               signal,
             )
@@ -2274,21 +2343,38 @@ export class OperatorBroker implements BrokerTransportPort {
             );
           },
           close: async (reason) => {
-            const bridgeEntry = this.replBridges.get(id);
-            if (bridgeEntry !== undefined) {
-              bridgeEntry.bridge.close(`session_close_${reason ?? "finish"}`);
-              this.replBridges.delete(id);
+            // If the MCP client disconnected while an active owner takeover
+            // share is open, keep the share and browser tab alive until
+            // handback, share end, or takeover expiry (bounded by TAKEOVER_MAX_TTL_MS).
+            if (reason === "disconnect" && !this.shuttingDown && !cleanedUp) {
+              const activeTakeover = this.takeoverCoordinator.getActiveForSession(id);
+              const shareLive = liveShareProvider.isShareLive?.() === true;
+              if (activeTakeover !== null || shareLive) {
+                const remainingMs =
+                  activeTakeover !== null
+                    ? activeTakeover.expiresAtMs - Date.now()
+                    : TAKEOVER_DEFAULT_TTL_MS;
+                if (remainingMs > 0) {
+                  const cappedByMaxTtl =
+                    activeTakeover !== null && remainingMs > TAKEOVER_MAX_TTL_MS;
+                  // Pad natural expiry slightly so teardown fires strictly after
+                  // `expiresAt` and never races to overwrite an expired attempt.
+                  const deferMs = cappedByMaxTtl ? TAKEOVER_MAX_TTL_MS : remainingMs + 25;
+                  deferredDisconnect = true;
+                  clearIdleTimer();
+                  this.replBridges.delete(id);
+                  this.deferredTakeoverCleanups.set(id, finalizeSession);
+                  clearDeferredCleanupTimer();
+                  deferredCleanupTimer = setTimeout(() => {
+                    deferredCleanupTimer = null;
+                    void finalizeSession("takeover_expired", { revokeRemote: cappedByMaxTtl });
+                  }, deferMs);
+                  deferredCleanupTimer.unref();
+                  return true;
+                }
+              }
             }
-            if (!cleanedUp) {
-              cleanedUp = true;
-              clearIdleTimer();
-              activePins.clear();
-              unbindGate();
-              defaultVault.cleanup();
-              await liveShareProvider.stopShare().catch(() => undefined);
-              await persistOwnedProfileCookies();
-            }
-            await releaseDriver();
+            await finalizeSession(`session_close_${reason ?? "finish"}`);
             return true;
           },
           orphan: async () => undefined,
@@ -2298,6 +2384,15 @@ export class OperatorBroker implements BrokerTransportPort {
       async () => undefined,
       requestSignal,
     );
+
+    let captchaFrameHost: string | undefined;
+    if (captchaOwnerAction !== undefined) {
+      try {
+        captchaFrameHost = new URL(captchaOwnerAction.frameUrl).hostname.toLowerCase() || undefined;
+      } catch {
+        captchaFrameHost = undefined;
+      }
+    }
 
     return {
       sessionId,
@@ -2314,6 +2409,10 @@ export class OperatorBroker implements BrokerTransportPort {
                 kind: captchaOwnerAction.kind,
                 attempts: captchaOwnerAction.attempts,
                 frameUrl: captchaOwnerAction.frameUrl,
+                ...(captchaFrameHost !== undefined ? { frameHost: captchaFrameHost } : {}),
+                ...(captchaOwnerAction.detail !== undefined
+                  ? { detail: captchaOwnerAction.detail }
+                  : {}),
                 ...(captchaEscalation.shareUrl !== undefined
                   ? { shareUrl: captchaEscalation.shareUrl, expiresAt: captchaEscalation.expiresAt }
                   : {}),
@@ -2323,6 +2422,10 @@ export class OperatorBroker implements BrokerTransportPort {
                 reason: captchaOwnerAction.reason,
                 kind: captchaOwnerAction.kind,
                 frame_url: captchaOwnerAction.frameUrl,
+                ...(captchaFrameHost !== undefined ? { frame_host: captchaFrameHost } : {}),
+                ...(captchaOwnerAction.detail !== undefined
+                  ? { detail: captchaOwnerAction.detail }
+                  : {}),
                 ...(captchaEscalation.shareUrl !== undefined
                   ? { share_url: captchaEscalation.shareUrl }
                   : {}),
@@ -2371,6 +2474,10 @@ export class OperatorBroker implements BrokerTransportPort {
   }
 
   async shutdown(): Promise<void> {
+    this.shuttingDown = true;
+    const deferred = [...this.deferredTakeoverCleanups.values()];
+    this.deferredTakeoverCleanups.clear();
+    await Promise.allSettled(deferred.map((finalize) => finalize("broker_shutdown")));
     for (const entry of this.replBridges.values()) {
       entry.bridge.close("broker_shutdown");
       entry.cleanup?.();

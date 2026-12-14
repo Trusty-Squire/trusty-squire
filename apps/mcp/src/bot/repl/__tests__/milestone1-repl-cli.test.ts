@@ -1014,6 +1014,205 @@ describe("Milestone 1: capability negotiation, repl MCP tool, CLI, and WAL downg
     expect(closingTurn.ok).toBe(true);
     expect(closingTurn.closed).toBe(true);
     expect(closeCreateCalls).toBe(1);
+
+    // 6. `close: true` MUST skip teardown when a live share-backed CAPTCHA
+    //    `needs_owner_action` is active, preserving the session and Telegram link,
+    //    while surfacing `detail`, `kind`, and `frameHost`.
+    let closeSkippedCalls = 0;
+    let shareActive = true;
+    const shareUrl = "https://trustysquire.ai/t/attempt_live_captcha_123";
+    const captchaCloseRuntime = new ReplToolRuntime({
+      ...delayedTransport,
+      openReplSession: async () => ({
+        sessionId: "sess_captcha_preserve",
+        observation: {
+          driver: "squirewright",
+          status: "needs_owner_action",
+          needsOwnerAction: {
+            status: "needs_owner_action",
+            reason: "captcha_challenge_wall",
+            kind: "hcaptcha",
+            detail: "vision_unreadable",
+            frameHost: "newassets.hcaptcha.com",
+            shareUrl,
+          },
+        },
+      }),
+      rpc: async (req) => {
+        if (req.method === "page.shareStatus") {
+          return {
+            rpcVersion: 1 as const,
+            ok: true,
+            result: { active: shareActive, shareUrl },
+            receipt: {
+              version: 1,
+              callId: "rc_share_status",
+              method: "page.shareStatus",
+              status: "ok",
+              principal: { agentId: "a", clientId: "c" },
+              startedAt: 0,
+              finishedAt: 0,
+            },
+          };
+        }
+        return await forwarder.rpc(req);
+      },
+      closeReplSession: async () => {
+        closeSkippedCalls += 1;
+        return { closed: true };
+      },
+    });
+    cleanups.push(() => captchaCloseRuntime.closeAll());
+
+    const preserved = await captchaCloseRuntime.execute({
+      url: "https://accounts.shopify.com/lookup",
+      code: "return 'hit_captcha';",
+      close: true,
+    });
+    expect(preserved.ok).toBe(true);
+    expect(preserved.closed).toBe(false);
+    expect(closeSkippedCalls).toBe(0);
+    expect(preserved.status).toBe("needs_owner_action");
+    expect(preserved.needsOwnerAction).toMatchObject({
+      status: "needs_owner_action",
+      reason: "captcha_challenge_wall",
+      kind: "hcaptcha",
+      detail: "vision_unreadable",
+      frameHost: "newassets.hcaptcha.com",
+      shareUrl,
+    });
+
+    // Once the live share has already ended (`active: false`), `close: true` proceeds normally.
+    shareActive = false;
+    const closedAfterShareEnded = await captchaCloseRuntime.execute({
+      url: "https://accounts.shopify.com/lookup",
+      code: "return 'after_share_ended';",
+      close: true,
+    });
+    expect(closedAfterShareEnded.ok).toBe(true);
+    expect(closedAfterShareEnded.closed).toBe(true);
+    expect(closeSkippedCalls).toBe(1);
+
+    // 7. A late CAPTCHA appearing during `page.observe()` emits a `needs_owner_action`
+    //    receipt so an agent that observes and returns another value with `close: true`
+    //    cannot tear down the live share it just announced.
+    const observeShareUrl = "https://share.test/s/observe_late_captcha_1234/";
+    let observeCloseCalls = 0;
+    const observeDriver = {
+      listPages: async () => [
+        {
+          handle: {
+            contextId: asOpaqueContextId("ctx_obs"),
+            pageId: asOpaquePageId("page_obs"),
+            docGen: asDocumentGeneration(1),
+          },
+          url: "https://accounts.shopify.com/lookup",
+          origin: "https://accounts.shopify.com",
+        },
+      ],
+      currentPage: async () => ({
+        handle: {
+          contextId: asOpaqueContextId("ctx_obs"),
+          pageId: asOpaquePageId("page_obs"),
+          docGen: asDocumentGeneration(1),
+        },
+        url: "https://accounts.shopify.com/lookup",
+        origin: "https://accounts.shopify.com",
+      }),
+      newPage: async () => {
+        throw new Error("unused");
+      },
+      closePage: async () => undefined,
+      listFrames: async () => [
+        {
+          frameId: "f_ts",
+          framePath: "0",
+          frameOrigin: "https://challenges.cloudflare.com",
+          frameUrl:
+            "https://challenges.cloudflare.com/cdn-cgi/challenge-platform/h/b/turnstile/if/ov2/av0/rcv/x/0x4AAA/auto/fbE/new/normal",
+          frameDocGen: asDocumentGeneration(1),
+          isMainFrame: false,
+          isCrossOrigin: true,
+        },
+      ],
+      resolveFrameInfo: async () => null,
+      navigate: async () => undefined,
+      observe: async () => ({ elements: [] }),
+      click: async () => undefined,
+      type: async () => undefined,
+      select: async () => "",
+      press: async () => undefined,
+      scroll: async () => undefined,
+      screenshot: async () => "iVBORw0KGgo=",
+      evaluate: async () => null,
+      evaluateInFrame: async () => null,
+      attemptLocalCaptcha: async () => ({
+        status: "needs_owner_action" as const,
+        kind: "turnstile",
+        reason: "captcha_unsolved" as const,
+        attempts: 2,
+        frameUrl: "https://challenges.cloudflare.com/cdn-cgi/challenge-platform/h/b/turnstile/if/ov2/x",
+      }),
+    };
+    const observePrincipal = { clientId: "client_obs_close", agentId: "agent_obs_close" };
+    const observeSessionId = await broker.openReplSession(observePrincipal, {
+      driver: observeDriver as unknown as Parameters<typeof broker.openReplSession>[1]["driver"],
+      liveShare: {
+        startShare: async () => ({
+          url: observeShareUrl,
+          expiresAt: new Date(Date.now() + 10 * 60_000).toISOString(),
+          control: "human" as const,
+        }),
+        stopShare: async () => ({ stopped: true }),
+        isShareLive: () => true,
+      },
+    });
+    const observeRpcTransport = {
+      assertRpcV1: async () => undefined,
+      createRpcClient: async () => ({
+        call: async (_method: string, params: Record<string, unknown>, reqId?: string) =>
+          await broker.rpc(
+            observePrincipal,
+            params as unknown as Parameters<typeof broker.rpc>[1],
+            reqId ?? "obs_req",
+          ),
+        abort: async () => undefined,
+      }),
+      rpc: async (req: { sessionId?: string; method: string; params: Record<string, unknown> }, reqId?: string) =>
+        await broker.rpc(
+          observePrincipal,
+          { rpcVersion: 1, sessionId: req.sessionId ?? observeSessionId, method: req.method, params: req.params },
+          reqId ?? "obs_req",
+        ),
+      closeReplSession: async () => {
+        observeCloseCalls += 1;
+        return { closed: true };
+      },
+      hasSession: (sid: string) => sid === observeSessionId,
+    };
+    const observeRuntime = new ReplToolRuntime(observeRpcTransport);
+    cleanups.push(() => observeRuntime.closeAll());
+
+    const observeTurn = await observeRuntime.execute({
+      sessionId: observeSessionId,
+      code: "await page.observe(); return 'finished_other_value';",
+      close: true,
+    });
+    expect(observeTurn.ok).toBe(true);
+    expect(observeTurn.value).toBe("finished_other_value");
+    expect(observeTurn.closed).toBe(false);
+    expect(observeCloseCalls).toBe(0);
+    expect(observeTurn.status).toBe("needs_owner_action");
+    expect(observeTurn.needsOwnerAction).toMatchObject({
+      status: "needs_owner_action",
+      reason: "captcha_unsolved",
+      kind: "turnstile",
+      frameHost: "challenges.cloudflare.com",
+      shareUrl: observeShareUrl,
+    });
+    expect(observeTurn.receipts.some((r) => r.method === "page.observe" && r.status === "needs_owner_action")).toBe(
+      true,
+    );
   });
 
   it("enforces timeout, crash recovery, and output truncation via the repl MCP tool", async () => {

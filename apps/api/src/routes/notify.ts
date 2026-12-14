@@ -10,6 +10,7 @@ import { notifyAccountUser, type TelegramSender } from "../services/user-notify.
 import {
   authenticateBrokerForTakeover,
   isValidAttemptId,
+  mintTelegramTakeoverCapability,
   TAKEOVER_DEFAULT_TTL_MS,
   TAKEOVER_MAX_TTL_MS,
   validateRealOrigin,
@@ -21,6 +22,7 @@ export interface NotifyRouteDeps {
   machineTokenStore?: MachineTokenStore;
   humanTakeoverStore?: HumanTakeoverStore;
   relayBaseUrl?: string;
+  takeoverCapabilitySecret?: string;
   emailForwarder?: EmailForwarder;
   telegramSender?: TelegramSender;
   now?: () => Date;
@@ -360,7 +362,33 @@ export async function registerNotifyRoute(
           quotedReason !== null
             ? `\nAgent note (untrusted): "${quotedReason}"`
             : "";
-        const text = [
+        const capabilitySecret =
+          opts.deps.takeoverCapabilitySecret !== undefined &&
+          opts.deps.takeoverCapabilitySecret.length > 0
+            ? opts.deps.takeoverCapabilitySecret
+            : undefined;
+        const telegramUrl =
+          capabilitySecret !== undefined
+            ? `${relayUrl}?k=${encodeURIComponent(
+                mintTelegramTakeoverCapability(
+                  capabilitySecret,
+                  reservation.attempt.id,
+                  account.id,
+                ),
+              )}`
+            : relayUrl;
+        const telegramText = [
+          `Trusty Squire: sign-in help needed on ${service}`,
+          `Verified site: ${realOrigin}${reasonLine}`,
+          ``,
+          capabilitySecret !== undefined
+            ? `Open single-use browser handoff:`
+            : `Open single-use handoff (requires your Trusty Squire sign-in):`,
+          telegramUrl,
+          ``,
+          `Expires: ${expiresAt.toISOString()}`,
+        ].join("\n");
+        const emailText = [
           `Trusty Squire: sign-in help needed on ${service}`,
           `Verified site: ${realOrigin}${reasonLine}`,
           ``,
@@ -380,9 +408,9 @@ export async function registerNotifyRoute(
         const outcome = await notifyAccountUser(
           {
             account: accountForNotify,
-            telegramText: text,
+            telegramText,
             emailSubject: subject,
-            emailText: text,
+            emailText,
           },
           {
             ...(notifyChannel !== "telegram" ? { emailForwarder: forwarder } : {}),
@@ -590,7 +618,7 @@ export async function registerNotifyRoute(
       const send =
         existingSend ??
         (async (): Promise<DeliveryResult> => {
-          const { subject, text } = buildEmail({
+          const { subject, text: emailText } = buildEmail({
             digit,
             promptKind,
             service,
@@ -603,12 +631,46 @@ export async function registerNotifyRoute(
             // CAPTCHA prompts always deliver ONLY the authenticated relay URL.
             shareUrl: promptKind === "captcha" ? relayedCaptchaUrl : null,
           });
+          const capabilitySecret =
+            opts.deps.takeoverCapabilitySecret !== undefined &&
+            opts.deps.takeoverCapabilitySecret.length > 0
+              ? opts.deps.takeoverCapabilitySecret
+              : undefined;
+          const telegramShareUrl =
+            promptKind === "captcha" &&
+            relayedCaptchaUrl !== null &&
+            relayedTakeoverAttemptId !== null &&
+            capabilitySecret !== undefined
+              ? `${relayedCaptchaUrl}?k=${encodeURIComponent(
+                  mintTelegramTakeoverCapability(
+                    capabilitySecret,
+                    relayedTakeoverAttemptId,
+                    account.id,
+                  ),
+                )}`
+              : promptKind === "captcha"
+                ? relayedCaptchaUrl
+                : null;
+          const telegramText =
+            telegramShareUrl !== null && telegramShareUrl !== relayedCaptchaUrl
+              ? buildEmail({
+                  digit,
+                  promptKind,
+                  service,
+                  windowSeconds,
+                  attemptId,
+                  challengeRevision,
+                  observedAt,
+                  expiresAt,
+                  shareUrl: telegramShareUrl,
+                }).text
+              : emailText;
           const outcome = await notifyAccountUser(
             {
               account,
-              telegramText: text,
+              telegramText,
               emailSubject: subject,
-              emailText: text,
+              emailText,
             },
             {
               emailForwarder: forwarder,

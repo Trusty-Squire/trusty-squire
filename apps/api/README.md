@@ -5,8 +5,9 @@ The main backend gateway. Ties OAuth sessions, the vault, inbox, billing, and th
 ## Local dev
 
 ```bash
-# Generate a session JWT secret + set in your shell:
+# Generate a session JWT secret + dedicated Telegram takeover capability secret:
 export SESSION_JWT_SECRET="$(node -e "console.log(require('crypto').randomBytes(48).toString('base64url'))")"
+export TAKEOVER_CAPABILITY_SECRET="$(node -e "console.log(require('crypto').randomBytes(32).toString('base64url'))")"
 
 # Then:
 pnpm --filter @trusty-squire/api dev

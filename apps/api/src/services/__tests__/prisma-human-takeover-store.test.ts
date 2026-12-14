@@ -53,6 +53,54 @@ describe("PrismaHumanTakeoverStore — advisory lock query & Postgres concurrenc
     expect(queries[0]!.sql).toContain("SELECT 1 AS locked FROM pg_advisory_xact_lock(hashtext($1))");
     expect(queries[0]!.values).toEqual(["human_takeover:acct_1"]);
   });
+
+  it("preserves already-redeemed and expired rows in Prisma revoke() without overwriting revoked_at", async () => {
+    const updateManyCalls: unknown[] = [];
+    const fakeTx = {
+      $queryRawUnsafe: vi.fn(async () => [{ locked: 1 }]),
+      humanTakeoverAttempt: {
+        updateMany: vi.fn(async (arg: unknown) => {
+          updateManyCalls.push(arg);
+          return { count: 0 };
+        }),
+        findUnique: vi.fn(async () => ({
+          id: "att_redeemed_123456",
+          redeemed_at: new Date("2026-12-12T12:01:00.000Z"),
+          revoked_at: null,
+        })),
+        create: vi.fn(),
+      },
+    };
+    const fakePrisma = {
+      $transaction: vi.fn(async (fn: (tx: unknown) => Promise<unknown>) => fn(fakeTx)),
+    } as unknown as ApiPrismaClient;
+
+    const store = new PrismaHumanTakeoverStore(fakePrisma);
+    const now = new Date("2026-12-12T12:02:00.000Z");
+    const revoked = await store.revoke({
+      id: "att_redeemed_123456",
+      accountId: "acct_1",
+      brokerTokenHash: "hash_1",
+      sessionId: "sess_1",
+      now,
+    });
+    expect(revoked).toBe(false);
+    expect(fakeTx.humanTakeoverAttempt.create).not.toHaveBeenCalled();
+    expect(updateManyCalls).toEqual([
+      {
+        where: {
+          id: "att_redeemed_123456",
+          account_id: "acct_1",
+          broker_token_hash: "hash_1",
+          session_id: "sess_1",
+          revoked_at: null,
+          redeemed_at: null,
+          expires_at: { gt: now },
+        },
+        data: { revoked_at: now },
+      },
+    ]);
+  });
 });
 
 const databaseUrl = process.env.TAKEOVER_TEST_DATABASE_URL;
