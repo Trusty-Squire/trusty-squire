@@ -293,7 +293,7 @@ describe("vouch-gated card mutations", () => {
     });
     const stored = await deps.cardMutationApprovalStore.getById(approval.approval_id);
     expect(ceremony.unlock_payload_sha256).toBe(
-      hashVouchPayload(cardMutationUnlockPayload(stored!)).toString("base64url"),
+      hashVouchPayload(cardMutationUnlockPayload(stored!, ORIGINAL_BLOB)).toString("base64url"),
     );
 
     // Agent or unsigned caller cannot unlock ciphertext.
@@ -884,5 +884,146 @@ describe("vouch-gated card mutations", () => {
     expect((await deps.e2eCredentialStore.getByIdForAccount(cardId, accountId))?.blob).toBe(
       "round-trip-blob",
     );
+  });
+
+  it("refuses to release replacement ciphertext when the stored card changes before or during unlock", async () => {
+    const cardId = await storeCard();
+    const created = await createMutation({ operation: "edit_card", card_id: cardId });
+    const id = (created.json() as { approval_id: string }).approval_id;
+    const ceremony = await cardCeremony(id);
+    const unlockJws = await signHash(
+      ceremony.unlock_payload_sha256!,
+      CREDENTIAL_MUTATION_VOUCH_CONTEXT,
+      `mandate_unlock_v1_${id}`,
+    );
+
+    // Replace the stored card blob directly (simulating a card update before unlock replay).
+    const replacementBlob = JSON.stringify({
+      v: 1,
+      cipher: "aes-256-gcm",
+      iv: "replacement-iv",
+      ct: "replacement-ct",
+      prf_salt: "c3ludGhldGljLXNhbHQ",
+    });
+    await deps.e2eCredentialStore.updateCardForAccount(cardId, accountId, {
+      label: "Personal card",
+      blob: replacementBlob,
+      brand: "Visa",
+      last4: "4242",
+    });
+
+    // Reusing the old unlock mandate must NOT release the replacement ciphertext.
+    const staleUnlock = await server.inject({
+      method: "POST",
+      url: `/v1/vault/card-mutation-approvals/${id}/unlock`,
+      payload: { jws: unlockJws },
+    });
+    expect(staleUnlock.statusCode).toBe(403);
+    expect(staleUnlock.json()).toEqual({ error: "payload_hash_mismatch" });
+    expect(staleUnlock.body).not.toContain("replacement-ct");
+
+    // Now simulate the card ciphertext rotating WHILE mandate verification is in flight.
+    const freshCeremony = await cardCeremony(id);
+    const freshUnlockJws = await signHash(
+      freshCeremony.unlock_payload_sha256!,
+      CREDENTIAL_MUTATION_VOUCH_CONTEXT,
+      `mandate_unlock_v2_${id}`,
+    );
+    const thirdBlob = JSON.stringify({
+      v: 1,
+      cipher: "aes-256-gcm",
+      iv: "third-iv",
+      ct: "third-ct",
+      prf_salt: "c3ludGhldGljLXNhbHQ",
+    });
+    let releaseVerify!: () => void;
+    const verifyStarted = new Promise<void>((resolve) => {
+      releaseVerify = resolve;
+    });
+    let continueVerify!: () => void;
+    const verifyGate = new Promise<void>((resolve) => {
+      continueVerify = resolve;
+    });
+
+    await server.close();
+    server = await buildServer({
+      deps,
+      vouchVerifier: async () => {
+        releaseVerify();
+        await verifyGate;
+        return { mandate_id: `mandate_unlock_v2_${id}`, device_token: OWNER_DEVICE_TOKEN };
+      },
+    });
+
+    const unlockPromise = server.inject({
+      method: "POST",
+      url: `/v1/vault/card-mutation-approvals/${id}/unlock`,
+      payload: { jws: freshUnlockJws },
+    });
+    await verifyStarted;
+    await deps.e2eCredentialStore.updateCardForAccount(cardId, accountId, {
+      label: "Personal card",
+      blob: thirdBlob,
+      brand: "Visa",
+      last4: "4242",
+    });
+    continueVerify();
+
+    const concurrentResult = await unlockPromise;
+    expect(concurrentResult.statusCode).toBe(409);
+    expect(concurrentResult.json()).toEqual({ error: "card_changed" });
+    expect(concurrentResult.body).not.toContain("third-ct");
+  });
+
+  it("refuses to release ciphertext if the approval is denied while unlock verification is in flight", async () => {
+    const cardId = await storeCard();
+    const created = await createMutation({ operation: "edit_card", card_id: cardId });
+    const id = (created.json() as { approval_id: string }).approval_id;
+    const ceremony = await cardCeremony(id);
+    const unlockJws = await signHash(
+      ceremony.unlock_payload_sha256!,
+      CREDENTIAL_MUTATION_VOUCH_CONTEXT,
+      `mandate_unlock_deny_${id}`,
+    );
+
+    let markVerifyStarted!: () => void;
+    const verifyStarted = new Promise<void>((resolve) => {
+      markVerifyStarted = resolve;
+    });
+    let resumeVerify!: () => void;
+    const verifyGate = new Promise<void>((resolve) => {
+      resumeVerify = resolve;
+    });
+
+    await server.close();
+    server = await buildServer({
+      deps,
+      vouchVerifier: async () => {
+        markVerifyStarted();
+        await verifyGate;
+        return { mandate_id: `mandate_unlock_deny_${id}`, device_token: OWNER_DEVICE_TOKEN };
+      },
+    });
+
+    const unlockPromise = server.inject({
+      method: "POST",
+      url: `/v1/vault/card-mutation-approvals/${id}/unlock`,
+      payload: { jws: unlockJws },
+    });
+    await verifyStarted;
+
+    const denied = await server.inject({
+      method: "POST",
+      url: `/v1/approvals/${id}/deny`,
+      headers: { cookie: webCookie },
+      payload: {},
+    });
+    expect(denied.statusCode).toBe(200);
+
+    resumeVerify();
+    const unlockRes = await unlockPromise;
+    expect(unlockRes.statusCode).toBe(409);
+    expect(unlockRes.json()).toEqual({ error: "card_mutation_approval_not_pending" });
+    expect(unlockRes.body).not.toContain("original-ct");
   });
 });

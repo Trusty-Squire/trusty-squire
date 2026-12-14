@@ -122,7 +122,10 @@ export function cardMutationPayload(
   };
 }
 
-export function cardMutationUnlockPayload(record: CardMutationApprovalRecord): unknown {
+export function cardMutationUnlockPayload(
+  record: CardMutationApprovalRecord,
+  cardBlob: string,
+): unknown {
   return {
     account_binding: accountBinding(record.accountId),
     agent: record.agent,
@@ -133,6 +136,7 @@ export function cardMutationUnlockPayload(record: CardMutationApprovalRecord): u
       label: record.cardLabel,
       brand: record.before.brand,
       last4: record.before.last4,
+      blob_sha256: createHash("sha256").update(cardBlob, "utf8").digest("base64url"),
     },
     mutation: {
       operation: "card.edit_card.unlock",
@@ -358,7 +362,7 @@ export const registerCardMutationRoutes: FastifyPluginAsync<{
       }
       const status = mutationStatus(record, now);
       const canUnlock = record.operation === "edit_card" && status === "pending" && card !== null;
-      const unlockPayload = canUnlock ? cardMutationUnlockPayload(record) : null;
+      const unlockPayload = canUnlock ? cardMutationUnlockPayload(record, card.blob) : null;
       const payload = cardMutationPayload(record, null);
       const displayMeta = card !== null ? cardMetadataOf(card) : record.before;
       return reply.code(200).send({
@@ -407,11 +411,19 @@ export const registerCardMutationRoutes: FastifyPluginAsync<{
         reply.code(409).send({ error: "card_mutation_approval_expired" });
         return;
       }
+      const card = await opts.deps.e2eCredentialStore.getByIdForAccount(
+        record.cardId,
+        record.accountId,
+      );
+      if (card === null) {
+        reply.code(404).send({ error: "card_not_found" });
+        return;
+      }
       const claims = await verifyApprovalMandate(
         verifyVouch,
         {
           jws: parsed.data.jws,
-          expectedPayloadHash: hashVouchPayload(cardMutationUnlockPayload(record)),
+          expectedPayloadHash: hashVouchPayload(cardMutationUnlockPayload(record, card.blob)),
           expectedContext: CREDENTIAL_MUTATION_VOUCH_CONTEXT,
           expectedAudience: vouchflowAudience,
         },
@@ -427,20 +439,36 @@ export const registerCardMutationRoutes: FastifyPluginAsync<{
       );
       if (signer === null) return;
 
+      // Re-check approval status, expiry, and exact ciphertext version at the
+      // point of disclosure so a concurrent denial, expiry, or card rotation
+      // during mandate verification can never release ciphertext.
+      const latestRecord = await opts.deps.cardMutationApprovalStore.getById(req.params.id);
+      if (latestRecord === null) {
+        reply.code(404).send({ error: "card_mutation_approval_not_found" });
+        return;
+      }
+      if (latestRecord.status !== "pending") {
+        reply.code(409).send({ error: "card_mutation_approval_not_pending" });
+        return;
+      }
       const postVerifyNow = opts.deps.now?.() ?? new Date();
-      if (record.expiresAt <= postVerifyNow) {
+      if (latestRecord.expiresAt <= postVerifyNow) {
         reply.code(409).send({ error: "card_mutation_approval_expired" });
         return;
       }
-      const card = await opts.deps.e2eCredentialStore.getByIdForAccount(
-        record.cardId,
-        record.accountId,
+      const latestCard = await opts.deps.e2eCredentialStore.getByIdForAccount(
+        latestRecord.cardId,
+        latestRecord.accountId,
       );
-      if (card === null) {
+      if (latestCard === null) {
         reply.code(404).send({ error: "card_not_found" });
         return;
       }
-      return reply.code(200).send({ blob: card.blob });
+      if (latestCard.blob !== card.blob) {
+        reply.code(409).send({ error: "card_changed" });
+        return;
+      }
+      return reply.code(200).send({ blob: latestCard.blob });
     },
   );
 
