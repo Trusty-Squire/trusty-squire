@@ -212,7 +212,10 @@ it.each(["%h/.trusty-squire/broker.sock", "%h/100%%dir/broker.sock", "%t/%u/%U/b
   "Reproduction systemd-socket-percent-doubling: repeated upgrades of %s",
   async (raw) => {
     const home = homedir();
-    vi.stubEnv("XDG_RUNTIME_DIR", join(home, "run"));
+    vi.stubEnv("XDG_RUNTIME_DIR", join(home, "cli"));
+    vi.mocked(execFileSync).mockImplementation((_command, args) =>
+      args?.includes("show-environment") ? `XDG_RUNTIME_DIR=${join(home, "run")}\n` : "",
+    );
     const socket = raw.startsWith("%t")
       ? join(home, "run", userInfo().username, String(process.getuid!()), "broker.sock")
       : raw.replace("%h", home).replace("%%", "%");
@@ -249,6 +252,33 @@ it.each(["%h/.trusty-squire/broker.sock", "%h/100%%dir/broker.sock", "%t/%u/%U/b
   },
 );
 
+it("keeps a working %t socket when the CLI and manager runtime directories differ", async () => {
+  const id = "trusty-squire-broker.service";
+  const unitPath = join(process.env.XDG_CONFIG_HOME!, "systemd/user", id);
+  const runtime = join(homedir(), "manager");
+  const socket = join(runtime, "broker.sock");
+  vi.stubEnv("XDG_RUNTIME_DIR", join(homedir(), "cli"));
+  const unit = [
+    "[Service]",
+    `Environment=TRUSTY_SQUIRE_BROKER_VERSION=${VERSION}`,
+    "Environment=TRUSTY_SQUIRE_BROKER_SOCKET=%t/broker.sock",
+    "",
+  ].join("\n");
+  await mkdir(dirname(unitPath), { recursive: true });
+  await writeFile(unitPath, unit);
+  vi.mocked(execFileSync).mockImplementation((_command, args) => {
+    if (args?.includes("show-environment")) return `XDG_RUNTIME_DIR=${runtime}\n`;
+    if (args?.includes("show"))
+      return `Id=${id}\nActiveState=active\nEnvironment=TRUSTY_SQUIRE_PROFILE_DIR=${profile} TRUSTY_SQUIRE_BROKER_SOCKET=${socket} TRUSTY_SQUIRE_BROKER_VERSION=${VERSION}\n`;
+    return "";
+  });
+  await installBrokerService(profile);
+  expect(readBrokerUnitMarkerSync(profile)).toMatchObject({ marker: { socket } });
+  expect(await readFile(unitPath, "utf8")).toBe(unit);
+  expect(liveUnixSocket).toHaveBeenCalledWith(socket);
+  expect(vi.mocked(execFileSync).mock.calls.some(([, args]) => args?.includes("restart"))).toBe(false);
+});
+
 it.each([
   ["%%%%h/.trusty-squire/broker.sock", "%%h/.trusty-squire/broker.sock"],
   ["%%h/.trusty-squire/broker.sock", "%h/.trusty-squire/broker.sock"],
@@ -271,8 +301,14 @@ it.each([
         "",
       ].join("\n"),
     );
-    // The second pass sees a repaired file but stale manager state.
-    for (const current of [loaded, loaded, socket]) {
+    // Retry after file repair, after reload without restart, then with a healthy listener.
+    for (const [current, listening] of [
+      [loaded, false],
+      [loaded, false],
+      [socket, false],
+      [socket, true],
+    ] as const) {
+      if (current === socket) vi.mocked(liveUnixSocket).mockResolvedValueOnce(listening);
       vi.mocked(execFileSync)
         .mockClear()
         .mockReturnValue(
@@ -284,7 +320,7 @@ it.each([
       expect(liveUnixSocket).toHaveBeenCalledWith(socket);
       const actions = vi.mocked(execFileSync).mock.calls.map(([, args]) => args?.[1]);
       expect(actions.includes("daemon-reload")).toBe(current !== socket);
-      expect(actions.includes("restart")).toBe(current !== socket);
+      expect(actions.includes("restart")).toBe(!listening);
     }
   },
 );

@@ -955,7 +955,17 @@ function normalizeBrokerSocketPath(raw: string, home: string, profile: string): 
     : defaultBrokerSocket(profile);
 }
 
+function systemdUserRuntimeDir(): string {
+  // %t belongs to the user manager, which can have a different environment from the CLI.
+  const line = run("systemctl", ["--user", "show-environment"])
+    .split("\n")
+    .find((entry) => entry.startsWith("XDG_RUNTIME_DIR="));
+  const runtime = line && splitSystemdWords(line)[0]?.slice("XDG_RUNTIME_DIR=".length);
+  return runtime && isAbsolute(runtime) ? runtime : `/run/user/${process.getuid!()}`;
+}
+
 function parseSystemdEnvFromFile(text: string, home: string): Record<string, string> {
+  let runtimeDir: string | undefined;
   const env: Record<string, string> = {};
   let inService = false;
   for (const line of unfoldSystemdLines(text)) {
@@ -981,7 +991,7 @@ function parseSystemdEnvFromFile(text: string, home: string): Record<string, str
           case "%h":
             return home;
           case "%t":
-            return process.env.XDG_RUNTIME_DIR || `/run/user/${process.getuid!()}`;
+            return (runtimeDir ??= systemdUserRuntimeDir());
           case "%u":
             return userInfo().username;
           case "%U":
@@ -1978,8 +1988,13 @@ export async function installBrokerService(profileDir: string): Promise<void> {
         run("systemctl", ["--user", "daemon-reload"]);
       }
 
+      // A previous install may have reloaded the unit but stopped before restarting the process.
       const needsRestart =
-        active && (changed || socketMismatch || liveProcessIsBehind(canonicalCandidate, winner));
+        active &&
+        (changed ||
+          socketMismatch ||
+          liveProcessIsBehind(canonicalCandidate, winner) ||
+          !(await liveUnixSocket(socket)));
       if (!active) {
         run("systemctl", ["--user", "enable", "--now", canonicalUnitId]);
       } else if (needsRestart) {
