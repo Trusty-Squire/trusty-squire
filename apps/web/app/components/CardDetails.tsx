@@ -1,10 +1,10 @@
 "use client";
 
-import { useCallback, useState } from "react";
 import { decryptCard, type E2EBlob } from "@trusty-squire/vault/e2e";
 import { apiGet } from "../lib/api";
-import { cardUnlockError, errorText } from "../lib/error-text";
-import { evaluatePrf } from "../lib/passkey";
+import { cardUnlockError } from "../lib/error-text";
+import { approvalErrorMessage } from "../lib/pairing";
+import { getVouchflow } from "../lib/vouchflow";
 import { type CardMeta } from "../lib/wallet";
 
 // The stored blob shape (CardEntry writes it): the E2E ciphertext plus the
@@ -17,7 +17,7 @@ interface StoredCard extends E2EBlob {
 // HERE: it exists only inside the sealed blob (the server can't read it and
 // never returns it as a field), and this view drops it at decrypt time —
 // no masked-with-reveal, simply never rendered, owner included.
-interface RevealedCard {
+export interface RevealedCard {
   pan: string;
   name: string;
   expiry: string;
@@ -52,58 +52,61 @@ function billingLine(billing: unknown): string {
     .join(", ");
 }
 
-// The expanded particulars of a wallet row. Metadata (brand/label/last4/
-// added) is already on the row; this shows the sealed details behind the
-// vault's reveal convention — masked by default, an explicit `reveal`
-// control — where reveal IS the passkey ceremony (the only way the PAN
-// can exist outside the blob: it never left this browser unencrypted).
-export function CardDetails({ card }: { card: CardMeta }) {
-  const [revealed, setRevealed] = useState<RevealedCard | null>(null);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-
-  const reveal = useCallback(async () => {
-    if (revealed !== null) {
-      setRevealed(null);
-      return;
-    }
-    setBusy(true);
-    setError(null);
-    let key: Uint8Array | undefined;
+export async function unlockCard(cardId: string): Promise<RevealedCard> {
+  let key: Uint8Array | undefined;
+  try {
+    const { blob } = await apiGet<{ blob: string }>(`/v1/vault/e2e/${cardId}`);
+    const stored = JSON.parse(blob) as StoredCard;
     try {
-      const { blob } = await apiGet<{ blob: string }>(`/v1/vault/e2e/${card.id}`);
-      const stored = JSON.parse(blob) as StoredCard;
-      try {
-        key = await evaluatePrf(fromBase64(stored.prf_salt));
-      } catch {
-        throw new Error("This device can't use passkeys, or the request was cancelled.");
-      }
-      let decrypted: Record<string, unknown>;
-      try {
-        decrypted = await decryptCard(key, stored);
-      } catch (decryptFailure) {
-        throw new Error(cardUnlockError(decryptFailure));
-      }
-      // Deliberate: cvv is discarded here and never enters component state
-      // or the DOM. Everything else is shown.
-      setRevealed({
-        pan: groupPan(asString(decrypted.pan)),
-        name: asString(decrypted.name),
-        expiry:
-          asString(decrypted.exp_month) !== ""
-            ? `${asString(decrypted.exp_month)} / ${asString(decrypted.exp_year)}`
-            : "",
-        billing: billingLine(decrypted.billing),
+      const sign = await getVouchflow().signPayload({
+        context: "vault_card_reveal",
+        payload: { card_id: cardId },
+        minConfidence: "low",
+        prfSalt: fromBase64(stored.prf_salt),
       });
+      key = sign.prfResult;
     } catch (err) {
-      setError(errorText(err, "Couldn't reveal this card."));
-    } finally {
-      key?.fill(0);
-      setBusy(false);
+      if (err instanceof Error && (
+        err.name === "NotAllowedError" || ("code" in err && err.code === "biometric_cancelled")
+      )) {
+        throw new Error("Passkey verification was cancelled. Your card is still hidden.");
+      }
+      throw new Error(approvalErrorMessage(err, "Couldn't verify your passkey."));
     }
-  }, [card.id, revealed]);
+    if (key === undefined) {
+      throw new Error("This passkey couldn't unlock your card (PRF unavailable).");
+    }
+    let decrypted: Record<string, unknown>;
+    try {
+      decrypted = await decryptCard(key, stored);
+    } catch (decryptFailure) {
+      throw new Error(cardUnlockError(decryptFailure));
+    }
+    // Deliberate: cvv is discarded here and never enters component state
+    // or the DOM. Everything else is shown.
+    return {
+      pan: groupPan(asString(decrypted.pan)),
+      name: asString(decrypted.name),
+      expiry:
+        asString(decrypted.exp_month) !== ""
+          ? `${asString(decrypted.exp_month)} / ${asString(decrypted.exp_year)}`
+          : "",
+      billing: billingLine(decrypted.billing),
+    };
+  } finally {
+    key?.fill(0);
+  }
+}
 
-  const mask = card.last4 !== null ? `•••• •••• •••• ${card.last4}` : "•••• •••• •••• ••••";
+export function CardDetails({
+  card,
+  revealed,
+  onHide,
+}: {
+  card: CardMeta;
+  revealed: RevealedCard;
+  onHide: () => void;
+}) {
   const added = new Date(card.createdAt).toLocaleDateString();
 
   return (
@@ -112,40 +115,35 @@ export function CardDetails({ card }: { card: CardMeta }) {
         <span>added {added}</span>
       </div>
       <div className="secret">
-        {revealed !== null ? (
-          <span className="vals">
-            <span className="val-line">
-              <span className="field-name">number</span>
-              <span className="val">{revealed.pan}</span>
-            </span>
-            {revealed.name !== "" && (
-              <span className="val-line">
-                <span className="field-name">name</span>
-                <span className="val">{revealed.name}</span>
-              </span>
-            )}
-            {revealed.expiry !== "" && (
-              <span className="val-line">
-                <span className="field-name">expires</span>
-                <span className="val">{revealed.expiry}</span>
-              </span>
-            )}
-            {revealed.billing !== "" && (
-              <span className="val-line">
-                <span className="field-name">billing</span>
-                <span className="val">{revealed.billing}</span>
-              </span>
-            )}
-            {/* No CVV line, ever — see RevealedCard. */}
+        <span className="vals">
+          <span className="val-line">
+            <span className="field-name">number</span>
+            <span className="val">{revealed.pan}</span>
           </span>
-        ) : (
-          <span className="mask">{busy ? "revealing…" : mask}</span>
-        )}
-        <button type="button" className="linkbtn" onClick={() => void reveal()} disabled={busy}>
-          {revealed !== null ? "hide" : "reveal"}
+          {revealed.name !== "" && (
+            <span className="val-line">
+              <span className="field-name">name</span>
+              <span className="val">{revealed.name}</span>
+            </span>
+          )}
+          {revealed.expiry !== "" && (
+            <span className="val-line">
+              <span className="field-name">expires</span>
+              <span className="val">{revealed.expiry}</span>
+            </span>
+          )}
+          {revealed.billing !== "" && (
+            <span className="val-line">
+              <span className="field-name">billing</span>
+              <span className="val">{revealed.billing}</span>
+            </span>
+          )}
+          {/* No CVV line, ever — see RevealedCard. */}
+        </span>
+        <button type="button" className="linkbtn" onClick={onHide}>
+          Hide
         </button>
       </div>
-      {error !== null && <div className="form-err">{error}</div>}
     </div>
   );
 }

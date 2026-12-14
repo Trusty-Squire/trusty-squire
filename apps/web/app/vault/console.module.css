@@ -624,6 +624,15 @@
   width: 100%;
 }
 
+.cardRowTop {
+  align-items: flex-start;
+  overflow-wrap: anywhere;
+}
+
+.cardRowTop .tag {
+  white-space: normal;
+}
+
 .rowMain {
   display: flex;
   align-items: center;
@@ -1904,6 +1913,16 @@
   .menuPop {
     right: auto;
     left: 0;
+  }
+  .cardRowTop {
+    flex-direction: row;
+  }
+  .cardRowTop .rowEnd {
+    width: auto;
+  }
+  .cardRowTop .menuPop {
+    right: 0;
+    left: auto;
   }
   .revealStrip,
   .setupDrawer,
