@@ -64,13 +64,19 @@ describe.runIf(CHROME_BINARY !== null)(
     });
 
     it("liveshare-mobile-settle: paints the phone viewport at full DPR and keeps channels off the canvas", async () => {
+      let deferredRequested = false;
+      let releaseDeferred!: () => void;
+      const deferredScript = new Promise<void>((resolve) => {
+        releaseDeferred = resolve;
+      });
       const fixture = await startFixtureServer((req, res) => {
         const path = new URL(req.url!, "http://localhost").pathname;
         if (path === "/delayed.js") {
-          setTimeout(() => {
+          deferredRequested = true;
+          void deferredScript.then(() => {
             res.writeHead(200, { "Content-Type": "text/javascript" });
             res.end("");
-          }, 450);
+          });
           return;
         }
         const channels = path === "/install/channels";
@@ -171,15 +177,26 @@ describe.runIf(CHROME_BINARY !== null)(
         expect(updated).toMatchObject(resizedSize);
       });
       const beforeNavigation = (await paints()).length;
-      await target.navigate(`${fixture.origin}/no-viewport`, (await target.currentPage()).handle);
-      await vi.waitFor(async () => {
-        expect((await paints()).slice(beforeNavigation).some(({ color }) =>
-          color[0]! < 10 && color[1]! > 245 && color[2]! > 245,
-        )).toBe(true);
-      });
-      expect.soft((await paints()).slice(beforeNavigation).filter(({ color }) =>
-        color[0]! > 245 && color[1]! < 10 && color[2]! < 10,
-      )).toEqual([]);
+      await Promise.all([
+        target.navigate(`${fixture.origin}/no-viewport`, (await target.currentPage()).handle),
+        (async () => {
+          try {
+            await vi.waitFor(async () => {
+              expect(deferredRequested).toBe(true);
+              const firstPaint = (await paints()).slice(beforeNavigation).find(({ color }) =>
+                color[0]! < 10 && color[1]! > 245 && color[2]! > 245,
+              );
+              expect(firstPaint).toMatchObject(resizedSize);
+            }, { timeout: 4_000 });
+            const red = (await paints()).slice(beforeNavigation).filter(({ color }) =>
+              color[0]! > 245 && color[1]! < 10 && color[2]! < 10,
+            );
+            expect(red).toEqual([]);
+          } finally {
+            releaseDeferred();
+          }
+        })(),
+      ]);
       const opener = (await target.currentPage()).handle;
       const beforePopup = (await paints()).length;
       await target.evaluate(opener, `document.querySelector("a").addEventListener("click", (event) => {

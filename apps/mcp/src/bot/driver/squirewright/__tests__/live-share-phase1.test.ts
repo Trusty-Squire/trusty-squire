@@ -206,6 +206,109 @@ describe("Model B Phase 1 — Live share security, popup adoption, cookie journa
     }
   });
 
+  it.each(["Emulation.setDeviceMetricsOverride", "Page.getLayoutMetrics"])(
+    "retries a failed %s and sends the requested viewport without another viewer message",
+    async (failedCommand) => {
+      const fake = createFakeDriver();
+      const gateway = new ShareGateway({ env: { TRUSTY_SQUIRE_SHARE_LOCAL_ONLY: "1" } });
+      cleanups.push(() => gateway.close());
+      const provider = createSquirewrightLiveShareProvider(fake.driver, { gateway });
+      cleanups.push(async () => {
+        await provider.stopShare();
+      });
+      const share = await provider.startShare({
+        mode: "takeover",
+        handle: {
+          contextId: asOpaqueContextId("ctx"),
+          pageId: asOpaquePageId("page"),
+          docGen: asDocumentGeneration(1),
+        },
+      });
+      const send = fake.driver.client.send.bind(fake.driver.client);
+      let attempts = 0;
+      let finishRetry!: () => void;
+      const retryGate = new Promise<void>((resolve) => {
+        finishRetry = resolve;
+      });
+      const commands = vi
+        .spyOn(fake.driver.client, "send")
+        .mockImplementation(async (method, params, opts) => {
+          if (method === failedCommand) {
+            attempts++;
+            if (attempts === 1) throw new Error("Transient metrics failure");
+            await retryGate;
+          }
+          return send(method, params, opts);
+        });
+      const viewer = await openViewer(share.url, "w=390&h=750&dpr=3&m=1&kb=0");
+      cleanups.push(() => viewer.ws.close());
+
+      try {
+        await vi.waitFor(() => expect(attempts).toBe(2));
+        expect(viewer.messages.filter(({ type }) => type === "frame")).toEqual([]);
+      } finally {
+        finishRetry();
+      }
+      expect(await viewer.waitFor((message) => message.type === "frame")).toMatchObject({
+        viewportId: 0,
+      });
+      expect(
+        commands.mock.calls.filter(([method]) => method === "Emulation.setDeviceMetricsOverride"),
+      ).toHaveLength(2);
+    },
+  );
+
+  it("lets an in-flight screenshot finish before changing Chrome's viewport metrics", async () => {
+    const fake = createFakeDriver();
+    const gateway = new ShareGateway({ env: { TRUSTY_SQUIRE_SHARE_LOCAL_ONLY: "1" } });
+    cleanups.push(() => gateway.close());
+    const provider = createSquirewrightLiveShareProvider(fake.driver, { gateway });
+    cleanups.push(async () => {
+      await provider.stopShare();
+    });
+    const share = await provider.startShare({
+      mode: "takeover",
+      handle: {
+        contextId: asOpaqueContextId("ctx"),
+        pageId: asOpaquePageId("page"),
+        docGen: asDocumentGeneration(1),
+      },
+    });
+    const viewer = await openViewer(share.url, "w=390&h=750&dpr=3&m=1&kb=0");
+    cleanups.push(() => viewer.ws.close());
+    await viewer.waitFor((message) => message.type === "frame");
+
+    let finishCapture!: () => void;
+    const captureGate = new Promise<void>((resolve) => {
+      finishCapture = resolve;
+    });
+    const send = fake.driver.client.send.bind(fake.driver.client);
+    let capturePending = false;
+    const commands = vi.spyOn(fake.driver.client, "send").mockImplementation(async (method, params, opts) => {
+      if (method === "Page.captureScreenshot" && !capturePending) {
+        capturePending = true;
+        await captureGate;
+      }
+      return send(method, params, opts);
+    });
+    fake.emitScreencastFrame("cdp-main", "OLD_VIEWPORT_PAINT");
+    try {
+      await vi.waitFor(() => expect(capturePending).toBe(true));
+      viewer.ws.send(JSON.stringify({
+        type: "viewport", width: 390, height: 336, deviceScaleFactor: 3, mobile: true,
+        keyboardOpen: true, viewportId: 1,
+      }));
+      await vi.waitFor(() =>
+        expect(commands.mock.calls.some(([method]) => method === "Page.stopScreencast")).toBe(true),
+      );
+      expect(commands.mock.calls.some(([method]) => method === "Emulation.setDeviceMetricsOverride"))
+        .toBe(false);
+    } finally {
+      finishCapture();
+    }
+    await viewer.waitFor((message) => message.type === "frame" && message.viewportId === 1);
+  });
+
   it("holds cached frames when reconnecting with a changed phone viewport and an open keyboard", async () => {
     let unblockResize!: () => void;
     const resizeGate = new Promise<void>((resolve) => {
@@ -580,7 +683,7 @@ describe("Model B Phase 1 — Live share security, popup adoption, cookie journa
     fake.emitScreencastFrame("cdp-opener", "LATE_PRE_RESIZE_FRAME", 3, preResizeAt);
     expect(captures()).toBe(beforeFreshFrame);
     fake.emitScreencastFrame("cdp-opener", "FRESH_FRAME", 4, Date.now() / 1_000);
-    expect(captures()).toBe(beforeFreshFrame + 1);
+    await vi.waitFor(() => expect(captures()).toBe(beforeFreshFrame + 1), { timeout: 250 });
     await viewer.waitFor((m) => m.type === "frame");
     expect(viewer.messages.some((m) => m.data === "FRESH_FRAME")).toBe(false);
     expect(viewer.messages.some((m) => String(m.data).includes("PRE_RESIZE_FRAME"))).toBe(false);
