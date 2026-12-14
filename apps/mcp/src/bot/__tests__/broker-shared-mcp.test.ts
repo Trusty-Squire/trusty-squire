@@ -886,9 +886,10 @@ it("refreshes the machine account for vault and browser calls on one MCP connect
   const root = await mkdtemp(join(tmpdir(), "ts-relay-current-account-"));
   cleanup.push(async () => await rm(root, { recursive: true, force: true }));
   const authorizations: Array<string | undefined> = [];
+  let responseStatus = 200;
   const apiServer: HttpServer = createServer((request, response) => {
     authorizations.push(request.headers.authorization);
-    response.writeHead(200, { "content-type": "application/json" });
+    response.writeHead(responseStatus, { "content-type": "application/json" });
     response.end(JSON.stringify({ credentials: [] }));
   });
   await new Promise<void>((resolve) => apiServer.listen(0, "127.0.0.1", resolve));
@@ -958,4 +959,9 @@ it("refreshes the machine account for vault and browser calls on one MCP connect
     "Bearer token-acct_after",
     "Bearer token-acct_after",
   ]);
+
+  responseStatus = 500;
+  const failed = await peer.tool("list_credentials", {});
+  expect(failed.isError).toBe(true);
+  expect(text(failed)).toMatchObject({ profile: "default", account_id: "acct_after" });
 }, 20_000);

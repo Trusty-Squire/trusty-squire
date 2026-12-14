@@ -226,6 +226,17 @@ export class ReplToolRuntime {
     private readonly defaultProfile = "default",
   ) {}
 
+  profileFor(args: ReplToolInput): string {
+    if (args.sessionId !== undefined) {
+      return this.profiles.get(args.sessionId) ?? this.defaultProfile;
+    }
+    if (args.ephemeral === true) return "ephemeral";
+    if (args.profile !== undefined) return args.profile;
+    if (args.url !== undefined) return this.defaultProfile;
+    const sessionId = this.transport.defaultSessionId?.() ?? "";
+    return this.profiles.get(sessionId) ?? this.defaultProfile;
+  }
+
   private assertNotClosing(sessionId: string): void {
     if (this.closingSessions.has(sessionId)) {
       throw new BrokerRefusal(
@@ -311,7 +322,7 @@ export class ReplToolRuntime {
     //    before the turn (navigation to `url`, open landing) are carried into
     //    the turn result so a captcha hand-off is never dropped.
     let sessionId = "";
-    let profile = this.defaultProfile;
+    const profile = this.profileFor(args);
     const preTurnReceipts: BrokerCallReceipt[] = [];
     let openOwnerAction: NeedsOwnerActionStatus | undefined;
     if (args.sessionId !== undefined) {
@@ -341,7 +352,6 @@ export class ReplToolRuntime {
           "Connected broker transport cannot open REPL sessions",
         );
       }
-      profile = args.ephemeral === true ? "ephemeral" : (args.profile ?? this.defaultProfile);
       const openOpts = {
         ...(args.profile !== undefined ? { profile: args.profile } : {}),
         ...(args.ephemeral === true ? { ephemeral: true } : {}),
@@ -415,8 +425,6 @@ export class ReplToolRuntime {
     } else {
       sessionId = this.transport.defaultSessionId?.() ?? "";
     }
-
-    profile = this.profiles.get(sessionId) ?? profile;
 
     // 3. Run the turn in the OS-confined REPL worker over broker wire `rpc`.
     this.assertNotClosing(sessionId);

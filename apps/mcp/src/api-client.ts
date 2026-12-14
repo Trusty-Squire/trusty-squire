@@ -217,6 +217,10 @@ export interface HumanTakeoverNotificationResult {
 }
 
 export class ApiClient extends SdkApiClient {
+  get accountId(): string | undefined {
+    return this.mcpConfig.accountId;
+  }
+
   async canPublishPlaybooks(): Promise<boolean> {
     return (await this.mcpConfig.playbookConsent?.()) === true;
   }

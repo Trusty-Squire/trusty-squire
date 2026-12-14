@@ -37,6 +37,11 @@ const SERVER_NAME = "trusty-squire";
 
 const DEFAULT_SHUTDOWN_DEADLINE_MS = 30_000;
 
+interface ToolIdentity {
+  readonly profile: string;
+  readonly account_id: string | null;
+}
+
 export function shutdownDeadlineMs(): number {
   const raw = process.env.TRUSTY_SQUIRE_SERVER_SHUTDOWN_DEADLINE_MS;
   if (raw === undefined) return DEFAULT_SHUTDOWN_DEADLINE_MS;
@@ -225,6 +230,7 @@ export async function buildServer(
     // is no server-side work budget.
     const composed = composeOperatorSignals([extra.signal]);
     let lifecycleHeldByWork = false;
+    let identity: ToolIdentity | undefined;
     try {
       const session =
         loadPublishedAccountSession !== undefined && sessionGuard !== undefined
@@ -242,8 +248,13 @@ export async function buildServer(
       }
       const accountId =
         session === undefined
-          ? (sessionGuard?.boundAccountId() ?? null)
+          ? (callApi.accountId ?? sessionGuard?.boundAccountId() ?? null)
           : (session?.account_id ?? null);
+      const replArgs = tool.name === "repl" ? (parsed.data as ReplToolInput) : undefined;
+      identity = {
+        profile: replArgs === undefined ? profile : replRuntime.profileFor(replArgs),
+        account_id: accountId,
+      };
       callApi.setRequestingAgent(
         requestingAgent ?? server.getClientVersion()?.name ?? "unknown-agent",
       );
@@ -256,8 +267,8 @@ export async function buildServer(
         });
       };
       const invoke = () =>
-        tool.name === "repl"
-          ? replRuntime.execute(parsed.data as ReplToolInput, {
+        replArgs !== undefined
+          ? replRuntime.execute(replArgs, {
               requestId: String(extra.requestId),
               signal: composed.signal,
               notifyUser,
@@ -281,7 +292,7 @@ export async function buildServer(
       approvalNotifier.watch(tool.name, result, callApi);
       return toolResultContent(
         result !== null && typeof result === "object" && !Array.isArray(result)
-          ? { profile, ...result, account_id: accountId }
+          ? { ...identity, ...result, account_id: accountId }
           : result,
       );
     } catch (err) {
@@ -291,11 +302,15 @@ export async function buildServer(
         return errorContent(
           "session_busy",
           "Cancelled work retains this session; wait for settlement or close the session. Do not replay mutations.",
+          undefined,
+          identity,
         );
       if (message === "operator_execution_unsettled")
         return errorContent(
           "outcome_unknown",
           "Cancelled work has not settled; retain the session and check status. Do not repeat a mutation.",
+          undefined,
+          identity,
         );
       return brokerUnavailable
         ? errorContent(
@@ -304,11 +319,13 @@ export async function buildServer(
             {
               retry: { max_attempts: 0, mutation: "do_not_replay" },
             },
+            identity,
           )
         : errorContent(
             err instanceof BrokerRefusal ? err.code : "tool_execution_failed",
             message,
             err instanceof ForwardedResultError ? err.detail : undefined,
+            identity,
           );
     } finally {
       composed.dispose();
@@ -373,13 +390,18 @@ export function compactToolResultText(result: unknown): string {
   return encoded;
 }
 
-function errorContent(code: string, message: string, guidance?: Record<string, unknown>) {
+function errorContent(
+  code: string,
+  message: string,
+  guidance?: Record<string, unknown>,
+  identity?: ToolIdentity,
+) {
   return {
     isError: true,
     content: [
       {
         type: "text" as const,
-        text: JSON.stringify({ error: { code, message, ...(guidance ?? {}) } }),
+        text: JSON.stringify({ ...identity, error: { code, message, ...(guidance ?? {}) } }),
       },
     ],
   };
