@@ -1859,6 +1859,19 @@ export function createSquirewrightLiveShareProvider(
         frameBoundInput: boolean,
         parsedInput: unknown,
       ): void => {
+        if (
+          isRecord(parsedInput) &&
+          parsedInput.type === "handback" &&
+          !pendingInputQueue.some((item) => item.kind === "input")
+        ) {
+          if (pendingViewport !== null) {
+            ++viewportGeneration;
+            pendingViewport = null;
+          }
+          for (let i = pendingInputQueue.length - 1; i >= 0; i--) {
+            if (pendingInputQueue[i]?.kind === "viewport") pendingInputQueue.splice(i, 1);
+          }
+        }
         const coalesceKey =
           isRecord(parsedInput) &&
           (parsedInput.type === "touch" || parsedInput.type === "pointer") &&

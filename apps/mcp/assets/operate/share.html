@@ -251,42 +251,6 @@
       #handback[hidden] {
         display: none;
       }
-      #paste-panel {
-        position: fixed;
-        top: 60px;
-        right: 14px;
-        width: min(440px, calc(100vw - 28px));
-        z-index: 30;
-        display: flex;
-        align-items: center;
-        gap: 6px;
-        padding: 10px 12px;
-        background: var(--ls-chrome);
-        border: 1px solid var(--ls-border-strong);
-        border-radius: 12px;
-        box-shadow: 0 16px 40px rgba(0, 0, 0, 0.52);
-      }
-      #paste-panel[hidden] {
-        display: none;
-      }
-      #paste-input {
-        flex: 1;
-        min-width: 0;
-        padding: 7px 10px;
-        border-radius: 7px;
-        border: 1px solid var(--ls-border-strong);
-        background: var(--ls-stage);
-        color: var(--ls-ink);
-        font: inherit;
-        font-size: 13px;
-      }
-      #paste-input::placeholder {
-        color: var(--ls-ink-3);
-      }
-      #paste-input:focus {
-        outline: none;
-        border-color: rgba(255, 255, 255, 0.34);
-      }
       #screen {
         flex: 1;
         min-height: 0;
@@ -540,7 +504,8 @@
           border: 0;
         }
         body[data-ws-state="reconnecting"] #state,
-        body[data-ws-state="ended"] #state {
+        body[data-ws-state="ended"] #state,
+        body[data-status-notice="1"] #state {
           position: fixed;
           top: 56px;
           left: 50%;
@@ -573,8 +538,7 @@
         }
         body[data-ws-state="reconnecting"] #render-notice,
         body[data-ws-state="ended"] #render-notice,
-        body[data-ws-state="reconnecting"] #paste-panel,
-        body[data-ws-state="ended"] #paste-panel {
+        body[data-status-notice="1"] #render-notice {
           top: 96px;
         }
         #handback {
@@ -635,12 +599,6 @@
           width: 100%;
           height: auto;
           align-self: flex-start;
-        }
-        #paste-panel {
-          top: 56px;
-          left: 12px;
-          right: 12px;
-          width: auto;
         }
         #render-notice {
           top: 56px;
@@ -784,18 +742,6 @@
         </button>
       </div>
     </header>
-    <div id="paste-panel" hidden>
-      <input
-        id="paste-input"
-        type="password"
-        autocomplete="off"
-        autocapitalize="off"
-        spellcheck="false"
-        placeholder="Paste text to send"
-      />
-      <button id="paste-send" type="button" class="btn-primary">Send</button>
-      <button id="paste-close" type="button">Close</button>
-    </div>
     <div id="render-notice" class="banner" role="alert" hidden>
       <span id="render-notice-text"></span>
     </div>
@@ -907,10 +853,6 @@
       const keyboard = document.getElementById("keyboard");
       const handbackBtn = document.getElementById("handback");
       const pasteToggle = document.getElementById("paste-toggle");
-      const pastePanel = document.getElementById("paste-panel");
-      const pasteInput = document.getElementById("paste-input");
-      const pasteSend = document.getElementById("paste-send");
-      const pasteClose = document.getElementById("paste-close");
       const context = canvas.getContext("2d");
       const endpoint = new URL("stream", location.href);
       endpoint.protocol = location.protocol === "https:" ? "wss:" : "ws:";
@@ -1140,11 +1082,28 @@
       let viewportId = 0;
       let historyState = {};
       let lastVerifiedUrl = "";
-      function dismissPastePanel() {
-        if (pastePanel.hidden) return;
-        pasteInput.value = "";
-        pastePanel.hidden = true;
-        if (document.activeElement === pasteInput) pasteInput.blur();
+      let statusNoticeTimer = null;
+      function clearStatusNotice() {
+        if (statusNoticeTimer !== null) {
+          clearTimeout(statusNoticeTimer);
+          statusNoticeTimer = null;
+        }
+        delete document.body.dataset.statusNotice;
+      }
+      function controlStatusText() {
+        return human ? "You are controlling the browser" : "Watching — touch to take control";
+      }
+      function showStatusNotice(message) {
+        clearStatusNotice();
+        state.textContent = message;
+        document.body.dataset.statusNotice = "1";
+        statusNoticeTimer = setTimeout(() => {
+          statusNoticeTimer = null;
+          delete document.body.dataset.statusNotice;
+          if (document.body.dataset.wsState === "live") {
+            state.textContent = controlStatusText();
+          }
+        }, 3500);
       }
       function clearCanvasGesture() {
         if (canvasGesture?.moveRafId != null) cancelAnimationFrame(canvasGesture.moveRafId);
@@ -1179,7 +1138,7 @@
       function resizeStage() {
         if (window.scrollX || window.scrollY) window.scrollTo(0, 0);
         const height = Math.round(viewport?.height ?? window.innerHeight);
-        const typing = document.activeElement === keyboard || document.activeElement === pasteInput;
+        const typing = document.activeElement === keyboard;
         if (!keyboardOpen && layoutWidth !== window.innerWidth) {
           layoutWidth = window.innerWidth;
           fullHeight = window.innerHeight;
@@ -1294,6 +1253,7 @@
       function setWsState(nextState) {
         document.body.dataset.wsState = nextState;
         if (nextState !== "live") {
+          clearStatusNotice();
           human = false;
           updateNavigation();
           updateCanvasFraming();
@@ -1545,12 +1505,12 @@
             originBar.textContent = verifiedOrigin || verifiedUrl || "about:blank";
             originBar.title = verifiedUrl || verifiedOrigin;
             if (verifiedUrl && lastVerifiedUrl && verifiedUrl !== lastVerifiedUrl) {
-              dismissPastePanel();
               if (document.activeElement === keyboard) keyboard.blur();
             }
             if (verifiedUrl) lastVerifiedUrl = verifiedUrl;
           }
           if (message.type === "control") {
+            clearStatusNotice();
             human = message.state === "human" && handoffPending.hidden;
             if (human && !viewerControlsViewport) clearFrame();
             viewerControlsViewport = human;
@@ -1558,10 +1518,7 @@
             updateCanvasFraming();
             clearTimeout(resizeTimer);
             sendViewport();
-            state.textContent =
-              message.state === "human"
-                ? "You are controlling the browser"
-                : "Watching — touch to take control";
+            state.textContent = controlStatusText();
             handbackBtn.hidden = message.state !== "human";
           }
           if (message.type === "handoff_pending") {
@@ -1660,7 +1617,6 @@
       }
       canvas.addEventListener("pointerdown", (event) => {
         event.preventDefault();
-        dismissPastePanel();
         const frameRevision = paintedRevision();
         if (frameRevision === undefined || canvasGesture !== null) return;
         const touch = event.pointerType === "touch";
@@ -1808,33 +1764,19 @@
         state.textContent = "Returned control to agent";
         handbackBtn.hidden = true;
       };
-      pasteToggle.onclick = () => {
-        pastePanel.hidden = !pastePanel.hidden;
-        if (!pastePanel.hidden) {
-          pasteInput.value = "";
-          pasteInput.focus();
+      pasteToggle.addEventListener("mousedown", (event) => event.preventDefault());
+      pasteToggle.onclick = async () => {
+        if (typeof navigator.clipboard?.readText !== "function") {
+          showStatusNotice("Clipboard unavailable — use your keyboard paste");
+          return;
+        }
+        try {
+          const text = await navigator.clipboard.readText();
+          if (text) sendText(text);
+        } catch {
+          showStatusNotice("Clipboard unavailable — use your keyboard paste");
         }
       };
-      pasteSend.onclick = () => {
-        if (pasteInput.value) sendText(pasteInput.value);
-        pasteInput.value = "";
-        pastePanel.hidden = true;
-        canvas.focus();
-      };
-      pasteClose.onclick = () => {
-        pasteInput.value = "";
-        pastePanel.hidden = true;
-        canvas.focus();
-      };
-      pasteInput.addEventListener("keydown", (event) => {
-        if (event.key === "Enter") {
-          event.preventDefault();
-          pasteSend.click();
-        } else if (event.key === "Escape") {
-          event.preventDefault();
-          pasteClose.click();
-        }
-      });
       keyboard.addEventListener("input", () => {
         if (keyboard.value) sendText(keyboard.value);
         keyboard.value = "";

@@ -461,10 +461,12 @@ describe("Model B Phase 1 — Live share security, popup adoption, cookie journa
       viewer.ws.close();
     });
     expect(viewer.res.headers.get("set-cookie")).toContain("HttpOnly; SameSite=Strict");
-    // share.html includes verified origin bar, handback button, paste panel, and exempts Cmd/Ctrl+C/X/V.
+    // share.html includes verified origin bar, handback button, direct paste toggle (no #paste-panel), and exempts Cmd/Ctrl+C/X/V.
     expect(viewer.html).toContain('id="origin-bar"');
     expect(viewer.html).toContain('id="handback"');
-    expect(viewer.html).toContain('id="paste-panel"');
+    expect(viewer.html).not.toContain('id="paste-panel"');
+    expect(viewer.html).not.toContain('id="paste-input"');
+    expect(viewer.html).toContain("navigator.clipboard?.readText");
     expect(viewer.html).toContain('["c", "v", "x"].includes(event.key.toLowerCase())');
     expect(viewer.html).toContain('data-handoff-base="https://trustysquire.ai"');
     expect(viewer.html).toContain('data-ws-state="connecting"');
@@ -2526,7 +2528,9 @@ describe("Model B Phase 1 — Live share security, popup adoption, cookie journa
     const viewer = await openViewer(share.url, "w=390&h=750&dpr=3&m=1&kb=0&frameInput=1");
     cleanups.push(() => viewer.ws.close());
 
-    expect(viewer.html).toContain('placeholder="Paste text to send"');
+    expect(viewer.html).toContain('id="paste-toggle"');
+    expect(viewer.html).not.toContain('id="paste-panel"');
+    expect(viewer.html).not.toContain('id="paste-input"');
     expect(viewer.html).not.toContain("Paste password or 2FA code here");
 
     const initial = await viewer.waitFor((m) => m.type === "frame");

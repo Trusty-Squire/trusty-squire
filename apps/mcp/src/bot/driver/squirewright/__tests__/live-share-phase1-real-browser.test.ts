@@ -585,7 +585,7 @@ describe.runIf(CHROME_BINARY !== null)(
       await phone.evaluate("releaseFrame()");
     }, 25_000);
 
-    it("liveshare-touch-slowscroll-1: coalesces mobile swipe backlog, absorbs 5px tap jitter, prevents focus scroll yank, and auto-dismisses paste/keyboard overlays", async () => {
+    it("liveshare-touch-slowscroll-1: coalesces mobile swipe backlog, absorbs 5px tap jitter, prevents focus scroll yank, and pastes directly from clipboard", async () => {
       const fixture = await startFixtureServer((req, res) => {
         const path = new URL(req.url!, "http://localhost").pathname;
         res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
@@ -903,49 +903,72 @@ describe.runIf(CHROME_BINARY !== null)(
       });
       await vi.waitFor(async () => expect(await target.evaluate(handle, "window.innerHeight")).toBe(750));
 
-      // 5. #paste-panel copy, canvas tap auto-dismiss, same-URL persistence, and URL-change dismiss + #keyboard blur.
-      expect(await phone.locator("#paste-input").getAttribute("placeholder")).toBe(
-        "Paste text to send",
-      );
+      // 5. Direct clipboard paste via #paste-toggle (zero #paste-panel overlay), permission denial notice,
+      //    same-URL #keyboard persistence, and URL-change #keyboard blur.
+      expect(await phone.locator("#paste-panel").count()).toBe(0);
+      expect(await phone.locator("#paste-input").count()).toBe(0);
+      expect(await phone.locator("#paste-send").count()).toBe(0);
+      expect(await phone.locator("#paste-close").count()).toBe(0);
 
-      // Explicit #paste-toggle -> #paste-send flow still delivers text.
+      // Direct clipboard read on #paste-toggle sends text straight into the active remote input field
+      // while leaving #keyboard focus intact and creating zero overlay input fields.
       await target.evaluate(handle, "const e = document.getElementById('email'); e.value = ''; e.focus();");
+      await phone.locator("#focus").tap();
+      await phone.evaluate(() => {
+        Object.defineProperty(navigator, "clipboard", {
+          configurable: true,
+          value: { readText: async () => "hello@example.com" },
+        });
+      });
       await phone.locator("#paste-toggle").click();
-      expect(await phone.locator("#paste-panel").isHidden()).toBe(false);
-      await phone.locator("#paste-input").fill("hello@example.com");
-      await phone.locator("#paste-send").click();
-      expect(await phone.locator("#paste-panel").isHidden()).toBe(true);
       await vi.waitFor(async () => {
         expect(await target.evaluate(handle, "document.getElementById('email').value")).toBe(
           "hello@example.com",
         );
       });
+      expect(await phone.locator("#paste-panel").count()).toBe(0);
+      expect(
+        await phone.evaluate(() => document.activeElement === document.getElementById("keyboard")),
+      ).toBe(true);
 
-      // Tapping canvas auto-dismisses an open #paste-panel.
+      // Denied clipboard read surfaces a brief non-blocking status notice with zero invented input bar.
+      await phone.evaluate(() => {
+        Object.defineProperty(navigator, "clipboard", {
+          configurable: true,
+          value: {
+            readText: async () => {
+              throw new DOMException("Clipboard permission denied", "NotAllowedError");
+            },
+          },
+        });
+      });
       await phone.locator("#paste-toggle").click();
-      expect(await phone.locator("#paste-panel").isHidden()).toBe(false);
-      await canvas.tap({ position: { x: 195, y: 150 } });
-      expect(await phone.locator("#paste-panel").isHidden()).toBe(true);
+      await vi.waitFor(async () => {
+        const notice = await phone.evaluate(() => ({
+          text: document.getElementById("state")?.textContent || "",
+          statusNotice: document.body.dataset.statusNotice || "",
+          pastePanelCount: document.querySelectorAll("#paste-panel, #paste-input").length,
+        }));
+        expect(notice.text).toContain("Clipboard unavailable");
+        expect(notice.statusNotice).toBe("1");
+        expect(notice.pastePanelCount).toBe(0);
+      });
 
-      // Same-URL navigation/history refresh must NOT dismiss #paste-panel or blur #keyboard.
-      await phone.locator("#paste-toggle").click();
+      // Same-URL navigation/history refresh must NOT blur #keyboard.
       await phone.locator("#focus").tap();
-      expect(await phone.locator("#paste-panel").isHidden()).toBe(false);
       expect(
         await phone.evaluate(() => document.activeElement === document.getElementById("keyboard")),
       ).toBe(true);
       await target.evaluate(handle, "history.replaceState(null, '', location.href)");
       await new Promise((r) => setTimeout(r, 200));
-      expect(await phone.locator("#paste-panel").isHidden()).toBe(false);
       expect(
         await phone.evaluate(() => document.activeElement === document.getElementById("keyboard")),
       ).toBe(true);
 
-      // Navigating to a new URL auto-dismisses #paste-panel AND blurs #keyboard.
+      // Navigating to a new URL blurs #keyboard.
       await target.navigate(`${fixture.origin}/challenge`, handle);
       await vi.waitFor(async () => {
         expect(await phone.locator("#origin-bar").getAttribute("title")).toContain("/challenge");
-        expect(await phone.locator("#paste-panel").isHidden()).toBe(true);
         expect(
           await phone.evaluate(() => document.activeElement === document.getElementById("keyboard")),
         ).toBe(false);
@@ -1236,14 +1259,15 @@ describe.runIf(CHROME_BINARY !== null)(
       )) as { c: boolean; x: boolean; v: boolean; a: boolean };
       expect(shortcutResults).toEqual({ c: false, x: false, v: false, a: true });
 
-      // 2. Verify Paste helper delivers text into the remote target input.
+      // 2. Verify #paste-toggle reads clipboard directly and delivers text into the remote target input with zero #paste-panel.
       await viewerChrome.evaluate(
         viewerPage.handle,
         `(() => {
+          Object.defineProperty(navigator, "clipboard", {
+            configurable: true,
+            value: { readText: async () => "OTP-948271" },
+          });
           document.getElementById("paste-toggle").click();
-          const input = document.getElementById("paste-input");
-          input.value = "OTP-948271";
-          document.getElementById("paste-send").click();
         })()`,
       );
       await vi.waitFor(
@@ -1256,6 +1280,9 @@ describe.runIf(CHROME_BINARY !== null)(
         },
         { timeout: 5_000 },
       );
+      expect(
+        await viewerChrome.evaluate(viewerPage.handle, `document.getElementById("paste-panel")`),
+      ).toBeNull();
 
       // 2b. Verify floating #render-notice is pointer-transparent: a real mouse click at
       //     #render-notice's coordinates passes through to #canvas and clicks the remote button.
@@ -1302,9 +1329,8 @@ describe.runIf(CHROME_BINARY !== null)(
       await targetChrome.evaluate(targetPage.handle, `document.getElementById("otp").focus()`);
 
       // 3. Simulate a transient mobile WS drop (non-1000 close) at 390x844 mobile width
-      //    with the Paste panel open, and prove #state becomes visibly rendered clear of
-      //    #paste-panel with the Reconnecting text while #bar stays single-row, then
-      //    auto-reconnects WITHOUT reloading the page!
+      //    and prove #state becomes visibly rendered with the Reconnecting text while
+      //    #bar stays single-row (with zero #paste-panel), then auto-reconnects WITHOUT reloading!
       await viewerChrome.client.send(
         "Emulation.setDeviceMetricsOverride",
         { width: 390, height: 844, deviceScaleFactor: 2, mobile: true },
@@ -1325,26 +1351,19 @@ describe.runIf(CHROME_BINARY !== null)(
               window.__mismatchedPhonePaints.push([width, height, clientWidth, clientHeight]);
             }
           };
-          document.getElementById("paste-toggle").click();
           const observer = new MutationObserver(() => {
             if (document.body.dataset.wsState === "reconnecting") {
               const st = document.getElementById("state");
               const bar = document.getElementById("bar");
-              const paste = document.getElementById("paste-panel");
               const sr = st.getBoundingClientRect();
-              const pr = paste.getBoundingClientRect();
               const cs = getComputedStyle(st);
-              const hit = document.elementFromPoint(sr.left + sr.width / 2, sr.top + sr.height / 2);
               window.__mobileReconnectSnapshot = {
                 text: st.textContent || "",
                 role: st.getAttribute("role"),
                 ariaLive: st.getAttribute("aria-live"),
                 width: sr.width,
                 height: sr.height,
-                stateBottom: sr.bottom,
-                pasteVisible: !paste.hidden,
-                pasteTop: pr.top,
-                coveredByPaste: hit !== null && paste.contains(hit),
+                pastePanelExists: document.getElementById("paste-panel") !== null,
                 display: cs.display,
                 pointerEvents: cs.pointerEvents,
                 barHeight: bar.getBoundingClientRect().height
@@ -1405,10 +1424,7 @@ describe.runIf(CHROME_BINARY !== null)(
               ariaLive: string | null;
               width: number;
               height: number;
-              stateBottom: number;
-              pasteVisible: boolean;
-              pasteTop: number;
-              coveredByPaste: boolean;
+              pastePanelExists: boolean;
               display: string;
               pointerEvents: string;
               barHeight: number;
@@ -1423,60 +1439,43 @@ describe.runIf(CHROME_BINARY !== null)(
           expect(info.reconnect!.ariaLive).toBe("polite");
           expect(info.reconnect!.width).toBeGreaterThan(40);
           expect(info.reconnect!.height).toBeGreaterThan(16);
-          expect(info.reconnect!.pasteVisible).toBe(true);
-          expect(info.reconnect!.stateBottom).toBeLessThanOrEqual(info.reconnect!.pasteTop);
-          expect(info.reconnect!.coveredByPaste).toBe(false);
+          expect(info.reconnect!.pastePanelExists).toBe(false);
           expect(info.reconnect!.display).not.toBe("none");
           expect(info.reconnect!.pointerEvents).toBe("none");
           expect(info.reconnect!.barHeight).toBeLessThanOrEqual(56);
         },
         { timeout: 5_000 },
       );
-      // Also verify the ended state surfaces visibly and clear of the open Paste panel at 390px.
+      // Also verify the ended state surfaces visibly at 390px while #bar stays single-row.
       const mobileEnded = (await viewerChrome.evaluate(
         viewerPage.handle,
         `(() => {
           const prevState = document.body.dataset.wsState;
           const st = document.getElementById("state");
-          const paste = document.getElementById("paste-panel");
           const prevText = st.textContent;
           document.body.dataset.wsState = "ended";
           st.textContent = "Live view ended";
           const sr = st.getBoundingClientRect();
-          const pr = paste.getBoundingClientRect();
-          const hit = document.elementFromPoint(sr.left + sr.width / 2, sr.top + sr.height / 2);
           const barHeight = document.getElementById("bar").getBoundingClientRect().height;
           const out = {
             text: st.textContent,
             width: sr.width,
             height: sr.height,
-            stateBottom: sr.bottom,
-            pasteVisible: !paste.hidden,
-            pasteTop: pr.top,
-            coveredByPaste: hit !== null && paste.contains(hit),
             barHeight
           };
           document.body.dataset.wsState = prevState;
           st.textContent = prevText;
-          document.getElementById("paste-close").click();
           return out;
         })()`,
       )) as {
         text: string;
         width: number;
         height: number;
-        stateBottom: number;
-        pasteVisible: boolean;
-        pasteTop: number;
-        coveredByPaste: boolean;
         barHeight: number;
       };
       expect(mobileEnded.text).toBe("Live view ended");
       expect(mobileEnded.width).toBeGreaterThan(40);
       expect(mobileEnded.height).toBeGreaterThan(16);
-      expect(mobileEnded.pasteVisible).toBe(true);
-      expect(mobileEnded.stateBottom).toBeLessThanOrEqual(mobileEnded.pasteTop);
-      expect(mobileEnded.coveredByPaste).toBe(false);
       expect(mobileEnded.barHeight).toBeLessThanOrEqual(56);
       await viewerChrome.client.send(
         "Emulation.clearDeviceMetricsOverride",
@@ -1485,13 +1484,15 @@ describe.runIf(CHROME_BINARY !== null)(
       );
       expect(provider.getControlState()).toBe("human");
 
-      // Send input after auto-reconnect to prove live input works again!
+      // Send input after auto-reconnect via direct clipboard paste to prove live input works again!
       await viewerChrome.evaluate(
         viewerPage.handle,
         `(() => {
+          Object.defineProperty(navigator, "clipboard", {
+            configurable: true,
+            value: { readText: async () => "-OK" },
+          });
           document.getElementById("paste-toggle").click();
-          document.getElementById("paste-input").value = "-OK";
-          document.getElementById("paste-send").click();
         })()`,
       );
       await vi.waitFor(
