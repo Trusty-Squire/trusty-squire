@@ -339,16 +339,27 @@ describe("VaultPage 2FA UI", () => {
     expect(keyInput.type).toBe("text");
     expect(screen.queryByRole("checkbox")).toBeNull();
 
-    // Invalid HOTP key disables Save and displays an inline alert.
+    // Invalid HOTP key disables Save and displays an inline alert beside the authenticator input (not above Label).
     fireEvent.change(keyInput, {
       target: { value: "otpauth://hotp/GitHub?secret=JBSWY3DPEHPK3PXP&counter=1" },
     });
-    expect(screen.getByRole("alert").textContent).toContain("HOTP");
+    const hotpAlert = screen.getByRole("alert");
+    const labelInput = screen.getByLabelText("Label");
+    expect(hotpAlert.textContent).toContain("HOTP");
+    expect(hotpAlert.id).toBeTruthy();
+    expect(keyInput.getAttribute("aria-invalid")).toBe("true");
+    expect(keyInput.getAttribute("aria-describedby")).toBe(hotpAlert.id);
+    expect(labelInput.compareDocumentPosition(hotpAlert) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(keyInput.compareDocumentPosition(hotpAlert) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(hotpAlert.closest(`div`)?.parentElement?.contains(keyInput)).toBe(true);
     expect((screen.getByRole("button", { name: "Save" }) as HTMLButtonElement).disabled).toBe(true);
 
-    // Entering a valid Base32 key enables Save and shows TOTP status without any checkbox.
+    // Entering a valid Base32 key enables Save and shows TOTP status linked via aria-describedby without any checkbox.
     fireEvent.change(keyInput, { target: { value: "jbsw y3dp ehpk 3pxp" } });
-    expect(screen.getByRole("status").textContent).toContain("Valid 6-digit TOTP");
+    const statusEl = screen.getByRole("status");
+    expect(statusEl.textContent).toContain("Valid 6-digit TOTP");
+    expect(keyInput.getAttribute("aria-invalid")).toBeNull();
+    expect(keyInput.getAttribute("aria-describedby")).toBe(statusEl.id);
     expect(screen.queryByRole("checkbox")).toBeNull();
 
     fireEvent.click(screen.getByRole("button", { name: "Save" }));
@@ -486,6 +497,306 @@ describe("VaultPage 2FA UI", () => {
       });
     });
     expect(vouchflowMocks.signPayload).toHaveBeenCalledTimes(1);
+  });
+
+  it("matches API website-login classification: shows 2FA for legacy type=username_password logins and hides it for API keys with a TOTP-named field", async () => {
+    const credentials = [
+      {
+        id: "cred_legacy_login",
+        reference: "vault://acct_1/legacy.example.com/default",
+        service: "legacy.example.com",
+        label: "default",
+        field_names: ["username", "pin"],
+        key_name: null,
+        type: "username_password",
+        allowed_hosts: [],
+        auth_strategy: null,
+        login_hosts: ["legacy.example.com"],
+        has_totp: false,
+        require_vouchflow_for_2fa: false,
+        favicon_domain: "legacy.example.com",
+        created_at: "2026-12-10T00:00:00.000Z",
+        rotated_at: null,
+        last_retrieved_at: null,
+        retrieval_count: 0,
+        last_changed_at: "2026-12-10T00:00:00.000Z",
+        age_days: 4,
+        stale: false,
+      },
+      {
+        id: "cred_api_with_totp_field",
+        reference: "vault://acct_1/acme-api/default",
+        service: "acme-api",
+        label: "default",
+        field_names: ["api_key", "totp_secret"],
+        key_name: "ACME_API_KEY",
+        type: "api_key",
+        allowed_hosts: ["api.acme.example"],
+        auth_strategy: null,
+        login_hosts: [],
+        has_totp: true,
+        require_vouchflow_for_2fa: false,
+        favicon_domain: "acme.example",
+        created_at: "2026-12-10T00:00:00.000Z",
+        rotated_at: null,
+        last_retrieved_at: null,
+        retrieval_count: 0,
+        last_changed_at: "2026-12-10T00:00:00.000Z",
+        age_days: 4,
+        stale: false,
+      },
+    ];
+
+    let approvalSeq = 0;
+    apiMocks.apiGet.mockImplementation(async (url: string) => {
+      if (url === "/v1/auth/me") {
+        return {
+          account: { id: "acct_1", email: "alice@example.com", display_name: "Alice" },
+        };
+      }
+      if (url === "/v1/vault/credentials") return { credentials };
+      if (url === "/v1/vault/fetch-approvals/apr_cls_1/ceremony") {
+        return { payload: { approval_id: "apr_cls_1", operation: "fetch" } };
+      }
+      if (url === "/v1/vault/fetch-approvals/apr_cls_1") {
+        return {
+          status: "approved",
+          fields: { username: "alice", pin: "1234" },
+          edit_token: "tok_cls_1",
+        };
+      }
+      if (url === "/v1/vault/fetch-approvals/apr_cls_2/ceremony") {
+        return { payload: { approval_id: "apr_cls_2", operation: "fetch" } };
+      }
+      if (url === "/v1/vault/fetch-approvals/apr_cls_2") {
+        return {
+          status: "approved",
+          fields: { api_key: "sk_live_123", totp_secret: "JBSWY3DPEHPK3PXP" },
+          edit_token: "tok_cls_2",
+        };
+      }
+      if (url === "/v1/status") return { billing_enabled: false };
+      if (url === "/v1/auth/whoami") {
+        return {
+          signed_in: true,
+          email: "alice@example.com",
+          display_name: "Alice",
+          identities: ["google"],
+        };
+      }
+      if (url === "/v1/vault/e2e") return [];
+      if (url === "/v1/account/oauth-identities") return { identities: [] };
+      if (url.startsWith("/v1/vault/audit")) return { events: [], next_before: null };
+      return {};
+    });
+    apiMocks.apiPost.mockImplementation(async (url: string) => {
+      if (url === "/v1/vault/fetch-approvals") {
+        approvalSeq += 1;
+        return { approval_id: `apr_cls_${approvalSeq}` };
+      }
+      if (url.endsWith("/approve")) return { status: "approved" };
+      return {};
+    });
+
+    render(<VaultPage />);
+
+    // 1. Legacy login with type: "username_password" and auth_strategy: null shows Authenticator key (2FA) and Sign-in hosts.
+    fireEvent.click(await screen.findByRole("button", { name: "Actions for legacy.example.com" }));
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Edit" }));
+    expect(await screen.findByLabelText("Authenticator key (2FA)")).toBeTruthy();
+    expect(screen.getByLabelText("Sign-in hosts")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+
+    // 2. API key with a totp_secret field (has_totp: true) does NOT expose Authenticator key (2FA);
+    //    totp_secret remains editable in the generic Fields list.
+    fireEvent.click(screen.getByRole("button", { name: "Actions for acme-api" }));
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Edit" }));
+    expect(await screen.findByLabelText("Allowed hosts")).toBeTruthy();
+    expect(screen.queryByLabelText("Authenticator key (2FA)")).toBeNull();
+    expect(screen.getByDisplayValue("totp_secret")).toBeTruthy();
+    expect(screen.getByDisplayValue("JBSWY3DPEHPK3PXP")).toBeTruthy();
+  });
+
+  it("preserves multiple untouched authenticator aliases on label-only and non-TOTP edits, and renders QR errors beside the authenticator input", async () => {
+    const credentials = [
+      {
+        id: "cred_multi_totp",
+        reference: "vault://acct_1/multi.example.com/default",
+        service: "multi.example.com",
+        label: "default",
+        field_names: ["login", "password", "totp_secret", "otp_secret"],
+        key_name: null,
+        type: "username_password",
+        allowed_hosts: [],
+        auth_strategy: "username_password",
+        login_hosts: ["multi.example.com"],
+        has_totp: true,
+        require_vouchflow_for_2fa: false,
+        favicon_domain: "multi.example.com",
+        created_at: "2026-12-10T00:00:00.000Z",
+        rotated_at: null,
+        last_retrieved_at: null,
+        retrieval_count: 0,
+        last_changed_at: "2026-12-10T00:00:00.000Z",
+        age_days: 4,
+        stale: false,
+      },
+    ];
+
+    let approvalSeq = 0;
+    apiMocks.apiGet.mockImplementation(async (url: string) => {
+      if (url === "/v1/auth/me") {
+        return {
+          account: { id: "acct_1", email: "alice@example.com", display_name: "Alice" },
+        };
+      }
+      if (url === "/v1/vault/credentials") return { credentials };
+      if (url.endsWith("/ceremony")) {
+        return { payload: { approval_id: `apr_multi_${approvalSeq}`, operation: "fetch" } };
+      }
+      if (url.startsWith("/v1/vault/fetch-approvals/")) {
+        return {
+          status: "approved",
+          fields: {
+            login: "alice@example.com",
+            password: "pw-initial",
+            totp_secret: "JBSWY3DPEHPK3PXP",
+            otp_secret: "MFRGGZDFMZTWQ2LK",
+          },
+          edit_token: `tok_multi_${approvalSeq}`,
+        };
+      }
+      if (url === "/v1/status") return { billing_enabled: false };
+      if (url === "/v1/auth/whoami") {
+        return {
+          signed_in: true,
+          email: "alice@example.com",
+          display_name: "Alice",
+          identities: ["google"],
+        };
+      }
+      if (url === "/v1/vault/e2e") return [];
+      if (url === "/v1/account/oauth-identities") return { identities: [] };
+      if (url.startsWith("/v1/vault/audit")) return { events: [], next_before: null };
+      return {};
+    });
+    apiMocks.apiPost.mockImplementation(async (url: string) => {
+      if (url === "/v1/vault/fetch-approvals") {
+        approvalSeq += 1;
+        return { approval_id: `apr_multi_${approvalSeq}` };
+      }
+      if (url.endsWith("/approve")) return { status: "approved" };
+      return {};
+    });
+    apiMocks.apiPatch.mockResolvedValue({
+      id: "cred_multi_totp",
+      reference: "vault://acct_1/multi.example.com/default",
+      label: "work",
+      allowed_hosts: [],
+      login_hosts: ["multi.example.com"],
+      field_names: ["login", "password", "totp_secret", "otp_secret"],
+      has_totp: true,
+    });
+
+    const prevDetector = (globalThis as { BarcodeDetector?: unknown }).BarcodeDetector;
+    const prevCreateImageBitmap = (globalThis as { createImageBitmap?: unknown }).createImageBitmap;
+    (globalThis as { BarcodeDetector?: unknown }).BarcodeDetector = class {
+      async detect() {
+        return [{ rawValue: "otpauth://hotp/Multi?secret=JBSWY3DPEHPK3PXP&counter=1" }];
+      }
+    };
+    (globalThis as { createImageBitmap?: unknown }).createImageBitmap = vi.fn(async () => ({
+      width: 2,
+      height: 2,
+      close: vi.fn(),
+    }));
+
+    try {
+      render(<VaultPage />);
+
+      // 1. Open Edit, trigger a QR upload error, verify it renders inside the Authenticator section linked to the input.
+      fireEvent.click(await screen.findByRole("button", { name: "Actions for multi.example.com" }));
+      fireEvent.click(await screen.findByRole("menuitem", { name: "Edit" }));
+
+      const labelInput = await screen.findByLabelText("Label");
+      const keyInput = screen.getByLabelText("Authenticator key (2FA)") as HTMLInputElement;
+      expect(keyInput.value).toBe("JBSWY3DPEHPK3PXP");
+
+      const qrFileInput = screen.getByLabelText("Upload authenticator QR code image");
+      fireEvent.change(qrFileInput, {
+        target: { files: [new File([new Uint8Array([0, 1, 2])], "hotp.png", { type: "image/png" })] },
+      });
+
+      const qrAlert = await screen.findByRole("alert");
+      expect(qrAlert.textContent).toContain("counter-based (HOTP)");
+      expect(keyInput.getAttribute("aria-invalid")).toBe("true");
+      expect(keyInput.getAttribute("aria-describedby")).toBe(qrAlert.id);
+      expect(labelInput.compareDocumentPosition(qrAlert) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+      expect(keyInput.compareDocumentPosition(qrAlert) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+
+      // 2. Label-only Save does NOT send `fields` and does NOT delete `otp_secret`.
+      fireEvent.change(labelInput, { target: { value: "work" } });
+      fireEvent.click(screen.getByRole("button", { name: "Save" }));
+
+      await waitFor(() => {
+        expect(apiMocks.apiPatch).toHaveBeenCalledWith("/v1/vault/credentials/cred_multi_totp", {
+          edit_token: "tok_multi_1",
+          label: "work",
+        });
+      });
+
+      // 3. Re-open Edit and change only `password`: both `totp_secret` and `otp_secret` are preserved in `fields`.
+      apiMocks.apiPatch.mockClear();
+      fireEvent.click(await screen.findByRole("button", { name: "Actions for multi.example.com" }));
+      fireEvent.click(await screen.findByRole("menuitem", { name: "Edit" }));
+
+      const passwordInput = await screen.findByLabelText("password value");
+      fireEvent.change(passwordInput, { target: { value: "pw-rotated" } });
+      fireEvent.click(screen.getByRole("button", { name: "Save" }));
+
+      await waitFor(() => {
+        expect(apiMocks.apiPatch).toHaveBeenCalledWith("/v1/vault/credentials/cred_multi_totp", {
+          edit_token: "tok_multi_2",
+          fields: {
+            login: "alice@example.com",
+            password: "pw-rotated",
+            totp_secret: "JBSWY3DPEHPK3PXP",
+            otp_secret: "MFRGGZDFMZTWQ2LK",
+          },
+        });
+      });
+
+      // 4. Re-open Edit and explicitly replace the authenticator key: replaces aliases with the new canonical totp_secret.
+      apiMocks.apiPatch.mockClear();
+      fireEvent.click(await screen.findByRole("button", { name: "Actions for multi.example.com" }));
+      fireEvent.click(await screen.findByRole("menuitem", { name: "Edit" }));
+
+      const replaceKeyInput = (await screen.findByLabelText(
+        "Authenticator key (2FA)",
+      )) as HTMLInputElement;
+      fireEvent.change(replaceKeyInput, { target: { value: "nbsw y3dp ehpk 3pxp" } });
+      fireEvent.click(screen.getByRole("button", { name: "Save" }));
+
+      await waitFor(() => {
+        expect(apiMocks.apiPatch).toHaveBeenCalledWith("/v1/vault/credentials/cred_multi_totp", {
+          edit_token: "tok_multi_3",
+          fields: {
+            login: "alice@example.com",
+            password: "pw-initial",
+            totp_secret: "NBSWY3DPEHPK3PXP",
+          },
+        });
+      });
+    } finally {
+      if (prevDetector !== undefined) {
+        (globalThis as { BarcodeDetector?: unknown }).BarcodeDetector = prevDetector;
+      }
+      if (prevCreateImageBitmap !== undefined) {
+        (globalThis as { createImageBitmap?: unknown }).createImageBitmap = prevCreateImageBitmap;
+      } else {
+        delete (globalThis as { createImageBitmap?: unknown }).createImageBitmap;
+      }
+    }
   });
 });
 

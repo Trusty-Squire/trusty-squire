@@ -2211,6 +2211,13 @@
   color: var(--c-ink-secondary);
 }
 
+.editTotpError {
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.4;
+  color: var(--c-danger-ink);
+}
+
 @media (max-width: 560px) {
   .editForm {
     gap: 14px;

@@ -55,7 +55,7 @@ interface Cred {
   label: string;
   field_names: string[];
   key_name: string | null;
-  type: string;
+  type: string | null;
   allowed_hosts: string[];
   auth_strategy: string | null;
   login_hosts: string[];
@@ -234,9 +234,13 @@ interface ServiceGroup {
   creds: Cred[];
 }
 
+function isWebsiteLoginCredential(cred: Pick<Cred, "type" | "auth_strategy">): boolean {
+  return cred.type === "username_password" || cred.auth_strategy === "username_password";
+}
+
 function getPrimaryHost(cred: Cred): string | undefined {
   const isLogin =
-    cred.auth_strategy === "username_password" ||
+    isWebsiteLoginCredential(cred) ||
     cred.field_names.some((n) => /^(password|pass|passwd|secret)$/i.test(n));
   return isLogin
     ? (cred.login_hosts[0] ?? cred.allowed_hosts[0])
@@ -2200,24 +2204,29 @@ function EditCredentialModal({
   onSaved: () => void;
   onUnauthorized: () => void;
 }) {
+  const supportsTotp = isWebsiteLoginCredential(cred);
   const isLogin =
-    cred.auth_strategy === "username_password" ||
+    supportsTotp ||
     cred.field_names.some((n) => /^(password|pass|passwd|secret)$/i.test(n));
-  const supportsTotp = cred.auth_strategy === "username_password" || cred.has_totp === true;
   const relevantHosts = isLogin ? cred.login_hosts : cred.allowed_hosts;
 
-  const initialTotpEntry = useMemo(() => {
-    if (!supportsTotp) return null;
-    const entries = Object.entries(initialFields).filter(([name]) => isTotpFieldName(name));
-    if (entries.length === 0) return null;
-    const canonical = entries.find(([name]) => name.toLowerCase() === "totp_secret");
-    const chosen = canonical ?? entries[0]!;
-    return { name: chosen[0], value: chosen[1] };
+  const initialTotpEntries = useMemo<Array<[string, string]>>(() => {
+    if (!supportsTotp) return [];
+    return Object.entries(initialFields).filter(([name]) => isTotpFieldName(name));
   }, [initialFields, supportsTotp]);
+
+  const initialTotpEntry = useMemo(() => {
+    if (initialTotpEntries.length === 0) return null;
+    const canonical = initialTotpEntries.find(([name]) => name.toLowerCase() === "totp_secret");
+    const chosen = canonical ?? initialTotpEntries[0]!;
+    return { name: chosen[0], value: chosen[1] };
+  }, [initialTotpEntries]);
 
   const labelId = useId();
   const fieldsLabelId = useId();
   const totpId = useId();
+  const totpErrorId = useId();
+  const totpStatusId = useId();
   const hostsId = useId();
   const qrInputRef = useRef<HTMLInputElement>(null);
   const rowSeqRef = useRef(0);
@@ -2229,8 +2238,10 @@ function EditCredentialModal({
   const [label, setLabel] = useState(cred.label);
   const [hostsText, setHostsText] = useState(relevantHosts.join("\n"));
   const [totpSecret, setTotpSecret] = useState(initialTotpEntry?.value ?? "");
+  const [totpExplicitlyModified, setTotpExplicitlyModified] = useState(false);
   const [qrBusy, setQrBusy] = useState(false);
   const [qrError, setQrError] = useState<string | null>(null);
+  const [totpServerError, setTotpServerError] = useState<string | null>(null);
   const [rows, setRows] = useState<EditFieldRow[]>(() => {
     const existing: EditFieldRow[] = Object.entries(initialFields)
       .filter(([name]) => !(supportsTotp && isTotpFieldName(name)))
@@ -2273,6 +2284,7 @@ function EditCredentialModal({
     if (!file) return;
     setQrBusy(true);
     setQrError(null);
+    setTotpServerError(null);
     setServerError(null);
     try {
       const decoded = await decodeQrFromImageFile(file);
@@ -2291,6 +2303,7 @@ function EditCredentialModal({
         );
         return;
       }
+      setTotpExplicitlyModified(true);
       setTotpSecret(checked.normalized);
     } catch {
       setQrError("Couldn't read that image file. Try PNG or JPG, or paste the setup key directly.");
@@ -2351,13 +2364,18 @@ function EditCredentialModal({
     }
 
     const nextFields: Record<string, string> = { ...checked.map };
-    if (supportsTotp && totpCheck !== null && totpCheck.ok) {
+    if (supportsTotp) {
       const unchangedExisting =
-        initialTotpEntry !== null && totpSecret === initialTotpEntry.value;
-      const totpFieldName = unchangedExisting ? initialTotpEntry.name : "totp_secret";
-      nextFields[totpFieldName] = unchangedExisting
-        ? initialTotpEntry.value
-        : totpCheck.normalized;
+        !totpExplicitlyModified &&
+        initialTotpEntry !== null &&
+        totpSecret === initialTotpEntry.value;
+      if (unchangedExisting) {
+        for (const [name, value] of initialTotpEntries) {
+          nextFields[name] = value;
+        }
+      } else if (totpCheck !== null && totpCheck.ok) {
+        nextFields.totp_secret = totpCheck.normalized;
+      }
     }
 
     const nextLabel = label.trim() === "" ? "default" : label.trim();
@@ -2383,6 +2401,7 @@ function EditCredentialModal({
 
     setBusy(true);
     setServerError(null);
+    setTotpServerError(null);
     try {
       await apiPatch(`/v1/vault/credentials/${cred.id}`, payload);
       onSaved();
@@ -2401,11 +2420,14 @@ function EditCredentialModal({
       ) {
         setServerError("Another entry for this service already uses that label.");
       } else if (err instanceof ApiError && err.message === "unsupported_otp_type") {
-        setServerError(
-          "Counter-based (HOTP) keys aren't supported — use a time-based (TOTP) authenticator key.",
-        );
+        const message =
+          "Counter-based (HOTP) keys aren't supported — use a time-based (TOTP) authenticator key.";
+        if (supportsTotp) setTotpServerError(message);
+        else setServerError(message);
       } else if (err instanceof ApiError && err.message === "invalid_totp_secret") {
-        setServerError("Enter a valid Base32 setup key or otpauth://totp/… URI.");
+        const message = "Enter a valid Base32 setup key or otpauth://totp/… URI.";
+        if (supportsTotp) setTotpServerError(message);
+        else setServerError(message);
       } else if (err instanceof ApiError && err.message === "edit_token_invalid") {
         setServerError("Edit session expired — close and re-open Edit to verify Face ID again.");
       } else if (err instanceof ApiError && err.message === "edit_token_consumed") {
@@ -2423,6 +2445,7 @@ function EditCredentialModal({
     editToken,
     hostsText,
     initialFields,
+    initialTotpEntries,
     initialTotpEntry,
     isLogin,
     label,
@@ -2431,11 +2454,13 @@ function EditCredentialModal({
     onUnauthorized,
     rows,
     supportsTotp,
+    totpExplicitlyModified,
     totpSecret,
     trimmedTotp,
   ]);
 
-  const activeError = validation.error ?? qrError ?? totpValidationError ?? serverError;
+  const totpError = supportsTotp ? (qrError ?? totpValidationError ?? totpServerError) : null;
+  const activeError = validation.error ?? serverError;
   const saveDisabled = busy || qrBusy || validation.hasAnyIssue || totpValidationError !== null;
 
   return (
@@ -2623,15 +2648,24 @@ function EditCredentialModal({
               <input
                 id={totpId}
                 type="text"
-                className={`${styles.editInput}${totpValidationError !== null || qrError !== null ? ` ${styles.editInputErr}` : ""}`}
+                className={`${styles.editInput}${totpError !== null ? ` ${styles.editInputErr}` : ""}`}
                 value={totpSecret}
                 onChange={(e) => {
                   setQrError(null);
+                  setTotpServerError(null);
                   setServerError(null);
+                  setTotpExplicitlyModified(false);
                   setTotpSecret(e.target.value);
                 }}
                 placeholder="Base32 setup key or otpauth://totp/…"
-                aria-invalid={totpValidationError !== null || qrError !== null ? "true" : undefined}
+                aria-invalid={totpError !== null ? "true" : undefined}
+                aria-describedby={
+                  totpError !== null
+                    ? totpErrorId
+                    : totpValidation !== null && totpValidation.ok
+                      ? totpStatusId
+                      : undefined
+                }
                 autoComplete="off"
                 spellCheck={false}
                 disabled={busy || qrBusy}
@@ -2643,7 +2677,9 @@ function EditCredentialModal({
                   aria-label="Remove 2FA key"
                   onClick={() => {
                     setQrError(null);
+                    setTotpServerError(null);
                     setServerError(null);
+                    setTotpExplicitlyModified(true);
                     setTotpSecret("");
                   }}
                   disabled={busy || qrBusy}
@@ -2665,15 +2701,22 @@ function EditCredentialModal({
                 </button>
               )}
             </div>
-            {totpValidation !== null && totpValidation.ok && qrError === null && (
-              <span className={styles.editTotpStatus} role="status">
-                Valid {totpValidation.config.digits}-digit TOTP ({totpValidation.config.period}s
-                {totpValidation.config.issuer ? ` · ${totpValidation.config.issuer}` : ""}
-                {totpValidation.config.accountName
-                  ? ` (${totpValidation.config.accountName})`
-                  : ""}
-                )
-              </span>
+            {totpError !== null ? (
+              <div id={totpErrorId} className={styles.editTotpError} role="alert">
+                {totpError}
+              </div>
+            ) : (
+              totpValidation !== null &&
+              totpValidation.ok && (
+                <span id={totpStatusId} className={styles.editTotpStatus} role="status">
+                  Valid {totpValidation.config.digits}-digit TOTP ({totpValidation.config.period}s
+                  {totpValidation.config.issuer ? ` · ${totpValidation.config.issuer}` : ""}
+                  {totpValidation.config.accountName
+                    ? ` (${totpValidation.config.accountName})`
+                    : ""}
+                  )
+                </span>
+              )
             )}
           </div>
         )}
