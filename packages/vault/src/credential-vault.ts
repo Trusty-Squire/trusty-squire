@@ -217,13 +217,6 @@ function canonicalJson(value: unknown): string {
   return `{${entries.map(([k, v]) => `${JSON.stringify(k)}:${canonicalJson(v)}`).join(",")}}`;
 }
 
-function sameNormalizedHosts(a: readonly string[], b: readonly string[]): boolean {
-  if (a.length !== b.length) return false;
-  const sortedA = [...a].sort();
-  const sortedB = [...b].sort();
-  return sortedA.every((host, index) => host === sortedB[index]);
-}
-
 function stripCaptureCreationDigest(metadata: Record<string, unknown>): Record<string, unknown> {
   if (!(CAPTURE_CREATION_DIGEST_KEY in metadata)) return metadata;
   const clean: Record<string, unknown> = {};
@@ -672,16 +665,12 @@ export class CredentialVault implements VaultClient {
           throw new Error("vault write identity conflicts with credential metadata");
         }
       } else {
+        // Preexisting capture rows created before _capture_creation_digest was
+        // persisted do not retain immutable creation hosts or metadata. Preserve
+        // the legacy identity and field checks so later host edits cannot break
+        // an exact retry.
         if (record.metadata.service !== input.service || record.label !== label) {
           throw new Error("vault write identity conflicts with account/service/label");
-        }
-        if (
-          record.type !== expectedType ||
-          record.env_var_suggestion !== expectedEnvVar ||
-          !sameNormalizedHosts(record.allowed_hosts, expectedAllowedHosts) ||
-          canonicalJson(record.metadata) !== canonicalJson(expectedMetadata)
-        ) {
-          throw new Error("vault write identity conflicts with credential metadata");
         }
       }
       const fields = await this.decryptFields(record);

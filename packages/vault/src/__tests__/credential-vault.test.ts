@@ -842,4 +842,42 @@ describe("capture write identity", () => {
       vault.store({ ...original, label: "sandbox-edited" }),
     ).rejects.toThrow("conflicts with credential metadata");
   });
+
+  it("preserves legacy identity and field replay checks for preexisting rows without a digest", async () => {
+    const { vault, store } = makeVault();
+    const original = storeInput({
+      write_id: "legacy-row-check",
+      service: "Lulu.com",
+      label: "sandbox",
+      observed_hosts: ["api.sandbox.lulu.com"],
+      metadata: { source: "capture" },
+    });
+
+    // Seed a preexisting-format row (lacking _capture_creation_digest) whose
+    // allowed_hosts were later edited to a different host.
+    const created = await vault.store(original);
+    const createdRecord = await store.findActive(created.reference);
+    expect(createdRecord).not.toBeNull();
+    const legacyMetadata = { ...createdRecord!.metadata };
+    delete legacyMetadata._capture_creation_digest;
+    await store.purgeAccount(original.account_id);
+    await store.insert({
+      ...createdRecord!,
+      allowed_hosts: ["api.lulu.com"],
+      metadata: legacyMetadata,
+    });
+
+    // Exact retry of the original capture request still succeeds despite the host edit.
+    const replayed = await vault.store(original);
+    expect(replayed.reference).toBe(created.reference);
+    expect(replayed.allowed_hosts).toEqual(["api.lulu.com"]);
+    expect(replayed.updated).toBe(false);
+
+    // Legacy identity and field checks still reject mismatched service, label, or fields.
+    await expect(vault.store({ ...original, service: "Other" })).rejects.toThrow("conflicts");
+    await expect(vault.store({ ...original, label: "other" })).rejects.toThrow("conflicts");
+    await expect(
+      vault.store({ ...original, fields: { value: "different-secret" } }),
+    ).rejects.toThrow("conflicts");
+  });
 });

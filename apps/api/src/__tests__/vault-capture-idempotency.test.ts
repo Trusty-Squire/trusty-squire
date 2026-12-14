@@ -71,6 +71,31 @@ it("binds capture writes to an authenticated account and refuses conflicting reu
     });
     expect(editedHostReuse.statusCode).toBeGreaterThanOrEqual(400);
 
+    // Preexisting capture rows without _capture_creation_digest fall back to legacy
+    // identity and field checks so a host edit cannot break an exact retry.
+    const legacyRequest = {
+      ...request,
+      payload: { ...request.payload, label: "legacy-row", write_id: "capture-legacy" },
+    };
+    const legacyCreated = await server.inject(legacyRequest);
+    expect(legacyCreated.statusCode).toBe(201);
+    const legacyRecord = await deps.credentialStore.findActive(legacyCreated.json().reference);
+    expect(legacyRecord).not.toBeNull();
+    const legacyMetadata = { ...legacyRecord!.metadata };
+    delete legacyMetadata._capture_creation_digest;
+    const preservedRecord = await deps.credentialStore.findActive(first.json().reference);
+    await deps.credentialStore.purgeAccount(account.id);
+    if (preservedRecord) await deps.credentialStore.insert(preservedRecord);
+    await deps.credentialStore.insert({
+      ...legacyRecord!,
+      allowed_hosts: ["api.edited.example.test"],
+      metadata: legacyMetadata,
+    });
+    const legacyReplay = await server.inject(legacyRequest);
+    expect(legacyReplay.statusCode).toBe(201);
+    expect(legacyReplay.json().reference).toBe(legacyCreated.json().reference);
+    expect(legacyReplay.json().allowed_hosts).toEqual(["api.edited.example.test"]);
+
     const rejected = await server.inject({ ...request, headers: {} });
     expect(rejected.statusCode).toBe(401);
     const current = await deps.credentialStore.findActive(first.json().reference);
