@@ -99,6 +99,7 @@ import {
 } from "./connect-report.js";
 import { installBrokerService } from "./broker-service.js";
 import { PAIRING_TOKEN_TTL_MS } from "../pairing-ttl.js";
+import { PROFILE_ENV_VAR, resolveProfileFromEnv } from "../profile-env.js";
 
 const DEFAULT_API_BASE = process.env.TRUSTY_SQUIRE_API_BASE ?? "https://trusty-squire-api.fly.dev";
 
@@ -330,6 +331,18 @@ function parseArgs(argv: string[]): Argv {
         if (flag === "--json") json = true;
         if (flag === "--help" || flag === "-h") showHelp = true;
         break;
+    }
+  }
+  // TRUSTY_SQUIRE_PROFILE selects the profile when no profile flag was given,
+  // exactly like --profile-name=<name>. Unset, blank or "default" leaves the
+  // default profile.
+  if (parsedCommand === "connect" && profileName === undefined) {
+    try {
+      profileName = resolveProfileFromEnv();
+    } catch {
+      rejectUsage(
+        `Invalid ${PROFILE_ENV_VAR}. Use lowercase letters, digits, underscores or hyphens, starting with a letter or digit (1–48 characters).`,
+      );
     }
   }
   if (seen.has("--new-profile") && profileName === "default") {

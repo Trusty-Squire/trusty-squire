@@ -53,7 +53,8 @@ import type {
 } from "./bot/driver/squirewright/captcha-tier1.js";
 import { composeOperatorSignals } from "./bot/request-cancellation.js";
 import type { CallerCaptureSink, VaultProviderId } from "./bot/vault/types.js";
-import type { SessionGuard } from "./session-guard.js";
+import { createSessionGuard, type SessionGuard } from "./session-guard.js";
+import { resolveProfileFromEnv } from "./profile-env.js";
 
 export const CLIENT_SDK_VERSION = 1 as const;
 
@@ -567,6 +568,30 @@ function defaultGuardForAccount(account?: BrokerAccount): Pick<SessionGuard, "bi
 }
 
 /**
+ * Guard for a session on a named profile (explicit or from
+ * TRUSTY_SQUIRE_PROFILE): it serves only the account bound to that profile and refuses (never returns null) when the
+ * profile, its binding, or that account's session is missing, so the broker is
+ * never reached without the pinned account.
+ */
+function pinnedProfileGuard(profile: string): Pick<SessionGuard, "bind"> {
+  const guard = createSessionGuard({ profile });
+  return {
+    bind: async () => {
+      const session = await guard.bind();
+      if (session?.agent_session_token === undefined || session.account_id === undefined) {
+        throw new BrokerRefusal(
+          "account_session_missing",
+          `Profile "${profile}" is bound to account ${guard.boundAccountId() ?? "(unknown)"}, ` +
+            `but that account has no session on this machine. Run ` +
+            `\`npx @trusty-squire/mcp connect --profile-name=${profile}\`. Refusing to fall back to the default account.`,
+        );
+      }
+      return session;
+    },
+  };
+}
+
+/**
  * Open a hardened Squire v2 SDK session over `rpcV1`.
  *
  * Negotiates `clientSdkV1` capability before opening the session and fails fast
@@ -591,12 +616,36 @@ export async function openSession(options: OpenClientSessionOptions): Promise<Sq
     }
   }
 
+  // An explicit profile, ephemeral context, guard or account wins over
+  // TRUSTY_SQUIRE_PROFILE. "default" (or unset) keeps the default profile.
+  const envProfile =
+    options.profile === undefined && options.ephemeral !== true
+      ? resolveProfileFromEnv()
+      : undefined;
+  const profile = options.profile ?? envProfile;
+  let guard: Pick<SessionGuard, "bind"> | undefined = options.guard;
+  // An injected transport owns account selection, so an explicit profile is
+  // only bound here when openSession builds the transport itself. A profile
+  // pinned by TRUSTY_SQUIRE_PROFILE is checked with any transport, so a pinned
+  // process never runs with a missing or unbound profile.
+  if (
+    guard === undefined &&
+    options.account === undefined &&
+    profile !== undefined &&
+    profile !== "default" &&
+    (options.transport === undefined || envProfile !== undefined)
+  ) {
+    guard = pinnedProfileGuard(profile);
+    // Fail closed before touching the broker.
+    await guard.bind();
+  }
+
   const ownsTransport = options.transport === undefined;
   const transport: OperatorRpcTransport =
     options.transport ??
     new OperatorForwarder(
       options.socketPath ?? resolveBrokerSocket(),
-      options.guard ?? defaultGuardForAccount(options.account),
+      guard ?? defaultGuardForAccount(options.account),
     );
 
   const wireDestination = toWireCaptureDestination(options.captureDestination);
@@ -629,7 +678,7 @@ export async function openSession(options: OpenClientSessionOptions): Promise<Sq
       options.signal,
       options.onNotification,
       {
-        ...(options.profile !== undefined ? { profile: options.profile } : {}),
+        ...(profile !== undefined ? { profile } : {}),
         ...(options.ephemeral === true ? { ephemeral: true } : {}),
         ...(options.ephemeralIdleTtlMs !== undefined
           ? { ephemeralIdleTtlMs: options.ephemeralIdleTtlMs }

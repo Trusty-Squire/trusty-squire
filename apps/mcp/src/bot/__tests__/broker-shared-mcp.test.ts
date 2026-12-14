@@ -13,11 +13,12 @@ import { afterEach, expect, it, vi } from "vitest";
 import { OperatorBroker } from "../broker/operator.js";
 import { listenSharedMcp, sharedMcpSocketPath } from "../broker/mcp-socket.js";
 import { listenBroker } from "../broker/transport.js";
+import { encodeRelayIdentity } from "../broker/mcp-relay-identity.js";
 import { OperatorForwarder } from "../broker/forwarder.js";
 import { buildServer } from "../../server.js";
 import { ApiClient } from "../../api-client.js";
-import type { SessionGuard } from "../../session-guard.js";
-import type { SessionData } from "../../session.js";
+import { createSessionGuard, type SessionGuard } from "../../session-guard.js";
+import { SessionStore, type SessionData } from "../../session.js";
 import type { OpenResult } from "../broker/protocol.js";
 import {
   asDocumentGeneration,
@@ -673,3 +674,310 @@ it("closes the agent's session when a `server` relay process is killed", async (
     expect(operator.authority.inventory().sessions).toBe(0);
   });
 }, 15_000);
+
+it("pins a TRUSTY_SQUIRE_PROFILE relay connection to its profile's guard and browser profile", async () => {
+  const root = await mkdtemp(join(tmpdir(), "ts-profile-relay-"));
+  cleanup.push(async () => await rm(root, { recursive: true, force: true }));
+  const operator = new OperatorBroker({ registryBaseUrl: "http://unused.test" });
+  const closed: string[] = [];
+  mockReplOpen(operator, closed);
+  const guards: Array<{ profile: string | null }> = [];
+  const path = join(root, "mcp.sock");
+  const shared = await listenSharedMcp(operator, path, (options) => {
+    guards.push(options);
+    return {
+      bind: async () =>
+        ({
+          account_id: options.profile ?? "default",
+          agent_session_token: "token",
+          api_base_url: "http://unused.test",
+        }) as SessionData,
+      inspect: async () => ({ problem: null }),
+      boundAccountId: () => options.profile ?? "default",
+    };
+  });
+  cleanup.push(async () => await shared.close());
+  const connect = async (identity: string) => {
+    const socket = createConnection(path);
+    await new Promise<void>((resolve, reject) => {
+      socket.once("connect", resolve);
+      socket.once("error", reject);
+    });
+    const first = new Promise<string>((resolve) => {
+      let buffered = "";
+      const onData = (chunk: Buffer) => {
+        buffered += chunk.toString("utf8");
+        const end = buffered.indexOf("\n");
+        if (end < 0) return;
+        socket.off("data", onData);
+        resolve(buffered.slice(0, end));
+      };
+      socket.on("data", onData);
+    });
+    const peer = new Peer(socket);
+    socket.write(`${identity}\n`);
+    return { peer, first };
+  };
+
+  const pinned = await connect(encodeRelayIdentity({ agentId: "grunt", profile: "testing" }));
+  expect(JSON.parse(await pinned.first)).toEqual({
+    jsonrpc: "2.0",
+    method: "notifications/trusty-squire/relay_profile",
+    params: { profile: "testing" },
+  });
+  await pinned.peer.ready();
+  // A legacy identity is any plain line, even one that looks like JSON.
+  const legacyIdentity = JSON.stringify({ agentId: "x", profile: "testing" });
+  const plain = await connect(legacyIdentity);
+  await plain.peer.ready();
+  expect(guards).toEqual([{ profile: "testing" }, { profile: null }]);
+  const withAccount = await connect(
+    encodeRelayIdentity({ agentId: "grunt", profile: "testing", accountId: "acct_override" }),
+  );
+  await withAccount.first;
+  await withAccount.peer.ready();
+  expect(guards[2]).toEqual({ profile: "testing", accountId: "acct_override" });
+  withAccount.peer.close();
+
+  const open = vi.mocked(operator.open);
+  await pinned.peer.tool("repl", { url: "https://example.test/a", code: "return 1;" });
+  expect(open.mock.calls.at(-1)?.[1]).toMatchObject({
+    profile: "testing",
+    account: { accountId: "testing" },
+  });
+  await pinned.peer.tool("repl", { url: "https://example.test/c", ephemeral: true, code: "return 1;" });
+  expect(open.mock.calls.at(-1)?.[1]).not.toHaveProperty("profile");
+  await plain.peer.tool("repl", { url: "https://example.test/b", code: "return 1;" });
+  expect(open.mock.calls.at(-1)?.[1]).not.toHaveProperty("profile");
+  expect(open.mock.calls.at(-1)?.[1]).toMatchObject({ account: { accountId: "default" } });
+  expect(open.mock.calls.at(-1)?.[0]).toMatchObject({ agentId: legacyIdentity });
+  pinned.peer.close();
+  plain.peer.close();
+});
+
+it("a TRUSTY_SQUIRE_PROFILE relay refuses a broker that does not acknowledge the profile", async () => {
+  const root = await mkdtemp(join(tmpdir(), "ts-profile-relay-old-"));
+  cleanup.push(async () => await rm(root, { recursive: true, force: true }));
+  const path = join(root, ".trusty-squire", "mcp.sock");
+  await mkdir(join(root, ".trusty-squire"), { recursive: true, mode: 0o700 });
+  // An older broker: reads the identity line and never answers it.
+  const identities: string[] = [];
+  const old = createNetServer((socket) => {
+    socket.on("data", (chunk: Buffer) => identities.push(chunk.toString("utf8")));
+    socket.on("error", () => undefined);
+  });
+  await new Promise<void>((resolve) => old.listen(path, resolve));
+  cleanup.push(async () => await new Promise<void>((resolve) => old.close(() => resolve())));
+  const bin = fileURLToPath(new URL("../../bin.ts", import.meta.url));
+  const relay = spawn(process.execPath, ["--import", "tsx", bin, "relay"], {
+    cwd: process.cwd(),
+    env: {
+      ...process.env,
+      HOME: root,
+      TRUSTY_SQUIRE_PROFILE_DIR: join(root, ".trusty-squire", "chrome-profile"),
+      TRUSTY_SQUIRE_AGENT_IDENTITY: "grunt",
+      TRUSTY_SQUIRE_PROFILE: "testing",
+    },
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+  cleanup.push(async () => {
+    relay.kill();
+  });
+  let stdout = "";
+  let stderr = "";
+  relay.stdout.on("data", (chunk: Buffer) => (stdout += chunk.toString("utf8")));
+  relay.stderr.on("data", (chunk: Buffer) => (stderr += chunk.toString("utf8")));
+  const exited = new Promise<number | null>((resolve) => relay.once("exit", resolve));
+  relay.stdin.write(
+    JSON.stringify({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "initialize",
+      params: {
+        protocolVersion: "2025-03-26",
+        capabilities: {},
+        clientInfo: { name: "fixture", version: "1" },
+      },
+    }) + "\n",
+  );
+  expect(await exited).not.toBe(0);
+  expect(stderr).toContain("did not acknowledge TRUSTY_SQUIRE_PROFILE=testing");
+  // Only the identity reached the old broker; the MCP traffic never did.
+  expect(identities.join("")).toBe(
+    `${encodeRelayIdentity({ agentId: "grunt", profile: "testing" })}\n`,
+  );
+  expect(JSON.parse(stdout.trim().split("\n")[0]!)).toMatchObject({
+    id: 1,
+    error: { message: expect.stringContaining("TRUSTY_SQUIRE_PROFILE") },
+  });
+}, 20_000);
+
+it("a TRUSTY_SQUIRE_PROFILE relay forwards MCP traffic once the broker acknowledges the profile", async () => {
+  const root = await mkdtemp(join(tmpdir(), "ts-profile-relay-ack-"));
+  cleanup.push(async () => await rm(root, { recursive: true, force: true }));
+  const operator = new OperatorBroker({ registryBaseUrl: "http://unused.test" });
+  const path = join(root, ".trusty-squire", "mcp.sock");
+  const guards: Array<{ profile: string | null }> = [];
+  const listener = await listenSharedMcp(operator, path, (options) => {
+    guards.push(options);
+    return {
+      bind: async () => null,
+      inspect: async () => ({ problem: null }),
+      boundAccountId: () => null,
+    };
+  });
+  cleanup.push(async () => await listener.close());
+  const bin = fileURLToPath(new URL("../../bin.ts", import.meta.url));
+  const relay = spawn(process.execPath, ["--import", "tsx", bin, "relay"], {
+    cwd: process.cwd(),
+    env: {
+      ...process.env,
+      HOME: root,
+      TRUSTY_SQUIRE_PROFILE_DIR: join(root, ".trusty-squire", "chrome-profile"),
+      TRUSTY_SQUIRE_AGENT_IDENTITY: "grunt",
+      TRUSTY_SQUIRE_PROFILE: "testing",
+    },
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+  cleanup.push(async () => {
+    relay.kill();
+  });
+  let output = "";
+  const initialized = new Promise<Record<string, unknown>>((resolve, reject) => {
+    const deadline = setTimeout(() => reject(new Error("relay did not answer initialize")), 5_000);
+    relay.stdout.on("data", (chunk: Buffer) => {
+      output += chunk.toString("utf8");
+      const end = output.indexOf("\n");
+      if (end < 0) return;
+      clearTimeout(deadline);
+      resolve(JSON.parse(output.slice(0, end)));
+    });
+    relay.once("exit", (code) => reject(new Error(`relay exited ${code}`)));
+  });
+  relay.stdin.write(
+    JSON.stringify({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "initialize",
+      params: {
+        protocolVersion: "2025-03-26",
+        capabilities: {},
+        clientInfo: { name: "fixture", version: "1" },
+      },
+    }) + "\n",
+  );
+  // The acknowledgement is consumed by the relay; the agent sees only MCP.
+  expect(await initialized).toMatchObject({ id: 1, result: expect.anything() });
+  expect(guards).toEqual([{ profile: "testing" }]);
+  relay.stdin.end();
+  await new Promise<void>((resolve) => relay.once("exit", () => resolve()));
+});
+
+it("a relay's TRUSTY_SQUIRE_ACCOUNT_ID wins over its TRUSTY_SQUIRE_PROFILE on a running broker", async () => {
+  const root = await mkdtemp(join(tmpdir(), "ts-profile-relay-account-"));
+  cleanup.push(async () => await rm(root, { recursive: true, force: true }));
+  const apiServer: HttpServer = createServer((_request, response) => {
+    response.writeHead(200, { "content-type": "application/json" });
+    response.end(JSON.stringify({ credentials: [] }));
+  });
+  await new Promise<void>((resolve) => apiServer.listen(0, "127.0.0.1", resolve));
+  cleanup.push(async () => await new Promise<void>((resolve) => apiServer.close(() => resolve())));
+  const address = apiServer.address();
+  if (address === null || typeof address === "string") throw new Error("no API port");
+  const sessionFile = join(root, "session.json");
+  const store = new SessionStore(sessionFile);
+  await store.write({
+    account_id: "acct_override",
+    agent_session_token: "token",
+    api_base_url: `http://127.0.0.1:${address.port}`,
+    saved_at: new Date().toISOString(),
+  });
+  // The broker's own current account is a different one.
+  await store.write({
+    account_id: "acct_broker",
+    agent_session_token: "token2",
+    api_base_url: `http://127.0.0.1:${address.port}`,
+    saved_at: new Date().toISOString(),
+  });
+  const operator = new OperatorBroker({ registryBaseUrl: "http://unused.test" });
+  const path = join(root, ".trusty-squire", "mcp.sock");
+  const bound: Array<string | null> = [];
+  const listener = await listenSharedMcp(operator, path, (options) => {
+    const guard = createSessionGuard({
+      ...options,
+      openStorage: async () => new SessionStore(sessionFile),
+      profilesRootDir: join(root, "profiles"),
+    });
+    return {
+      ...guard,
+      bind: async () => {
+        const session = await guard.bind();
+        bound.push(guard.boundAccountId());
+        return session;
+      },
+    };
+  });
+  cleanup.push(async () => await listener.close());
+  const bin = fileURLToPath(new URL("../../bin.ts", import.meta.url));
+  const relay = spawn(process.execPath, ["--import", "tsx", bin, "relay"], {
+    cwd: process.cwd(),
+    env: {
+      ...process.env,
+      HOME: root,
+      TRUSTY_SQUIRE_PROFILE_DIR: join(root, ".trusty-squire", "chrome-profile"),
+      TRUSTY_SQUIRE_AGENT_IDENTITY: "grunt",
+      TRUSTY_SQUIRE_PROFILE: "missing",
+      TRUSTY_SQUIRE_ACCOUNT_ID: "acct_override",
+    },
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+  cleanup.push(async () => {
+    relay.kill();
+  });
+  let output = "";
+  const responses = new Map<number, Record<string, unknown>>();
+  const waitFor = (id: number) =>
+    new Promise<Record<string, unknown>>((resolve, reject) => {
+      const deadline = setTimeout(() => reject(new Error(`no response ${id}`)), 8_000);
+      const check = () => {
+        const frame = responses.get(id);
+        if (frame) {
+          clearTimeout(deadline);
+          resolve(frame);
+        } else setTimeout(check, 20);
+      };
+      check();
+    });
+  relay.stdout.on("data", (chunk: Buffer) => {
+    output += chunk.toString("utf8");
+    for (;;) {
+      const end = output.indexOf("\n");
+      if (end < 0) break;
+      const frame = JSON.parse(output.slice(0, end)) as Record<string, unknown>;
+      output = output.slice(end + 1);
+      if (typeof frame.id === "number") responses.set(frame.id, frame);
+    }
+  });
+  const send = (frame: Record<string, unknown>) =>
+    relay.stdin.write(JSON.stringify({ jsonrpc: "2.0", ...frame }) + "\n");
+  send({
+    id: 1,
+    method: "initialize",
+    params: {
+      protocolVersion: "2025-03-26",
+      capabilities: {},
+      clientInfo: { name: "fixture", version: "1" },
+    },
+  });
+  await waitFor(1);
+  send({ method: "notifications/initialized" });
+  send({ id: 2, method: "tools/call", params: { name: "list_credentials", arguments: {} } });
+  const result = (await waitFor(2)).result as { content: Array<{ text: string }> };
+  const payload = JSON.parse(result.content[0]!.text) as { error?: { code: string } };
+  expect(payload.error?.code).not.toBe("profile_unbound");
+  expect(payload.error).toBeUndefined();
+  expect(bound).toContain("acct_override");
+  expect(bound).not.toContain("acct_broker");
+  relay.stdin.end();
+  await new Promise<void>((resolve) => relay.once("exit", () => resolve()));
+}, 20_000);

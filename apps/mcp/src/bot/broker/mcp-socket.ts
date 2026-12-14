@@ -7,10 +7,11 @@ import { ApiClient } from "../../api-client.js";
 import { ApprovalDecisionClaims } from "../../approval-decided-notifier.js";
 import { buildServer, createServerCallAdmission, runBoundedServerCleanup } from "../../server.js";
 import { shutdownDeadlineMs } from "../../server.js";
-import { createSessionGuard } from "../../session-guard.js";
+import { createSessionGuard, type SessionGuard } from "../../session-guard.js";
 import type { OperatorBroker } from "./operator.js";
 import { InProcessOperatorPrincipal } from "./mcp-principal.js";
 import { sharedMcpSocketPath } from "./mcp-socket-path.js";
+import { decodeRelayIdentity, relayProfileAck } from "./mcp-relay-identity.js";
 
 export { sharedMcpSocketPath } from "./mcp-socket-path.js";
 
@@ -57,7 +58,10 @@ async function bind(server: NetServer, path: string): Promise<void> {
 export async function listenSharedMcp(
   operator: OperatorBroker,
   path = sharedMcpSocketPath(),
-  makeGuard = createSessionGuard,
+  makeGuard: (options: {
+    profile: string | null;
+    accountId?: string | undefined;
+  }) => SessionGuard = createSessionGuard,
 ): Promise<{ close(): Promise<void> }> {
   const parent = dirname(path);
   await mkdir(parent, { recursive: true, mode: 0o700 });
@@ -90,7 +94,9 @@ export async function listenSharedMcp(
       if (end < 0) return;
       socket.pause();
       socket.off("data", readIdentity);
-      const agentId = prefix.subarray(0, end).toString("utf8").trim();
+      const identity = decodeRelayIdentity(prefix.subarray(0, end).toString("utf8").trim());
+      const agentId = identity?.agentId.trim() ?? "";
+      const profile = identity?.profile;
       const rest = prefix.subarray(end + 1);
       prefix = Buffer.alloc(0);
       if (agentId.length === 0 || agentId.length > 128 || agentId.includes("\r")) {
@@ -99,14 +105,24 @@ export async function listenSharedMcp(
       }
       if (rest.length) socket.unshift(rest);
       void (async () => {
-        const guard = makeGuard();
+        // A relay pinned by TRUSTY_SQUIRE_PROFILE serves only that profile's
+        // account; a bad or unbound profile is reported on every tool call by
+        // the guard rather than falling back to the broker's own account.
+        // The relay's own TRUSTY_SQUIRE_ACCOUNT_ID wins over the profile; the
+        // broker's env account never applies to a pinned connection.
+        const guard = makeGuard(
+          profile === undefined ? { profile: null } : { profile, accountId: identity?.accountId },
+        );
+        if (profile !== undefined) socket.write(`${relayProfileAck(profile)}\n`);
         const owner = new InProcessOperatorPrincipal(
           { agentId, clientId: randomUUID() },
           operator,
           guard,
+          profile,
         );
         const loadApi = async () => {
-          const session = await guard.bind();
+          const session =
+            profile !== undefined ? await guard.bind().catch(() => null) : await guard.bind();
           return session?.agent_session_token
             ? new ApiClient({
                 apiBaseUrl: session.api_base_url,

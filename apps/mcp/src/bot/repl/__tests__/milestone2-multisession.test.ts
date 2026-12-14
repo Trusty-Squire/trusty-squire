@@ -2491,9 +2491,14 @@ describe("Milestone 2: CLI flag parsing for --profile and --ephemeral", () => {
     expect(JSON.parse(out2.read()).error.code).toBe("invalid_profile");
   });
 
-  it.each(["exec", "repl"])(
-    "uses the selected profile account for %s even when another account is current",
-    async (command) => {
+  it.each([
+    ["exec", "flag"],
+    ["repl", "flag"],
+    ["exec", "env"],
+    ["repl", "env"],
+  ] as const)(
+    "uses the selected profile account for %s (%s) even when another account is current",
+    async (command, source) => {
       const dir = resolveNamedProfileDir("office");
       mkdirSync(dir, { recursive: true });
       writeFileSync(
@@ -2521,8 +2526,16 @@ describe("Milestone 2: CLI flag parsing for --profile and --ephemeral", () => {
       });
       try {
         await runReplCli(
-          [command, "--socket", sock, "--profile", "office", "-e", "return 1", "--json"],
-          { stdout: captureStream().stream, stderr: captureStream().stream, env: {}, isTTY: false },
+          source === "flag"
+            ? [command, "--socket", sock, "--profile", "office", "-e", "return 1", "--json"]
+            : [command, "--socket", sock, "-e", "return 1", "--json"],
+          {
+            stdout: captureStream().stream,
+            stderr: captureStream().stream,
+            // The env names a different profile: an explicit --profile wins.
+            env: { TRUSTY_SQUIRE_PROFILE: source === "flag" ? "unbound" : "office" },
+            isTTY: false,
+          },
         );
         expect(opened).toHaveBeenCalledWith(
           expect.objectContaining({
@@ -2530,6 +2543,99 @@ describe("Milestone 2: CLI flag parsing for --profile and --ephemeral", () => {
             account: expect.objectContaining({ accountId: "office" }),
           }),
         );
+      } finally {
+        await listener.close();
+      }
+    },
+  );
+
+  it.each([
+    ["exec", ["--profile", "work"]],
+    ["repl", ["--profile", "work"]],
+    ["exec", ["--ephemeral"]],
+    ["repl", ["--ephemeral"]],
+  ] as const)(
+    "does not use the TRUSTY_SQUIRE_PROFILE account for %s %j",
+    async (command, flags) => {
+      const dir = resolveNamedProfileDir("office");
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(
+        brokerAccountBindingPath(dir),
+        JSON.stringify({ version: 1, accountId: "office" }),
+      );
+      const storage = await openSessionStorage();
+      // "home" is written last, so it is the current account.
+      for (const id of ["office", "home"]) {
+        await storage.write({
+          account_id: id,
+          api_base_url: "https://api.invalid",
+          saved_at: new Date().toISOString(),
+          agent_session_token: "test-" + id,
+        });
+      }
+      const sock = join(mkdtempSync(join(tmpdir(), "ts-account-")), "broker.sock");
+      const opened = vi.fn();
+      const listener = await listenBroker(sock, {
+        connected: () => ({ capabilities: BROKER_CAPABILITIES }),
+        call: async (_principal, method, params) => {
+          if (method === "open") opened(params);
+          throw new BrokerRefusal("stop", "fixture");
+        },
+        disconnect: async () => undefined,
+      });
+      try {
+        await runReplCli([command, "--socket", sock, ...flags, "-e", "return 1", "--json"], {
+          stdout: captureStream().stream,
+          stderr: captureStream().stream,
+          env: { TRUSTY_SQUIRE_PROFILE: "office" },
+          isTTY: false,
+        });
+        expect(opened).toHaveBeenCalledTimes(1);
+        expect(opened.mock.calls[0]![0]).toMatchObject({
+          account: expect.objectContaining({ accountId: "home" }),
+        });
+        expect(opened.mock.calls[0]![0].profile).not.toBe("office");
+      } finally {
+        await listener.close();
+      }
+    },
+  );
+
+  it.each([
+    ["exec", "unbound", "profile_unbound"],
+    ["repl", "unbound", "profile_unbound"],
+    ["exec", "../escape", "invalid_profile"],
+  ] as const)(
+    "refuses %s with TRUSTY_SQUIRE_PROFILE=%s instead of using the current account",
+    async (command, profile, code) => {
+      const storage = await openSessionStorage();
+      await storage.write({
+        account_id: "home",
+        api_base_url: "https://api.invalid",
+        saved_at: new Date().toISOString(),
+        agent_session_token: "test-home",
+      });
+      const sock = join(mkdtempSync(join(tmpdir(), "ts-account-")), "broker.sock");
+      const called = vi.fn();
+      const listener = await listenBroker(sock, {
+        connected: () => ({ capabilities: BROKER_CAPABILITIES }),
+        call: async (_principal, method) => {
+          called(method);
+          throw new BrokerRefusal("stop", "fixture");
+        },
+        disconnect: async () => undefined,
+      });
+      try {
+        const out = captureStream();
+        const exit = await runReplCli([command, "--socket", sock, "-e", "return 1", "--json"], {
+          stdout: out.stream,
+          stderr: captureStream().stream,
+          env: { TRUSTY_SQUIRE_PROFILE: profile },
+          isTTY: false,
+        });
+        expect(exit).not.toBe(0);
+        expect(JSON.parse(out.read()).error.code).toBe(code);
+        expect(called).not.toHaveBeenCalled();
       } finally {
         await listener.close();
       }
