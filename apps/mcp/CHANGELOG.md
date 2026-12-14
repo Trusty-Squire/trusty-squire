@@ -1,5 +1,12 @@
 # Changelog — @trusty-squire/mcp
 
+## 1.4.1-rc.11 (2026-12-14)
+
+- The main browser profile is the default: the name `default`, a blank name, and no name all resolve to it and its bound account; a sign-in on another profile never re-binds unnamed callers; creating a profile named `default` is refused, and a legacy `profiles/default` is migrated aside (#1320).
+- Remove legacy v1 skill registry routes and stores (#1321).
+- Fix MCP real-browser failures for live-share and popup lineage (#1319).
+- Raise broker service lifecycle timeouts above the 30 s shutdown budget (#1318).
+
 ## 1.4.1-rc.10 (2026-12-14)
 
 - Coalesce mobile live-share touch moves, add tap slop to prevent phantom slow-scrolling and missed button taps, remove the overlay paste bar, and paste directly from the clipboard into the active remote input (#1314).
