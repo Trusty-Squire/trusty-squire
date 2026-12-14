@@ -1082,6 +1082,59 @@ describe("single-ceremony edit_token and unified PATCH /v1/vault/credentials/:id
     expect(await deps.vaultAuditStore.list(accountId)).toHaveLength(0);
   });
 
+  it("rejects a queued Create after account deletion so neither credentials nor Activity are repopulated", async () => {
+    const origPurge = deps.vault.purgeAccount.bind(deps.vault);
+    let purgeEntered!: () => void;
+    let releasePurge!: () => void;
+    const purgeReady = new Promise<void>((resolve) => {
+      purgeEntered = resolve;
+    });
+    const purgeGate = new Promise<void>((resolve) => {
+      releasePurge = resolve;
+    });
+
+    const purgeSpy = vi.spyOn(deps.vault, "purgeAccount").mockImplementationOnce(async (acctId) => {
+      purgeEntered();
+      await purgeGate;
+      return await origPurge(acctId);
+    });
+
+    // 1. Start account deletion and pause right before purging the Vault.
+    const deletePromise = server.inject({
+      method: "DELETE",
+      url: "/v1/vault/account",
+      headers: { cookie, "content-type": "application/json" },
+      payload: { confirm: true },
+    });
+    await purgeReady;
+
+    // 2. Submit a credential Create while deletion holds the account lock.
+    const createPromise = server.inject({
+      method: "POST",
+      url: "/v1/vault/credentials/manual",
+      headers: { cookie, "content-type": "application/json" },
+      payload: {
+        service: "lulu.com",
+        label: "after-delete",
+        fields: { password: "should-not-persist" },
+        observed_hosts: ["lulu.com"],
+      },
+    });
+    await new Promise((resolve) => setTimeout(resolve, 25));
+
+    // 3. Resume account deletion and await both requests.
+    releasePurge();
+    const [deleteRes, createRes] = await Promise.all([deletePromise, createPromise]);
+    purgeSpy.mockRestore();
+
+    expect(deleteRes.statusCode).toBe(200);
+    expect(createRes.statusCode).toBe(401);
+
+    // 4. The deleted account MUST remain empty in both CredentialStore and Activity.
+    expect(await deps.credentialStore.listByAccountIncludingDeleted(accountId)).toHaveLength(0);
+    expect(await deps.vaultAuditStore.list(accountId)).toHaveLength(0);
+  });
+
   it("preserves untouched existing field names with surrounding whitespace during unified Edit", async () => {
     const cred = await createCred(cookie, {
       service: "LegacySvc",

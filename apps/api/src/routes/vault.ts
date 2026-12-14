@@ -313,6 +313,42 @@ function normaliseLoginHosts(rawHosts: string[] | undefined): string[] | undefin
   return normalizeCredentialHosts(rawHosts, "login");
 }
 
+class StaleAuthSessionError extends Error {
+  constructor() {
+    super("unauthorized");
+  }
+}
+
+async function isAuthStillActive(
+  deps: ApiDeps,
+  auth: NonNullable<FastifyRequest["auth"]>,
+): Promise<boolean> {
+  const now = deps.now?.() ?? new Date();
+  const account = await deps.accountStore.findAccountById(auth.account_id);
+  if (account === null) return false;
+  if (auth.kind === "web") {
+    const active = await deps.sessionStore.findActive(auth.jwt_id, now);
+    return active !== null && active.account_id === auth.account_id;
+  }
+  const sessions = await deps.agentSessionStore.listByAccount(auth.account_id);
+  return sessions.some(
+    (s) => s.id === auth.agent_session_id && s.revoked_at === null && s.expires_at > now,
+  );
+}
+
+async function withLockedActiveAuth<T>(
+  deps: ApiDeps,
+  auth: NonNullable<FastifyRequest["auth"]>,
+  fn: () => Promise<T>,
+): Promise<T> {
+  return await withInMemoryCredentialLock(deps.credentialStore, auth.account_id, async () => {
+    if (!(await isAuthStillActive(deps, auth))) {
+      throw new StaleAuthSessionError();
+    }
+    return await fn();
+  });
+}
+
 export const registerVaultRoute: FastifyPluginAsync<{
   deps: ApiDeps;
   requireWeb: (req: FastifyRequest, reply: FastifyReply) => Promise<void>;
@@ -505,13 +541,15 @@ export const registerVaultRoute: FastifyPluginAsync<{
       // preserve exact pre-existing field names without trimming or 120-char rejection.
       if (!hasMetadataInput && data.edit_token === undefined) {
         try {
-          const result = await withInMemoryCredentialLock(
-            opts.deps.credentialStore,
-            auth.account_id,
-            () => opts.deps.vault.replaceFields(target.reference, auth.account_id, fieldsFrom(data)),
+          const result = await withLockedActiveAuth(opts.deps, auth, () =>
+            opts.deps.vault.replaceFields(target.reference, auth.account_id, fieldsFrom(data)),
           );
           return reply.code(200).send(result);
         } catch (err) {
+          if (err instanceof StaleAuthSessionError) {
+            reply.code(401).send({ error: "unauthorized" });
+            return;
+          }
           if (err instanceof CredentialNotFoundError) {
             reply.code(404).send({ error: "credential_not_found" });
             return;
@@ -726,10 +764,7 @@ export const registerVaultRoute: FastifyPluginAsync<{
           }
           notifyVaultAuditAfterCommit(opts.deps.vaultAuditStore, auditEvent);
         } else {
-          const committed = await withInMemoryCredentialLock(
-            opts.deps.credentialStore,
-            auth.account_id,
-            async () => {
+          const committed = await withLockedActiveAuth(opts.deps, auth, async () => {
             const current = await opts.deps.credentialStore.findActive(target.reference);
             if (current === null) {
               throw new CredentialNotFoundError(target.reference);
@@ -875,6 +910,10 @@ export const registerVaultRoute: FastifyPluginAsync<{
             .catch(() => undefined);
         }
         opts.deps.credentialEditTokens.abortCommit(editTokenPayload.tokenId);
+        if (err instanceof StaleAuthSessionError) {
+          reply.code(401).send({ error: "unauthorized" });
+          return;
+        }
         if (err instanceof CredentialNotFoundError) {
           reply.code(404).send({ error: "credential_not_found" });
           return;
@@ -899,10 +938,18 @@ export const registerVaultRoute: FastifyPluginAsync<{
         reply.code(404).send({ error: "credential_not_found" });
         return;
       }
-      await withInMemoryCredentialLock(opts.deps.credentialStore, auth.account_id, () =>
-        opts.deps.vault.delete(target.reference, auth.account_id),
-      );
-      return reply.code(204).send();
+      try {
+        await withLockedActiveAuth(opts.deps, auth, () =>
+          opts.deps.vault.delete(target.reference, auth.account_id),
+        );
+        return reply.code(204).send();
+      } catch (err) {
+        if (err instanceof StaleAuthSessionError) {
+          reply.code(401).send({ error: "unauthorized" });
+          return;
+        }
+        throw err;
+      }
     },
   );
 
@@ -962,22 +1009,36 @@ export const registerVaultRoute: FastifyPluginAsync<{
       });
       return;
     }
-    const { purged, machine_tokens_deleted } = await withInMemoryCredentialLock(
-      opts.deps.credentialStore,
-      auth.account_id,
-      async () => {
+    let purged;
+    let machine_tokens_deleted;
+    try {
+      const deleted = await withLockedActiveAuth(opts.deps, auth, async () => {
         const purgedResult = await opts.deps.vault.purgeAccount(auth.account_id);
         const machineTokensDeleted = await opts.deps.machineTokenStore.deleteByAccount(
           auth.account_id,
         );
-        // Revoke the acting session explicitly so the kill is immediate in any
-        // store; deleting the account row then cascade-removes all remaining
-        // web/agent sessions (FK onDelete: Cascade) in Postgres.
+        // Revoke active web and agent sessions explicitly so the kill is
+        // immediate in any store; deleting the account row then cascade-removes
+        // all remaining sessions (FK onDelete: Cascade) in Postgres.
         await opts.deps.sessionStore.revoke(auth.jwt_id, "account_deleted");
+        const agentSessions = await opts.deps.agentSessionStore.listByAccount(auth.account_id);
+        for (const session of agentSessions) {
+          if (session.revoked_at === null) {
+            await opts.deps.agentSessionStore.revoke(session.id, "account_deleted");
+          }
+        }
         await opts.deps.accountStore.deleteAccount(auth.account_id);
         return { purged: purgedResult, machine_tokens_deleted: machineTokensDeleted };
-      },
-    );
+      });
+      purged = deleted.purged;
+      machine_tokens_deleted = deleted.machine_tokens_deleted;
+    } catch (err) {
+      if (err instanceof StaleAuthSessionError) {
+        reply.code(401).send({ error: "unauthorized" });
+        return;
+      }
+      throw err;
+    }
     clearSessionCookie(reply);
     return reply.code(200).send({ ...purged, machine_tokens_deleted, account_deleted: true });
   });
@@ -1027,11 +1088,15 @@ export const registerVaultRoute: FastifyPluginAsync<{
         return;
       }
       try {
-        await withInMemoryCredentialLock(opts.deps.credentialStore, auth.account_id, () =>
+        await withLockedActiveAuth(opts.deps, auth, () =>
           opts.deps.vault.restore(target.reference, auth.account_id),
         );
         return reply.code(200).send({ id: target.id, restored: true });
       } catch (err) {
+        if (err instanceof StaleAuthSessionError) {
+          reply.code(401).send({ error: "unauthorized" });
+          return;
+        }
         if (err instanceof RestoreConflictError) {
           reply.code(409).send({ error: "restore_conflict", message: err.message });
           return;
@@ -1069,19 +1134,20 @@ export const registerVaultRoute: FastifyPluginAsync<{
         return;
       }
       try {
-        const result = await withInMemoryCredentialLock(
-          opts.deps.credentialStore,
-          auth.account_id,
-          () =>
-            opts.deps.vault.addField(
-              target.reference,
-              auth.account_id,
-              parsed.data.name,
-              parsed.data.value,
-            ),
+        const result = await withLockedActiveAuth(opts.deps, auth, () =>
+          opts.deps.vault.addField(
+            target.reference,
+            auth.account_id,
+            parsed.data.name,
+            parsed.data.value,
+          ),
         );
         return reply.code(200).send(result);
       } catch (err) {
+        if (err instanceof StaleAuthSessionError) {
+          reply.code(401).send({ error: "unauthorized" });
+          return;
+        }
         if (err instanceof FieldExistsError) {
           reply.code(409).send({ error: "field_exists", field: err.field });
           return;
@@ -1133,25 +1199,22 @@ export const registerVaultRoute: FastifyPluginAsync<{
         // Commit the TOTP secret and initial Vouchflow policy atomically in one
         // compare-and-swap write so a concurrent password rotation is preserved
         // and seed + policy can never drift apart.
-        const result = await withInMemoryCredentialLock(
-          opts.deps.credentialStore,
-          auth.account_id,
-          () =>
-            opts.deps.vault.setField(
-              target.reference,
-              auth.account_id,
-              "totp_secret",
-              validated.normalized,
-              {
-                updateMetadata: (currentMetadata, { hadTotpBefore }) => {
-                  if (hadTotpBefore) return undefined;
-                  return {
-                    ...currentMetadata,
-                    require_vouchflow_for_2fa: parsed.data.require_vouchflow_for_2fa ?? true,
-                  };
-                },
+        const result = await withLockedActiveAuth(opts.deps, auth, () =>
+          opts.deps.vault.setField(
+            target.reference,
+            auth.account_id,
+            "totp_secret",
+            validated.normalized,
+            {
+              updateMetadata: (currentMetadata, { hadTotpBefore }) => {
+                if (hadTotpBefore) return undefined;
+                return {
+                  ...currentMetadata,
+                  require_vouchflow_for_2fa: parsed.data.require_vouchflow_for_2fa ?? true,
+                };
               },
-            ),
+            },
+          ),
         );
         const requireVouchflowFor2fa =
           typeof result.metadata.require_vouchflow_for_2fa === "boolean"
@@ -1164,6 +1227,10 @@ export const registerVaultRoute: FastifyPluginAsync<{
           require_vouchflow_for_2fa: requireVouchflowFor2fa,
         });
       } catch (err) {
+        if (err instanceof StaleAuthSessionError) {
+          reply.code(401).send({ error: "unauthorized" });
+          return;
+        }
         if (err instanceof CredentialNotFoundError) {
           reply.code(404).send({ error: "credential_not_found" });
           return;
@@ -1197,10 +1264,8 @@ export const registerVaultRoute: FastifyPluginAsync<{
         return;
       }
       try {
-        const result = await withInMemoryCredentialLock(
-          opts.deps.credentialStore,
-          auth.account_id,
-          () => opts.deps.vault.removeFields(target.reference, auth.account_id, TOTP_FIELD_NAMES),
+        const result = await withLockedActiveAuth(opts.deps, auth, () =>
+          opts.deps.vault.removeFields(target.reference, auth.account_id, TOTP_FIELD_NAMES),
         );
         return reply.code(200).send({
           field_names: result.field_names,
@@ -1208,6 +1273,10 @@ export const registerVaultRoute: FastifyPluginAsync<{
           has_totp: hasTotpField(result.field_names),
         });
       } catch (err) {
+        if (err instanceof StaleAuthSessionError) {
+          reply.code(401).send({ error: "unauthorized" });
+          return;
+        }
         if (err instanceof CredentialNotFoundError) {
           reply.code(404).send({ error: "credential_not_found" });
           return;
@@ -1279,7 +1348,7 @@ async function storeCreate(
         : undefined;
   let entry;
   try {
-    entry = await withInMemoryCredentialLock(opts.deps.credentialStore, accountId, () =>
+    entry = await withLockedActiveAuth(opts.deps, req.auth!, () =>
       opts.deps.vault.store({
         account_id: accountId,
         subscription_id: ulid(),
@@ -1305,6 +1374,10 @@ async function storeCreate(
       }),
     );
   } catch (err) {
+    if (err instanceof StaleAuthSessionError) {
+      reply.code(401).send({ error: "unauthorized" });
+      return;
+    }
     if (err instanceof CredentialAlreadyExistsError) {
       reply.code(409).send({
         error: "credential_already_exists",
