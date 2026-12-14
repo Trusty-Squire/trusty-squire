@@ -60,6 +60,10 @@ import { ensureBetterSqlite3NativeBinding } from "../bot/sqlite-native.js";
 /** The single canonical OS service name for this user's broker. */
 export const CANONICAL_BROKER_SERVICE_NAME = "trusty-squire-broker";
 const CANONICAL_LAUNCHD_LABEL = `ai.trustysquire.${CANONICAL_BROKER_SERVICE_NAME}`;
+/** Timeout for fast service-manager queries and reloads (show, list, daemon-reload, reset-failed, enable). */
+export const DEFAULT_MANAGER_TIMEOUT_MS = 15_000;
+/** Timeout for service stop/start/restart commands that must outlast the 30s graceful broker shutdown budget. */
+export const SERVICE_LIFECYCLE_TIMEOUT_MS = 60_000;
 
 /** A completed in-profile connect makes its claimed account the profile owner.
  * Publish the marker first so old agent clients stop joining before the
@@ -86,11 +90,16 @@ export async function rebindBrokerProfileAccount(
   }
 }
 
-function run(command: string, args: string[], emptyInventory = false): string {
+function run(
+  command: string,
+  args: string[],
+  options: { emptyInventory?: boolean; timeoutMs?: number } = {},
+): string {
+  const { emptyInventory = false, timeoutMs = DEFAULT_MANAGER_TIMEOUT_MS } = options;
   try {
     return execFileSync(command, args, {
       encoding: "utf8",
-      timeout: 15_000,
+      timeout: timeoutMs,
       stdio: ["ignore", "pipe", "pipe"],
     });
   } catch (error) {
@@ -1222,7 +1231,7 @@ function listRegisteredLinuxBrokerUnits(): string[] {
   return run(
     "systemctl",
     ["--user", "list-unit-files", "trusty-squire-broker*.service", "--no-legend", "--no-pager"],
-    true,
+    { emptyInventory: true },
   )
     .split("\n")
     .map((line) => line.trim().split(/\s+/)[0] ?? "")
@@ -1470,7 +1479,7 @@ async function cleanupAndVerifyStaleLinuxUnits(
       try {
         execFileSync("systemctl", args, {
           encoding: "utf8",
-          timeout: 15_000,
+          timeout: SERVICE_LIFECYCLE_TIMEOUT_MS,
           stdio: ["ignore", "pipe", "pipe"],
         });
       } catch (error) {
@@ -1484,7 +1493,7 @@ async function cleanupAndVerifyStaleLinuxUnits(
     try {
       execFileSync("systemctl", ["--user", "reset-failed", stale.id], {
         encoding: "utf8",
-        timeout: 15_000,
+        timeout: DEFAULT_MANAGER_TIMEOUT_MS,
         stdio: ["ignore", "pipe", "pipe"],
       });
     } catch {
@@ -1562,7 +1571,7 @@ async function cleanupAndVerifyStaleLaunchdUnits(
     try {
       execFileSync("launchctl", ["bootout", target], {
         encoding: "utf8",
-        timeout: 15_000,
+        timeout: SERVICE_LIFECYCLE_TIMEOUT_MS,
         stdio: ["ignore", "pipe", "pipe"],
       });
     } catch (error) {
@@ -2015,9 +2024,13 @@ export async function installBrokerService(profileDir: string): Promise<void> {
           liveProcessIsBehind(canonicalCandidate, winner) ||
           (canonicalUnit?.activeState === "active" && !(await liveUnixSocket(socket))));
       if (!active) {
-        run("systemctl", ["--user", "enable", "--now", canonicalUnitId]);
+        run("systemctl", ["--user", "enable", "--now", canonicalUnitId], {
+          timeoutMs: SERVICE_LIFECYCLE_TIMEOUT_MS,
+        });
       } else if (needsRestart) {
-        run("systemctl", ["--user", "restart", canonicalUnitId]);
+        run("systemctl", ["--user", "restart", canonicalUnitId], {
+          timeoutMs: SERVICE_LIFECYCLE_TIMEOUT_MS,
+        });
       }
 
       await waitForBrokerListeners(socket, profile, name);
@@ -2131,7 +2144,7 @@ export async function installBrokerService(profileDir: string): Promise<void> {
       const needsRestart = loaded && (changed || liveProcessIsBehind(canonicalCandidate, winner));
       if (needsRestart) {
         try {
-          run("launchctl", ["bootout", target]);
+          run("launchctl", ["bootout", target], { timeoutMs: SERVICE_LIFECYCLE_TIMEOUT_MS });
         } catch (error) {
           if (!isBenignUnitAbsenceError(error)) throw error;
         }
@@ -2158,7 +2171,7 @@ export async function installBrokerService(profileDir: string): Promise<void> {
         !(await liveUnixSocket(sharedMcpSocketPath(home, profile)))
       ) {
         run("launchctl", ["enable", target]);
-        run("launchctl", ["kickstart", target]);
+        run("launchctl", ["kickstart", target], { timeoutMs: SERVICE_LIFECYCLE_TIMEOUT_MS });
       }
 
       await waitForBrokerListeners(socket, profile, name);
