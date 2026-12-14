@@ -44,14 +44,10 @@ import { dirname, join } from "node:path";
 import { loadHarvesterEnvFile } from "../operator-env.js";
 import { installInitiate, installPoll, issueMachineToken } from "../api-client.js";
 import {
-  cleanPendingPreferences,
-  reconcilePendingAgainstSnapshot,
-  syncAccountPreferences,
-  writeAgentConfig,
+  refreshAgentSkill,
   writeCeremonyAgentConfigs,
   type AgentConfigPlan,
   type InstallClaim,
-  type SyncAccountPreferencesResult,
 } from "./ceremony-finalize.js";
 import { openSessionStorage, type SessionData } from "../session.js";
 import { AGENTS, detectInstalledAgents, type AgentDefinition, type AgentTarget } from "./agents.js";
@@ -66,6 +62,7 @@ import {
   sharedBrowserDisclosureWarning,
 } from "../bot/google-login.js";
 import { prepareCeremonyRelogin, type CeremonyView } from "../bot/broker/ceremony.js";
+import { isRemoteSshSession } from "../bot/display-env.js";
 import { namedTunnelConfig, printRemoteSignInBanner } from "../bot/xvfb-display.js";
 import { type OAuthProviderId } from "../bot/oauth-providers.js";
 import {
@@ -84,7 +81,7 @@ import {
 import { BrokerRefusal } from "../bot/broker/refusal.js";
 import { ensureLatestVersion, VersionUpdateRequiredError } from "./version-check.js";
 import * as ui from "./ui.js";
-import { runSettingsSetup, showOutro } from "./interactive.js";
+import { showOutro } from "./interactive.js";
 import chalk from "chalk";
 import {
   alreadyConnectedMessage,
@@ -105,6 +102,28 @@ import { PAIRING_TOKEN_TTL_MS } from "../pairing-ttl.js";
 import { PROFILE_ENV_VAR, resolveProfileFromEnv } from "../profile-env.js";
 
 const DEFAULT_API_BASE = process.env.TRUSTY_SQUIRE_API_BASE ?? "https://trusty-squire-api.fly.dev";
+const DEFAULT_WEB_BASE = "https://trustysquire.ai";
+
+function settingsWebUrl(env: NodeJS.ProcessEnv = process.env): string {
+  const raw = env.TRUSTY_SQUIRE_WEB_BASE?.trim();
+  const base = (raw && raw.length > 0 ? raw : DEFAULT_WEB_BASE).replace(/\/+$/, "");
+  return `${base}/vault/settings`;
+}
+
+function hasBrowserDesktopDisplay(
+  platform: NodeJS.Platform = process.platform,
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  if (hasDisplay(platform, env)) return true;
+  if (isRemoteSshSession(env)) return false;
+  if (env.XDG_SESSION_TYPE?.trim().toLowerCase() === "tty") return false;
+  return (
+    platform !== "darwin" &&
+    platform !== "win32" &&
+    typeof env.WAYLAND_DISPLAY === "string" &&
+    env.WAYLAND_DISPLAY.trim().length > 0
+  );
+}
 
 type ProviderArg = "google" | "github";
 
@@ -177,7 +196,7 @@ const VALID_FLAGS = {
     "--help",
     "-h",
   ],
-  settings: ["--target", "--help", "-h"],
+  settings: ["--json", "--skip-browser", "--no-interactive", "--help", "-h"],
   logout: ["--account", "--help", "-h"],
   help: ["--help", "-h"],
 } as const;
@@ -209,6 +228,7 @@ function parseArgs(argv: string[]): Argv {
   const tokens = command === argv[0] ? argv.slice(1) : argv;
   let target: AgentTarget | undefined;
   let skipBrowser = false;
+  let noInteractiveFlag = false;
   let noWait = false;
   let forceRelogin = false;
   let forceReloginProvider: ProviderArg | undefined;
@@ -248,7 +268,7 @@ function parseArgs(argv: string[]): Argv {
       rejectDeprecatedCli(
         "`--no-registry` has been removed. Run `settings` to disable registry participation.",
       );
-    } else if (flag === "--no-interactive") {
+    } else if (flag === "--no-interactive" && parsedCommand !== "settings") {
       rejectDeprecatedCli(
         "`--no-interactive` has been removed. Use `--json` for scripted connect runs.",
       );
@@ -326,6 +346,7 @@ function parseArgs(argv: string[]): Argv {
         break;
       }
       case "--skip-browser":
+      case "--no-interactive":
       case "--no-wait":
       case "--json":
       case "--help":
@@ -333,6 +354,7 @@ function parseArgs(argv: string[]): Argv {
         if (attached !== undefined)
           rejectUsage(`${flag} does not take a value. Valid form: ${flag}`);
         if (flag === "--skip-browser") skipBrowser = true;
+        if (flag === "--no-interactive") noInteractiveFlag = true;
         if (flag === "--no-wait") noWait = true;
         if (flag === "--json") json = true;
         if (flag === "--help" || flag === "-h") showHelp = true;
@@ -362,7 +384,7 @@ function parseArgs(argv: string[]): Argv {
     ...(forceReloginProvider !== undefined ? { forceReloginProvider } : {}),
     noRegistry: false,
     // The picker draws on stdout, which is the machine channel under --json.
-    noInteractive: json,
+    noInteractive: json || noInteractiveFlag,
     ...(noWait ? { noWait } : {}),
     ...(json ? { json } : {}),
   };
@@ -504,7 +526,6 @@ export async function runCli(argv: string[]): Promise<void> {
         process.exit(64);
     }
   } catch (err) {
-    if (err instanceof TargetUnresolvedError) process.exit(2);
     if (err instanceof VersionUpdateRequiredError) process.exit(70);
     throw err;
   }
@@ -520,157 +541,41 @@ function reportUnparsedConnect(argv: readonly string[], message: string): void {
   emitConnectUsageError(message, true);
 }
 
-async function settings(args: Argv): Promise<void> {
-  const storage = await openSessionStorage();
-  const session = await storage.read();
-  if (session === null) {
-    ui.fail(
-      `No local Trusty Squire session found. Run ${ui.code("npx @trusty-squire/mcp connect")} first.`,
-    );
-    process.exit(1);
+async function settings(
+  args: Argv,
+  openBrowser?: (url: string) => Promise<void>,
+): Promise<void> {
+  const url = settingsWebUrl();
+  if (args.json === true) {
+    process.stdout.write(`${JSON.stringify({ ok: true, url })}\n`);
+    return;
   }
 
-  if (!args.noInteractive && process.stdin.isTTY === true) {
-    const picker = await runSettingsSetup({
-      ...(args.target !== undefined ? { initialTarget: args.target } : {}),
-      initialRegistryEnabled: session.consent_skillify_telemetry === true,
-      initialConsentOperatorInboxOtp: session.consent_operator_inbox_otp !== false,
-    });
-    args.target = picker.target;
-    args.noRegistry = !picker.registryEnabled;
-    args.advancedConfigured = true;
-    args.consentOperatorInboxOtp = picker.consentOperatorInboxOtp === true;
+  const shouldOpen =
+    !args.skipBrowser &&
+    !args.noInteractive &&
+    process.stdin.isTTY === true &&
+    process.stdout.isTTY === true &&
+    hasBrowserDesktopDisplay();
+  let opened = false;
+  if (shouldOpen) {
+    try {
+      if (openBrowser !== undefined) {
+        await openBrowser(url);
+      } else {
+        const openMod = await import("open");
+        await openMod.default(url);
+      }
+      opened = true;
+    } catch {
+      // Best-effort browser launch; always print the URL below.
+    }
+  }
+  if (opened) {
+    ui.success(`Opened Trusty Squire settings: ${ui.link(url)}`);
   } else {
-    if (args.target === undefined) {
-      ui.fail(
-        `Pass ${ui.code("--target=<agent>")} when running settings outside an interactive terminal.`,
-      );
-      process.exit(64);
-    }
-    args.noRegistry = session.consent_skillify_telemetry !== true;
-    if (args.consentOperatorInboxOtp === undefined) {
-      args.consentOperatorInboxOtp = session.consent_operator_inbox_otp !== false;
-    }
+    ui.info(`Open Trusty Squire settings in your browser: ${ui.link(url)}`);
   }
-
-  const target = await resolveTarget(args.target);
-  const agent = AGENTS[target];
-  let desiredRegistry = !args.noRegistry;
-  let desiredInboxOtp = args.consentOperatorInboxOtp !== false;
-  const cachedRevision = session.preferences_revision ?? 0;
-  const registryChanged = session.consent_skillify_telemetry !== desiredRegistry;
-  const inboxChanged = session.consent_operator_inbox_otp !== desiredInboxOtp;
-  const optOutPatch: { registry_enabled?: false; consent_operator_inbox_otp?: false } = {};
-  if (
-    desiredRegistry === false &&
-    (registryChanged || session.pending_preferences?.registry_enabled?.value === false)
-  ) {
-    optOutPatch.registry_enabled = false;
-  }
-  if (
-    desiredInboxOtp === false &&
-    (inboxChanged || session.pending_preferences?.consent_operator_inbox_otp?.value === false)
-  ) {
-    optOutPatch.consent_operator_inbox_otp = false;
-  }
-
-  // Carry forward any pre-existing pending edits at their ORIGINAL base_revision
-  // so a successful write of one field never falsely promotes an unchecked edit.
-  const nextPending: NonNullable<SessionData["pending_preferences"]> = {
-    ...(session.pending_preferences?.registry_enabled !== undefined
-      ? { registry_enabled: { ...session.pending_preferences.registry_enabled } }
-      : {}),
-    ...(session.pending_preferences?.consent_operator_inbox_otp !== undefined
-      ? {
-          consent_operator_inbox_otp: { ...session.pending_preferences.consent_operator_inbox_otp },
-        }
-      : {}),
-  };
-  if (registryChanged) {
-    nextPending.registry_enabled = { value: desiredRegistry, base_revision: cachedRevision };
-  }
-  if (inboxChanged) {
-    nextPending.consent_operator_inbox_otp = {
-      value: desiredInboxOtp,
-      base_revision: cachedRevision,
-    };
-  }
-
-  const optOutBaseRevisions: number[] = [];
-  if (optOutPatch.registry_enabled === false && nextPending.registry_enabled !== undefined) {
-    optOutBaseRevisions.push(nextPending.registry_enabled.base_revision);
-  }
-  if (
-    optOutPatch.consent_operator_inbox_otp === false &&
-    nextPending.consent_operator_inbox_otp !== undefined
-  ) {
-    optOutBaseRevisions.push(nextPending.consent_operator_inbox_otp.base_revision);
-  }
-  const syncExpectedRevision =
-    optOutBaseRevisions.length > 0 ? Math.min(...optOutBaseRevisions) : cachedRevision;
-
-  const syncResult: SyncAccountPreferencesResult =
-    Object.keys(optOutPatch).length > 0
-      ? await syncAccountPreferences(session, syncExpectedRevision, optOutPatch)
-      : { status: "failed" };
-
-  let nextRevision = cachedRevision;
-  let finalPending: SessionData["pending_preferences"] = cleanPendingPreferences(nextPending);
-
-  if (syncResult.status === "synced") {
-    if (syncResult.revision !== undefined) nextRevision = syncResult.revision;
-    if (optOutPatch.registry_enabled === false) delete nextPending.registry_enabled;
-    if (optOutPatch.consent_operator_inbox_otp === false) {
-      delete nextPending.consent_operator_inbox_otp;
-    }
-    if (syncResult.preferences !== undefined) {
-      if (
-        nextPending.registry_enabled !== undefined &&
-        nextPending.registry_enabled.value === syncResult.preferences.registry_enabled
-      ) {
-        delete nextPending.registry_enabled;
-      }
-      if (
-        nextPending.consent_operator_inbox_otp !== undefined &&
-        nextPending.consent_operator_inbox_otp.value ===
-          syncResult.preferences.consent_operator_inbox_otp
-      ) {
-        delete nextPending.consent_operator_inbox_otp;
-      }
-    }
-    // Any unrelated pending edit keeps its original base_revision untouched.
-    finalPending = cleanPendingPreferences(nextPending);
-  } else if (syncResult.status === "conflict") {
-    // Reconcile against the current authoritative server state rather than
-    // overwriting a concurrent owner/other-machine preference change.
-    const current = syncResult.current;
-    nextRevision = current.revision;
-    finalPending = reconcilePendingAgainstSnapshot(nextPending, current);
-    desiredRegistry =
-      finalPending?.registry_enabled !== undefined
-        ? finalPending.registry_enabled.value
-        : current.registry_enabled;
-    desiredInboxOtp =
-      finalPending?.consent_operator_inbox_otp !== undefined
-        ? finalPending.consent_operator_inbox_otp.value
-        : current.consent_operator_inbox_otp;
-    ui.warn("Preferences were updated elsewhere; reconciled with the latest account settings.");
-  }
-
-  const updated: SessionData = {
-    ...session,
-    saved_at: new Date().toISOString(),
-    consent_skillify_telemetry: desiredRegistry,
-    consent_operator_inbox_otp: desiredInboxOtp,
-    preferences_revision: nextRevision,
-    ...(finalPending !== undefined ? { pending_preferences: finalPending } : {}),
-  };
-  if (finalPending === undefined) {
-    delete updated.pending_preferences;
-  }
-  await storage.write(updated);
-  await writeAgentConfig({ target }, updated, !desiredRegistry);
-  ui.success(`${agent.display_name} settings saved.`);
 }
 
 function formatTargetsLabel(agents: readonly AgentDefinition[]): string {
@@ -790,6 +695,9 @@ async function connect(args: Argv, argv: readonly string[] = []): Promise<void> 
     const explicitTarget = args.target !== undefined;
     let context: ConnectTargetContext;
     let targetAgents: AgentDefinition[] = agents;
+    // Auto-detected harnesses whose MCP binding connect leaves alone. Their
+    // SKILL.md is still refreshed once connect settles or hands off.
+    const preservedAgents: AgentDefinition[] = [];
     if (explicitTarget && agents[0] !== undefined) {
       context = await resolveConnectTargetContext(agents[0].target, agents[0]);
     } else {
@@ -871,7 +779,10 @@ async function connect(args: Argv, argv: readonly string[] = []): Promise<void> 
       // never rewrites another harness's account binding.
       targetAgents = [];
       for (const entry of inspected) {
-        if (args.profileName && (entry.accountId || entry.profileDir)) continue;
+        if (args.profileName && (entry.accountId || entry.profileDir)) {
+          preservedAgents.push(entry.agent);
+          continue;
+        }
         const accountDiffers =
           entry.accountId !== undefined &&
           (chosenAccount === undefined || entry.accountId !== chosenAccount);
@@ -880,6 +791,7 @@ async function connect(args: Argv, argv: readonly string[] = []): Promise<void> 
           ui.info(
             `Preserving existing ${entry.agent.display_name} binding; pass --target=${entry.agent.target} to reconfigure it.`,
           );
+          preservedAgents.push(entry.agent);
           continue;
         }
         targetAgents.push(entry.agent);
@@ -922,6 +834,7 @@ async function connect(args: Argv, argv: readonly string[] = []): Promise<void> 
           settleAlreadyConnected(
             args,
             agentConfigs,
+            preservedAgents,
             targetsLabel,
             canonicalProfileDir,
             context.accountId,
@@ -942,6 +855,7 @@ async function connect(args: Argv, argv: readonly string[] = []): Promise<void> 
           brokerSpinner.stop();
         }
         if (live !== null) {
+          await refreshPreservedAgentSkills(preservedAgents);
           await reportCeremonyHandedOff(
             args,
             canonicalProfileDir,
@@ -955,6 +869,7 @@ async function connect(args: Argv, argv: readonly string[] = []): Promise<void> 
         await runConnectInstall(
           args,
           agentConfigs,
+          preservedAgents,
           targetsLabel,
           configuredTargetsLabel,
           canonicalProfileDir,
@@ -1111,6 +1026,7 @@ async function withConnectTargetEnvironment<T>(
 async function settleAlreadyConnected(
   args: Argv,
   agentConfigs: readonly AgentConfigPlan[],
+  preservedAgents: readonly AgentDefinition[],
   targetsLabel: string,
   profileDir: string,
   accountId: string | undefined,
@@ -1127,6 +1043,7 @@ async function settleAlreadyConnected(
   );
   const providers = preflight.providers;
   await writeCeremonyAgentConfigs(agentConfigs, preflight.session, { quiet: true });
+  await refreshPreservedAgentSkills(preservedAgents);
   emitConnectStatus(args, {
     outcome: {
       kind: "provisioned",
@@ -1152,9 +1069,22 @@ async function settleAlreadyConnected(
   return true;
 }
 
+// Refresh SKILL.md for harnesses whose MCP binding connect preserved. Only the
+// skill file is written; their MCP config keeps its account and profile.
+async function refreshPreservedAgentSkills(agents: readonly AgentDefinition[]): Promise<void> {
+  for (const agent of agents) {
+    await refreshAgentSkill(
+      { target: agent.target, configPath: agent.config_path(), skillPath: agent.skill_path() },
+      undefined,
+      { quiet: true },
+    );
+  }
+}
+
 async function runConnectInstall(
   args: Argv,
   agentConfigs: readonly AgentConfigPlan[],
+  preservedAgents: readonly AgentDefinition[],
   targetsLabel: string,
   configuredTargetsLabel: string | undefined,
   profileDir: string,
@@ -1219,6 +1149,7 @@ async function runConnectInstall(
     signInSpinner.stop();
   }
   if (claim.kind === "handed_off") {
+    await refreshPreservedAgentSkills(preservedAgents);
     await reportCeremonyHandedOff(args, profileDir, claim.ceremony, placed, configuredTargetsLabel);
     return;
   }
@@ -1288,6 +1219,7 @@ async function runConnectInstall(
   printProviderState(providers);
 
   await writeCeremonyAgentConfigs(agentConfigs, session, { quiet: true });
+  await refreshPreservedAgentSkills(preservedAgents);
 
   const complete = decideConnectComplete(providers, args.forceReloginProvider, false);
   emitConnectStatus(args, {
@@ -1845,33 +1777,6 @@ async function runInstallClaim(
   };
 }
 
-// Thrown rather than exited so connect still reports before the process ends;
-// `runCli` keeps the exit code the guidance above has always used.
-class TargetUnresolvedError extends Error {}
-
-async function resolveTarget(explicit: AgentTarget | undefined): Promise<AgentTarget> {
-  if (explicit !== undefined) return explicit;
-  const detected = await detectInstalledAgents();
-  if (detected.length === 1) {
-    ui.info(`Detected ${detected[0]!.display_name}. Configuring squire for it.`);
-    return detected[0]!.target;
-  }
-  if (detected.length > 1) {
-    ui.fail(
-      `Multiple agents detected. Please pass --target=<agent>:\n` +
-        detected.map((a) => `  --target=${a.target}  (${a.display_name})`).join("\n"),
-    );
-    throw new TargetUnresolvedError("multiple agents detected");
-  }
-  ui.fail(
-    `No coding agents auto-detected. Pass --target= explicitly:\n` +
-      Object.values(AGENTS)
-        .map((a) => `  --target=${a.target}  (${a.display_name})`)
-        .join("\n"),
-  );
-  throw new TargetUnresolvedError("no coding agents auto-detected");
-}
-
 // Logs out ONE account — the one most recently connected, or `--account=<id>`.
 // Other accounts installed on this machine keep their sessions, and the servers
 // serving them keep working.
@@ -1897,7 +1802,7 @@ function printHelp(): void {
   console.warn(`${chalk.bold("Commands")}`);
   console.warn(`  ${ui.code("connect")}                       set up this machine (default)`);
   console.warn("  profiles [--json]               list local browser profiles and accounts");
-  console.warn(`  ${ui.code("settings")}                      edit registry and OTP choices`);
+  console.warn(`  ${ui.code("settings")}                      open web settings (https://trustysquire.ai/vault/settings)`);
   console.warn(`  ${ui.code("logout [--account=<id>]")}       clear ONE account's local session`);
   console.warn(`  ${ui.code("help")}                          show this help`);
   console.warn("");
@@ -1922,8 +1827,13 @@ function printHelp(): void {
   );
   console.warn(`  Values accept --flag=value or --flag value.`);
   console.warn(
-    `  Use settings to change registry participation; TRUSTY_SQUIRE_API_BASE selects a development API.`,
+    `  Manage playbook publishing and Gmail OTP at https://trustysquire.ai/vault/settings; TRUSTY_SQUIRE_API_BASE selects a development API.`,
   );
+  console.warn("");
+  console.warn(`${chalk.bold("Flags for settings")}`);
+  console.warn(`  --skip-browser               print the settings URL without opening a browser`);
+  console.warn(`  --no-interactive             print the settings URL without opening a browser`);
+  console.warn(`  --json                       print {"ok":true,"url":"..."} on stdout`);
   console.warn("");
   console.warn(`${chalk.bold("Flags for logout")}`);
   console.warn(`  --account=<id>               select the local session for logout`);

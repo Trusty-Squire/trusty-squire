@@ -82,6 +82,7 @@ export interface ReplToolResult {
   readonly profile: string;
   readonly status?: "needs_owner_action";
   readonly needsOwnerAction?: NeedsOwnerActionStatus;
+  readonly captchaVisionChallenge?: Record<string, unknown>;
   readonly sessionId?: string;
   readonly value?: unknown;
   readonly error?: { readonly code: string; readonly message: string };
@@ -117,7 +118,9 @@ For signup identity fields, call \`page.fillIdentity(target, field)\` with field
 
 A page \`target\` is an element from \`page.observe()\`, its \`ref\` string, \`{ kind: "ref", ref }\`, or \`{ kind: "selector", selector }\`.
 
-Same-origin \`page.evaluate()\` is permitted; cross-origin \`frame.evaluate()\` is hard-refused. Secrets stay inside the privileged broker; payments and sensitive credential actions require approval and durable WAL journaling. Pass \`url\` (plus optional \`profile\` for an isolated durable profile or \`ephemeral: true\` for a disposable context) to start a browser session, \`sessionId\` to continue one, or omit all to run sessionless vault calls. Pass \`close: true\` when done. Returns bounded output and structured \`receipts\`.`;
+Same-origin \`page.evaluate()\` is permitted; cross-origin \`frame.evaluate()\` is hard-refused. Secrets stay inside the privileged broker; payments and sensitive credential actions require approval and durable WAL journaling. Pass \`url\` (plus optional \`profile\` for an isolated durable profile or \`ephemeral: true\` for a disposable context) to start a browser session, \`sessionId\` to continue one, or omit all to run sessionless vault calls. Pass \`close: true\` when done. Returns bounded output and structured \`receipts\`.
+
+When a result carries \`captchaVisionChallenge\`, its image is attached: answer it in the next turn by clicking the matching \`tiles[i].target\` (or typing into \`textInput.target\`), then clicking \`verify.target\`.`;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
@@ -252,6 +255,8 @@ interface ReplProfile {
 export class ReplToolRuntime {
   private readonly profiles = new Map<string, ReplProfile>();
   private readonly hostPromises = new Map<string, Promise<ReplWorkerHost>>();
+  // The latest unanswered captcha challenge per session, from open or a navigate/click this turn.
+  private readonly captchaChallenges = new Map<string, Record<string, unknown>>();
   private readonly closingSessions = new Set<string>();
   private closed = false;
 
@@ -265,7 +270,8 @@ export class ReplToolRuntime {
     const requested = normalizeProfileSelection(args.profile);
     const continuesSession =
       args.url === undefined && requested === undefined && args.ephemeral !== true;
-    const sessionId = args.sessionId ??
+    const sessionId =
+      args.sessionId ??
       (continuesSession ? (this.transport.defaultSessionId?.() ?? "") : undefined);
     if (sessionId !== undefined) {
       return {
@@ -307,7 +313,15 @@ export class ReplToolRuntime {
     const createRpcClient = this.transport.createRpcClient.bind(this.transport);
     const pending = (async () => {
       const rpcClient = await createRpcClient(signal);
-      const host = createWireReplWorkerHost(rpcClient, sessionId, this.hostOptions);
+      const host = createWireReplWorkerHost(rpcClient, sessionId, {
+        ...this.hostOptions,
+        onRpcResult: (method, result) => {
+          if (method !== "page.navigate" && method !== "page.click") return;
+          if (isRecord(result) && isRecord(result.captchaVisionChallenge)) {
+            this.captchaChallenges.set(sessionId, result.captchaVisionChallenge);
+          } else this.captchaChallenges.delete(sessionId);
+        },
+      });
       if (this.closed || this.closingSessions.has(sessionId)) {
         await host.close().catch(() => undefined);
         throw new BrokerRefusal(
@@ -371,6 +385,7 @@ export class ReplToolRuntime {
     let sessionId = profile.sessionId ?? "";
     const preTurnReceipts: BrokerCallReceipt[] = [];
     let openOwnerAction: NeedsOwnerActionStatus | undefined;
+    let openChallenge: Record<string, unknown> | undefined;
     if (args.sessionId !== undefined) {
       this.assertNotClosing(args.sessionId);
       if (this.transport.hasSession !== undefined && !this.transport.hasSession(args.sessionId)) {
@@ -468,7 +483,13 @@ export class ReplToolRuntime {
       sessionId = opened.sessionId;
       this.profiles.set(sessionId, profile);
       openOwnerAction = landingOwnerAction(opened.observation, `${requestId}:open`);
+      if (isRecord(opened.observation) && isRecord(opened.observation.captchaVisionChallenge)) {
+        openChallenge = opened.observation.captchaVisionChallenge;
+      }
     }
+
+    if (openChallenge !== undefined) this.captchaChallenges.set(sessionId, openChallenge);
+    else this.captchaChallenges.delete(sessionId);
 
     // 3. Run the turn in the OS-confined REPL worker over broker wire `rpc`.
     this.assertNotClosing(sessionId);
@@ -595,12 +616,16 @@ export class ReplToolRuntime {
       }
     }
     if (closed || sessionExpired) this.profiles.delete(sessionId);
+    const captchaVisionChallenge =
+      needsOwnerAction === undefined ? this.captchaChallenges.get(sessionId) : undefined;
+    this.captchaChallenges.delete(sessionId);
     return {
       ok: turn.ok,
       profile: profile.name,
       ...(needsOwnerAction !== undefined
         ? { status: "needs_owner_action" as const, needsOwnerAction }
         : {}),
+      ...(captchaVisionChallenge !== undefined ? { captchaVisionChallenge } : {}),
       ...(sessionId.length > 0 ? { sessionId } : {}),
       ...(turn.ok && turn.value !== undefined ? { value: turn.value } : {}),
       ...(turn.error !== undefined ? { error: turn.error } : {}),

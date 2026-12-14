@@ -636,11 +636,32 @@ export const registerMcpInstallRoute: FastifyPluginAsync<{
     },
   );
 
-  // Atomically update mutable install preferences (registry contribution and
-  // inbox OTP) with optimistic concurrency (`expected_revision`).
+  // Read or atomically update mutable install preferences (registry
+  // contribution and inbox OTP) with optimistic concurrency (`expected_revision`).
   // Enabling either permission requires owner web-session authorization; an
   // ordinary agent bearer may only attenuate (opt out / set false).
   const prefGuard = opts.requireAny ?? opts.requireWeb;
+  fastify.get(
+    "/v1/mcp/install/preferences",
+    { preHandler: prefGuard },
+    async (req, reply) => {
+      const auth = req.auth!;
+      const account = await opts.deps.accountStore.findAccountById(auth.account_id);
+      if (account === null) {
+        reply.code(404).send({ error: "account_not_found" });
+        return;
+      }
+      reply.header("Cache-Control", "no-store");
+      return reply.code(200).send({
+        preferences: {
+          registry_enabled: account.consent_registry_enabled === true,
+          consent_operator_inbox_otp: account.consent_inbox_otp !== false,
+          revision: account.preferences_revision ?? 0,
+        },
+      });
+    },
+  );
+
   fastify.put(
     "/v1/mcp/install/preferences",
     { preHandler: prefGuard },

@@ -49,6 +49,33 @@ interface BrowserProxyState {
   has_credentials: boolean;
 }
 
+interface AccountPreferencesState {
+  registry_enabled: boolean;
+  consent_operator_inbox_otp: boolean;
+  revision: number;
+}
+
+type PreferenceKey = "registry_enabled" | "consent_operator_inbox_otp";
+
+function extractConflictPreferences(data: unknown): AccountPreferencesState | null {
+  if (data === null || typeof data !== "object") return null;
+  const prefs = (data as { preferences?: unknown }).preferences;
+  if (prefs === null || typeof prefs !== "object") return null;
+  const record = prefs as Record<string, unknown>;
+  if (
+    typeof record.registry_enabled === "boolean" &&
+    typeof record.consent_operator_inbox_otp === "boolean" &&
+    typeof record.revision === "number"
+  ) {
+    return {
+      registry_enabled: record.registry_enabled,
+      consent_operator_inbox_otp: record.consent_operator_inbox_otp,
+      revision: record.revision,
+    };
+  }
+  return null;
+}
+
 async function sha256Hex(value: string): Promise<string | null> {
   if (typeof globalThis.crypto?.subtle?.digest !== "function") return null;
   try {
@@ -109,6 +136,13 @@ export default function SettingsPage() {
   const [proxyError, setProxyError] = useState<string | null>(null);
   const proxyCommittedVersionRef = useRef(0);
   const proxyMutationAttemptRef = useRef(0);
+
+  // Playbooks & Verification preferences
+  const [prefsState, setPrefsState] = useState<AccountPreferencesState | null>(null);
+  const [prefsSavingKey, setPrefsSavingKey] = useState<PreferenceKey | null>(null);
+  const [prefsError, setPrefsError] = useState<string | null>(null);
+  const prefsCommittedVersionRef = useRef(0);
+  const prefsMutationAttemptRef = useRef(0);
 
   // Account & OAuth identities
   const [whoami, setWhoami] = useState<WhoamiState | null>(null);
@@ -214,6 +248,32 @@ export default function SettingsPage() {
         }
         setProxyState(null);
         setProxyError(errorText(err, "Failed to load browser proxy setting."));
+      });
+
+    const loadPrefsCommittedVersion = prefsCommittedVersionRef.current;
+    const loadPrefsMutationAttempt = prefsMutationAttemptRef.current;
+    void apiGet<{ preferences: AccountPreferencesState }>("/v1/mcp/install/preferences")
+      .then((res) => {
+        if (cancelled || prefsCommittedVersionRef.current !== loadPrefsCommittedVersion) return;
+        setPrefsState(res.preferences);
+        if (prefsMutationAttemptRef.current === loadPrefsMutationAttempt) {
+          setPrefsError(null);
+        }
+      })
+      .catch((err: unknown) => {
+        if (
+          cancelled ||
+          prefsCommittedVersionRef.current !== loadPrefsCommittedVersion ||
+          prefsMutationAttemptRef.current !== loadPrefsMutationAttempt
+        ) {
+          return;
+        }
+        if (err instanceof ApiError && err.status === 401) {
+          router.replace("/login?next=/vault/settings");
+          return;
+        }
+        setPrefsState(null);
+        setPrefsError(errorText(err, "Failed to load playbook and verification settings."));
       });
 
     void apiGet<WhoamiState>("/v1/auth/whoami")
@@ -406,6 +466,90 @@ export default function SettingsPage() {
       }
     }
   }, [router, showToast]);
+
+  const togglePreference = useCallback(
+    async (key: PreferenceKey) => {
+      if (prefsState === null || prefsSavingKey !== null) return;
+      const nextValue = !prefsState[key];
+      const opAttempt = ++prefsMutationAttemptRef.current;
+      setPrefsSavingKey(key);
+      setPrefsError(null);
+
+      const toastMessage =
+        key === "registry_enabled"
+          ? nextValue
+            ? "Playbook publishing enabled."
+            : "Playbook publishing turned off."
+          : nextValue
+            ? "Gmail OTP & verification links enabled."
+            : "Gmail OTP & verification links turned off.";
+
+      const submitWithRevision = async (expectedRevision: number) =>
+        apiPut<{ ok: boolean; revision: number; preferences: AccountPreferencesState }>(
+          "/v1/mcp/install/preferences",
+          {
+            expected_revision: expectedRevision,
+            [key]: nextValue,
+          },
+        );
+
+      try {
+        let updated: { ok: boolean; revision: number; preferences: AccountPreferencesState };
+        try {
+          updated = await submitWithRevision(prefsState.revision);
+        } catch (err) {
+          if (prefsMutationAttemptRef.current !== opAttempt) return;
+          if (err instanceof ApiError && err.status === 409) {
+            const fresh = extractConflictPreferences(err.data);
+            if (fresh === null) {
+              setPrefsError("Settings changed in another tab or device. Refresh and try again.");
+              return;
+            }
+            prefsCommittedVersionRef.current += 1;
+            setPrefsState(fresh);
+            try {
+              updated = await submitWithRevision(fresh.revision);
+            } catch (retryErr) {
+              if (prefsMutationAttemptRef.current !== opAttempt) return;
+              if (retryErr instanceof ApiError && retryErr.status === 401) {
+                router.replace("/login?next=/vault/settings");
+                return;
+              }
+              if (retryErr instanceof ApiError && retryErr.status === 409) {
+                const latest = extractConflictPreferences(retryErr.data);
+                if (latest !== null) {
+                  prefsCommittedVersionRef.current += 1;
+                  setPrefsState(latest);
+                }
+                setPrefsError("Settings changed in another tab or device. Please try again.");
+                return;
+              }
+              setPrefsError(errorText(retryErr, "Couldn't save setting."));
+              return;
+            }
+          } else {
+            throw err;
+          }
+        }
+        if (prefsMutationAttemptRef.current !== opAttempt) return;
+        prefsCommittedVersionRef.current += 1;
+        setPrefsState(updated.preferences);
+        showToast(toastMessage);
+      } catch (err) {
+        if (prefsMutationAttemptRef.current !== opAttempt) return;
+        if (err instanceof ApiError && err.status === 401) {
+          router.replace("/login?next=/vault/settings");
+          return;
+        }
+        setPrefsError(errorText(err, "Couldn't save setting."));
+      } finally {
+        if (prefsMutationAttemptRef.current === opAttempt) {
+          setPrefsSavingKey(null);
+        }
+      }
+    },
+    [prefsSavingKey, prefsState, router, showToast],
+  );
 
   const toggleDrawer = useCallback(
     (key: PmKey) => {
@@ -871,7 +1015,108 @@ export default function SettingsPage() {
         </div>
       </section>
 
-      {/* 4. Account & Sign-in */}
+      {/* 4. Playbooks & Verification */}
+      <section className={styles.block} id="preferences" aria-labelledby="preferences-heading">
+        <div className={styles.blockHead}>
+          <h2 className={styles.blockTitle} id="preferences-heading">
+            Playbooks &amp; Verification
+          </h2>
+          <span className={styles.blockNote}>
+            Account-wide behavior synced across all connected brokers
+          </span>
+        </div>
+
+        <div className={styles.list}>
+          <div className={`${styles.row} ${styles.prefRow}`}>
+            <div className={styles.rowMain}>
+              <div className={styles.rowCopy}>
+                <div className={styles.rowTitle}>
+                  <span>Playbook publishing</span>
+                  {prefsState?.registry_enabled === true && (
+                    <span className={`${styles.tag} ${styles.tagPay}`}>Enabled</span>
+                  )}
+                  {prefsState?.registry_enabled === false && (
+                    <span className={`${styles.tag} ${styles.tagMuted}`}>Off</span>
+                  )}
+                  {prefsState === null && prefsError === null && (
+                    <span className={`${styles.tag} ${styles.tagMuted}`}>Loading…</span>
+                  )}
+                  {prefsState === null && prefsError !== null && (
+                    <span className={`${styles.tag} ${styles.tagMuted}`}>Unknown</span>
+                  )}
+                </div>
+                <div className={styles.rowSub}>
+                  Allow connected agents to publish sanitized site playbooks. Public playbook
+                  lookup and issue reporting remain available.
+                </div>
+              </div>
+            </div>
+            <div className={styles.rowEnd}>
+              <button
+                type="button"
+                role="switch"
+                className={styles.switchBtn}
+                aria-label="Playbook publishing"
+                aria-checked={prefsState?.registry_enabled === true}
+                disabled={prefsState === null || prefsSavingKey !== null}
+                onClick={() => void togglePreference("registry_enabled")}
+              >
+                <span className={styles.switchThumb} aria-hidden="true" />
+              </button>
+            </div>
+          </div>
+
+          <div className={`${styles.row} ${styles.prefRow}`}>
+            <div className={styles.rowMain}>
+              <div className={styles.rowCopy}>
+                <div className={styles.rowTitle}>
+                  <span>Gmail OTP &amp; verification links</span>
+                  {prefsState?.consent_operator_inbox_otp === true && (
+                    <span className={`${styles.tag} ${styles.tagPay}`}>Enabled</span>
+                  )}
+                  {prefsState?.consent_operator_inbox_otp === false && (
+                    <span className={`${styles.tag} ${styles.tagMuted}`}>Off</span>
+                  )}
+                  {prefsState === null && prefsError === null && (
+                    <span className={`${styles.tag} ${styles.tagMuted}`}>Loading…</span>
+                  )}
+                  {prefsState === null && prefsError !== null && (
+                    <span className={`${styles.tag} ${styles.tagMuted}`}>Unknown</span>
+                  )}
+                </div>
+                <div className={styles.rowSub}>
+                  Allow connected brokers to read your signed-in Gmail tab for one-time codes and
+                  email verification links during sign-in and signup flows.
+                </div>
+              </div>
+            </div>
+            <div className={styles.rowEnd}>
+              <button
+                type="button"
+                role="switch"
+                className={styles.switchBtn}
+                aria-label="Gmail OTP & verification links"
+                aria-checked={prefsState?.consent_operator_inbox_otp === true}
+                disabled={prefsState === null || prefsSavingKey !== null}
+                onClick={() => void togglePreference("consent_operator_inbox_otp")}
+              >
+                <span className={styles.switchThumb} aria-hidden="true" />
+              </button>
+            </div>
+          </div>
+        </div>
+
+        {prefsError !== null && (
+          <div
+            className={`${styles.inlineAlert} ${styles.inlineAlertFlush} ${styles.prefAlert}`}
+            role="alert"
+          >
+            {prefsError}
+          </div>
+        )}
+      </section>
+
+      {/* 5. Account & Sign-in */}
       <section className={styles.block} aria-labelledby="account-heading">
         <div className={styles.blockHead}>
           <h2 className={styles.blockTitle} id="account-heading">

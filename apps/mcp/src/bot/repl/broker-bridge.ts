@@ -4639,7 +4639,15 @@ export class ReplBrokerBridge {
           );
           this.assertNotFenced(callSignal);
           if (gmail.status !== "available") {
-            result = { opened: false, status: gmail.status };
+            result =
+              gmail.status === "disabled"
+                ? {
+                    opened: false,
+                    status: "disabled" as const,
+                    reason:
+                      "Gmail OTP & verification links is disabled in https://trustysquire.ai/vault/settings",
+                  }
+                : { opened: false, status: gmail.status };
             break;
           }
           const link = new URL(gmail.value);
@@ -4783,6 +4791,12 @@ export class ReplBrokerBridge {
                   gmailOtp = {
                     status: "ambiguous",
                     reason: "Multiple verification codes matched the Gmail message",
+                  };
+                } else if (gmail.status === "disabled") {
+                  gmailOtp = {
+                    status: "unavailable",
+                    reason:
+                      "Gmail OTP & verification links is disabled in https://trustysquire.ai/vault/settings",
                   };
                 } else {
                   gmailOtp = {
