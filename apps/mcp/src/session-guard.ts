@@ -97,7 +97,8 @@ export function createSessionGuard(
     /**
      * Named profile whose bound account this guard serves. `null` opts out of
      * TRUSTY_SQUIRE_PROFILE (the shared broker serves every profile). When
-     * omitted, TRUSTY_SQUIRE_PROFILE applies unless an account id is pinned.
+     * omitted, TRUSTY_SQUIRE_PROFILE applies. A pinned account id (option or
+     * TRUSTY_SQUIRE_ACCOUNT_ID) always wins over either.
      */
     profile?: string | null;
     profilesRootDir?: string;
@@ -112,12 +113,11 @@ export function createSessionGuard(
   let profile: string | undefined;
   let profileError: unknown;
   try {
-    if (options.profile !== undefined) {
-      profile =
-        options.profile === null
-          ? undefined
-          : resolveProfileFromEnv({ TRUSTY_SQUIRE_PROFILE: options.profile });
-    } else if (configured === undefined) {
+    if (configured !== undefined || options.profile === null) {
+      profile = undefined;
+    } else if (options.profile !== undefined) {
+      profile = resolveProfileFromEnv({ TRUSTY_SQUIRE_PROFILE: options.profile });
+    } else {
       profile = resolveProfileFromEnv();
     }
   } catch (err) {

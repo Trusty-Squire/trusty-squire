@@ -2550,6 +2550,58 @@ describe("Milestone 2: CLI flag parsing for --profile and --ephemeral", () => {
   );
 
   it.each([
+    ["exec", ["--profile", "work"]],
+    ["repl", ["--profile", "work"]],
+    ["exec", ["--ephemeral"]],
+    ["repl", ["--ephemeral"]],
+  ] as const)(
+    "does not use the TRUSTY_SQUIRE_PROFILE account for %s %j",
+    async (command, flags) => {
+      const dir = resolveNamedProfileDir("office");
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(
+        brokerAccountBindingPath(dir),
+        JSON.stringify({ version: 1, accountId: "office" }),
+      );
+      const storage = await openSessionStorage();
+      // "home" is written last, so it is the current account.
+      for (const id of ["office", "home"]) {
+        await storage.write({
+          account_id: id,
+          api_base_url: "https://api.invalid",
+          saved_at: new Date().toISOString(),
+          agent_session_token: "test-" + id,
+        });
+      }
+      const sock = join(mkdtempSync(join(tmpdir(), "ts-account-")), "broker.sock");
+      const opened = vi.fn();
+      const listener = await listenBroker(sock, {
+        connected: () => ({ capabilities: BROKER_CAPABILITIES }),
+        call: async (_principal, method, params) => {
+          if (method === "open") opened(params);
+          throw new BrokerRefusal("stop", "fixture");
+        },
+        disconnect: async () => undefined,
+      });
+      try {
+        await runReplCli([command, "--socket", sock, ...flags, "-e", "return 1", "--json"], {
+          stdout: captureStream().stream,
+          stderr: captureStream().stream,
+          env: { TRUSTY_SQUIRE_PROFILE: "office" },
+          isTTY: false,
+        });
+        expect(opened).toHaveBeenCalledTimes(1);
+        expect(opened.mock.calls[0]![0]).toMatchObject({
+          account: expect.objectContaining({ accountId: "home" }),
+        });
+        expect(opened.mock.calls[0]![0].profile).not.toBe("office");
+      } finally {
+        await listener.close();
+      }
+    },
+  );
+
+  it.each([
     ["exec", "unbound", "profile_unbound"],
     ["repl", "unbound", "profile_unbound"],
     ["exec", "../escape", "invalid_profile"],

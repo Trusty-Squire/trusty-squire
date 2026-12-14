@@ -14,6 +14,8 @@ import { brokerAccountBindingPath } from "../bot/broker/account-binding.js";
 import { resolveProfileFromEnv } from "../profile-env.js";
 import { createSessionGuard } from "../session-guard.js";
 import { SessionStore } from "../session.js";
+import { listenBroker } from "../bot/broker/transport.js";
+import { BrokerRefusal } from "../bot/broker/refusal.js";
 
 const DEFAULT_ACCOUNT = "01DEFAULTACCOUNT0000000000";
 const TESTING_ACCOUNT = "01TESTINGACCOUNT0000000000";
@@ -26,6 +28,7 @@ const ENV_KEYS = [
   "TRUSTY_SQUIRE_PROFILE",
   "TRUSTY_SQUIRE_ACCOUNT_ID",
   "TRUSTY_SQUIRE_PROFILES_DIR",
+  "TRUSTY_SQUIRE_PROFILE_DIR",
   "XDG_CONFIG_HOME",
 ] as const;
 
@@ -163,6 +166,16 @@ describe("createSessionGuard with TRUSTY_SQUIRE_PROFILE", () => {
     expect(await guard.bind()).toMatchObject({ account_id: DEFAULT_ACCOUNT });
   });
 
+  it("lets a pinned account id win over an explicit profile", async () => {
+    const guard = createSessionGuard({
+      openStorage: async () => new SessionStore(sessionFile),
+      accountId: DEFAULT_ACCOUNT,
+      profile: "missing",
+    });
+    expect(await guard.bind()).toMatchObject({ account_id: DEFAULT_ACCOUNT });
+    expect(await guard.inspect()).toEqual({ problem: null });
+  });
+
   it("ignores the env when the caller opts out (the shared broker)", async () => {
     process.env.TRUSTY_SQUIRE_PROFILE = "missing";
     const guard = createSessionGuard({
@@ -222,6 +235,7 @@ describe("openSession with TRUSTY_SQUIRE_PROFILE", () => {
   });
 
   it("lets an explicit profile or ephemeral context override the env", async () => {
+    await bindProfile("work", DEFAULT_ACCOUNT);
     process.env.TRUSTY_SQUIRE_PROFILE = "testing";
     const { transport, opened } = fakeTransport();
     await (await openSession({ url: "https://example.test", transport, profile: "work" })).close();
@@ -230,6 +244,56 @@ describe("openSession with TRUSTY_SQUIRE_PROFILE", () => {
     expect(opened[1]).toMatchObject({ ephemeral: true });
     expect(opened[1]).not.toHaveProperty("profile");
   });
+
+  it("refuses an explicit named profile with no binding before reaching the broker", async () => {
+    const { transport, opened } = fakeTransport();
+    const capabilities = vi.spyOn(transport, "capabilities");
+    await expect(
+      openSession({ url: "https://example.test", transport, profile: "work" }),
+    ).rejects.toMatchObject({ code: "profile_unbound" });
+    expect(capabilities).not.toHaveBeenCalled();
+    expect(opened).toEqual([]);
+  });
+
+  it.each(["explicit", "env"] as const)(
+    "sends the %s profile's bound account to the broker",
+    async (source) => {
+      await bindProfile("work", TESTING_ACCOUNT);
+      if (source === "env") process.env.TRUSTY_SQUIRE_PROFILE = "work";
+      process.env.TRUSTY_SQUIRE_PROFILE_DIR = path.join(dir, "chrome-profile");
+      const sock = path.join(dir, "broker.sock");
+      const opens: Array<Record<string, unknown>> = [];
+      const connects: Array<Record<string, unknown>> = [];
+      const listener = await listenBroker(sock, {
+        connected: (_principal, params) => {
+          connects.push(params as Record<string, unknown>);
+          return { capabilities: BROKER_CAPABILITIES };
+        },
+        call: async (_principal, method, params) => {
+          if (method === "open") opens.push(params);
+          throw new BrokerRefusal("stop", "fixture");
+        },
+        disconnect: async () => undefined,
+      });
+      try {
+        await expect(
+          openSession({
+            url: "https://example.test",
+            socketPath: sock,
+            ...(source === "explicit" ? { profile: "work" } : {}),
+          }),
+        ).rejects.toMatchObject({ code: "stop" });
+      } finally {
+        await listener.close();
+        delete process.env.TRUSTY_SQUIRE_PROFILE_DIR;
+      }
+      expect(opens).toHaveLength(1);
+      expect(opens[0]).toMatchObject({
+        profile: "work",
+        account: expect.objectContaining({ accountId: TESTING_ACCOUNT }),
+      });
+    },
+  );
 
   it("leaves the default profile alone for TRUSTY_SQUIRE_PROFILE=default", async () => {
     process.env.TRUSTY_SQUIRE_PROFILE = "default";

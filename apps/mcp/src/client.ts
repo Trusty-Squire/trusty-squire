@@ -54,7 +54,7 @@ import type {
 import { composeOperatorSignals } from "./bot/request-cancellation.js";
 import type { CallerCaptureSink, VaultProviderId } from "./bot/vault/types.js";
 import { createSessionGuard, type SessionGuard } from "./session-guard.js";
-import { PROFILE_ENV_VAR, resolveProfileFromEnv } from "./profile-env.js";
+import { resolveProfileFromEnv } from "./profile-env.js";
 
 export const CLIENT_SDK_VERSION = 1 as const;
 
@@ -568,8 +568,8 @@ function defaultGuardForAccount(account?: BrokerAccount): Pick<SessionGuard, "bi
 }
 
 /**
- * Guard for a session pinned by TRUSTY_SQUIRE_PROFILE: it serves only the
- * account bound to that profile and refuses (never returns null) when the
+ * Guard for a session on a named profile (explicit or from
+ * TRUSTY_SQUIRE_PROFILE): it serves only the account bound to that profile and refuses (never returns null) when the
  * profile, its binding, or that account's session is missing, so the broker is
  * never reached without the pinned account.
  */
@@ -581,7 +581,7 @@ function pinnedProfileGuard(profile: string): Pick<SessionGuard, "bind"> {
       if (session?.agent_session_token === undefined || session.account_id === undefined) {
         throw new BrokerRefusal(
           "account_session_missing",
-          `${PROFILE_ENV_VAR}=${profile} is bound to account ${guard.boundAccountId() ?? "(unknown)"}, ` +
+          `Profile "${profile}" is bound to account ${guard.boundAccountId() ?? "(unknown)"}, ` +
             `but that account has no session on this machine. Run ` +
             `\`npx @trusty-squire/mcp connect --profile-name=${profile}\`. Refusing to fall back to the default account.`,
         );
@@ -624,8 +624,13 @@ export async function openSession(options: OpenClientSessionOptions): Promise<Sq
       : undefined;
   const profile = options.profile ?? envProfile;
   let guard: Pick<SessionGuard, "bind"> | undefined = options.guard;
-  if (guard === undefined && options.account === undefined && envProfile !== undefined) {
-    guard = pinnedProfileGuard(envProfile);
+  if (
+    guard === undefined &&
+    options.account === undefined &&
+    profile !== undefined &&
+    profile !== "default"
+  ) {
+    guard = pinnedProfileGuard(profile);
     // Fail closed before touching the broker, whichever transport is in use.
     await guard.bind();
   }

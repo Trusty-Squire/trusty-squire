@@ -27,9 +27,11 @@ export async function runRelay(): Promise<void> {
   // A relay pinned to a named profile waits for the broker to acknowledge it
   // before forwarding anything, so it never runs against the default account.
   const profile = resolveProfileFromEnv();
+  const accountId = (process.env.TRUSTY_SQUIRE_ACCOUNT_ID ?? "").trim();
   const identityLine = encodeRelayIdentity({
     agentId,
     ...(profile !== undefined ? { profile } : {}),
+    ...(accountId.length > 0 ? { accountId } : {}),
   });
 
   const controller = new AbortController();

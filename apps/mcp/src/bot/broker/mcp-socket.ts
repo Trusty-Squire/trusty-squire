@@ -58,7 +58,10 @@ async function bind(server: NetServer, path: string): Promise<void> {
 export async function listenSharedMcp(
   operator: OperatorBroker,
   path = sharedMcpSocketPath(),
-  makeGuard: (options: { profile: string | null }) => SessionGuard = createSessionGuard,
+  makeGuard: (options: {
+    profile: string | null;
+    accountId?: string | undefined;
+  }) => SessionGuard = createSessionGuard,
 ): Promise<{ close(): Promise<void> }> {
   const parent = dirname(path);
   await mkdir(parent, { recursive: true, mode: 0o700 });
@@ -105,7 +108,11 @@ export async function listenSharedMcp(
         // A relay pinned by TRUSTY_SQUIRE_PROFILE serves only that profile's
         // account; a bad or unbound profile is reported on every tool call by
         // the guard rather than falling back to the broker's own account.
-        const guard = makeGuard({ profile: profile ?? null });
+        // The relay's own TRUSTY_SQUIRE_ACCOUNT_ID wins over the profile; the
+        // broker's env account never applies to a pinned connection.
+        const guard = makeGuard(
+          profile === undefined ? { profile: null } : { profile, accountId: identity?.accountId },
+        );
         if (profile !== undefined) socket.write(`${relayProfileAck(profile)}\n`);
         const owner = new InProcessOperatorPrincipal(
           { agentId, clientId: randomUUID() },

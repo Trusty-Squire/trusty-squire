@@ -44,7 +44,7 @@ export async function resolveProfileAccountId(
   if (accountId === null) {
     throw new BrokerRefusal(
       "profile_unbound",
-      `Profile "${profile}" (${PROFILE_ENV_VAR}=${profile}) has no connected Trusty Squire account. ` +
+      `Profile "${profile}" has no connected Trusty Squire account. ` +
         `Run \`npx @trusty-squire/mcp connect --new-profile=${profile}\` (or --profile-name=${profile} ` +
         `if it already exists) to connect it. Refusing to fall back to the default profile.`,
     );
