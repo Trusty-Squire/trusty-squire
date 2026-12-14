@@ -141,7 +141,7 @@ export type CeremonyTerminalOutcome = "completed" | "expired" | "failed";
 
 /** What a ceremony call answers for start/get/join. */
 export type CeremonyView =
-  | { state: "none" }
+  | { state: "none"; brokerRelogin?: true }
   | {
       state: "live";
       confirm_url: string;
@@ -409,7 +409,7 @@ export class BrokerCeremonyHost {
         throw new BrokerRefusal("ceremony_active", "Finish sign-in on the other profile first.");
       }
       return this.live === null || this.live.request.profile !== request.profile
-        ? { state: "none" }
+        ? { state: "none", brokerRelogin: true }
         : await this.join(this.live, request, request.agentConfigs);
     }
     return await this.start(request);

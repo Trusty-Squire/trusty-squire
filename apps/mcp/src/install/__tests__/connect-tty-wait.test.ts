@@ -8,7 +8,7 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vite
 import { connect, waitForBrokerCeremony } from "../cli.js";
 import { listenBroker } from "../../bot/broker/transport.js";
 import type { CeremonyView } from "../../bot/broker/ceremony.js";
-import { profilePathIdentity } from "../../bot/profile.js";
+import { acquireProfileOperationGuard, profilePathIdentity } from "../../bot/profile.js";
 
 const SHORT_URL = "https://trustysquire.ai/c/aB3dE5fG7h";
 const CONFIRM_URL = "https://trustysquire.ai/install?token=setup-wait-1";
@@ -328,7 +328,7 @@ describe("connect CLI trimmed output + TTY wait gating", () => {
 
   async function startFakeCeremonyBroker(
     onGet?: (count: number, params: Record<string, unknown>) => Promise<CeremonyView>,
-    options: { joinLive?: boolean } = {},
+    options: { joinLive?: boolean; requests?: Record<string, unknown>[] } = {},
   ) {
     const actions: string[] = [];
     let getCount = 0;
@@ -339,6 +339,7 @@ describe("connect CLI trimmed output + TTY wait gating", () => {
         if (method === "ceremony") {
           const action = String(params.action ?? "");
           actions.push(action);
+          options.requests?.push(params);
           if (action === "join") {
             return options.joinLive
               ? {
@@ -436,6 +437,33 @@ describe("connect CLI trimmed output + TTY wait gating", () => {
       expect(rawStderr).not.toContain("\x1b[?7h");
       expect(rawStderr).not.toContain("\x1b[?25l");
     }
+  });
+
+  it("uses the legacy provider logout request when the installed broker lacks relogin support", async () => {
+    setTty(false);
+    const requests: Record<string, unknown>[] = [];
+    await startFakeCeremonyBroker(undefined, { requests });
+    // A running Chrome owns this profile. The older broker must sign out in its tab.
+    const lease = acquireProfileOperationGuard(profileDir);
+    try {
+      await connect({
+        command: "connect",
+        target: "claude-code",
+        apiBase: "https://api.example.test",
+        skipBrowser: false,
+        forceRelogin: true,
+        forceReloginProvider: "google",
+        noRegistry: false,
+        noInteractive: true,
+      });
+    } finally {
+      lease.release();
+    }
+    expect(requests).toEqual([
+      { action: "join", agentConfigs: [] },
+      expect.objectContaining({ action: "start", forceReloginProviders: ["google"] }),
+    ]);
+    expect(requests[1]).not.toHaveProperty("forceRelogin");
   });
 
   it("waits interactively in a TTY and matches the exact verbatim output contract", async () => {

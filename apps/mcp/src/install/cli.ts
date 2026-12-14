@@ -63,7 +63,7 @@ import {
   requestBrokerCeremony,
   sharedBrowserDisclosureWarning,
 } from "../bot/google-login.js";
-import type { CeremonyView } from "../bot/broker/ceremony.js";
+import { prepareCeremonyRelogin, type CeremonyView } from "../bot/broker/ceremony.js";
 import { namedTunnelConfig, printRemoteSignInBanner } from "../bot/xvfb-display.js";
 import { type OAuthProviderId } from "../bot/oauth-providers.js";
 import {
@@ -934,7 +934,9 @@ async function connect(args: Argv, argv: readonly string[] = []): Promise<void> 
         });
         try {
           await installBrokerService(brokerProfileDir);
-          live = await liveBrokerCeremony(brokerProfileDir, agentConfigs, args);
+          live = args.forceRelogin
+            ? null
+            : await liveBrokerCeremony(brokerProfileDir, agentConfigs, args);
         } finally {
           brokerSpinner.stop();
         }
@@ -1177,6 +1179,8 @@ async function runConnectInstall(
   });
   let claim: InstallClaimResult;
   try {
+    const brokerDir = args.profileName ? CHROME_PROFILE_DIR : profileDir;
+    const relogin = args.forceRelogin ? await negotiateRelogin(brokerDir, args) : {};
     // Detect egress class so the asn rides along in the install payload
     // (API uses it to correlate captcha failures with network class).
     // Best-effort: a failure returns null and the install continues.
@@ -1205,8 +1209,9 @@ async function runConnectInstall(
     };
     claim = await runInstallClaim(args.apiBase, agentIdentity, baseSession, args.skipBrowser, {
       applyServerPrefs: true,
-      profileDir: args.profileName ? CHROME_PROFILE_DIR : profileDir,
+      profileDir: brokerDir,
       ...ceremonyTarget(args),
+      ...relogin,
       agentConfigs: [...agentConfigs],
       placed,
       ...(args.forceReloginProvider === undefined
@@ -1323,11 +1328,33 @@ async function runConnectInstall(
   closeConnect(targetsLabel, wantInteractive);
 }
 
+async function negotiateRelogin(profileDir: string, args: Argv) {
+  // Equal package versions can speak different ceremony protocols. An empty
+  // join waits for pending starts without adding agent configs to a live sign-in.
+  const view = await requestBrokerCeremony(profileDir, { action: "join", agentConfigs: [] });
+  if (view.state !== "none") {
+    throw new BrokerRefusal("ceremony_active", "Finish the open sign-in before forcing a new one.");
+  }
+  const force = args.forceReloginProvider ?? ("all" as const);
+  if (view.brokerRelogin) return { forceRelogin: force };
+  if (args.profileName) {
+    throw new BrokerRefusal(
+      "broker_outdated",
+      "Restart the browser service before refreshing a named profile.",
+    );
+  }
+  // Older brokers only understand provider logout through the sign-in tab.
+  const providers = await prepareCeremonyRelogin(profileDir, force);
+  if (providers.length && args.skipBrowser) {
+    throw new BrokerRefusal("profile_busy", "Close Chrome or retry without --skip-browser.");
+  }
+  return providers.length ? { forceReloginProviders: providers } : {};
+}
+
 function ceremonyTarget(args: Argv) {
   return {
     ...(args.profileName ? { profile: args.profileName } : {}),
     ...(args.newProfile ? { reservedProfile: true as const } : {}),
-    ...(args.forceRelogin ? { forceRelogin: args.forceReloginProvider ?? ("all" as const) } : {}),
   };
 }
 
@@ -1774,6 +1801,7 @@ async function runInstallClaim(
     placed: BrowserPlacementSlot;
     reportSignInOpen: (confirm_url: string, browser_location: ConnectBrowserLocation) => void;
     forceRelogin?: "all" | OAuthProviderId;
+    forceReloginProviders?: OAuthProviderId[];
   },
 ): Promise<InstallClaimResult> {
   const initiate = await installInitiate(apiBase, agentIdentity, baseSession.machine_token ?? null);
@@ -1806,6 +1834,9 @@ async function runInstallClaim(
     ...(namedTunnel !== null ? { namedTunnel } : {}),
     ...(options.requestedProvider === "github" ? { requestedProvider: "github" as const } : {}),
     ...(options.forceRelogin ? { forceRelogin: options.forceRelogin } : {}),
+    ...(options.forceReloginProviders
+      ? { forceReloginProviders: options.forceReloginProviders }
+      : {}),
     finalize: {
       baseSession,
       applyServerPrefs: options.applyServerPrefs,
@@ -1814,7 +1845,10 @@ async function runInstallClaim(
   });
   if (view.state === "live") {
     options.placed.value = view.browser_location;
-    return { kind: "handed_off", ceremony: view };
+    return {
+      kind: "handed_off",
+      ceremony: options.forceReloginProviders ? { ...view, deferredRelogin: true } : view,
+    };
   }
   // A tab no human can see is a tab no human can complete; when it provably
   // cannot be shown, waiting out the deadline would only burn it.

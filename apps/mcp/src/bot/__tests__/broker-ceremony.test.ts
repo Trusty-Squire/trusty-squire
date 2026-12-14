@@ -323,7 +323,7 @@ describe("broker-owned connect ceremony", () => {
     expect(h.tabs).toHaveLength(1);
     h.setStatus({ status: "pending" });
     releaseTab();
-    await expect(join).resolves.toEqual({ state: "none" });
+    await expect(join).resolves.toEqual({ state: "none", brokerRelogin: true });
     const [opened, reused] = await Promise.all([first, second]);
     expect(opened).toMatchObject({ state: "live", reused: false });
     expect(reused).toMatchObject({ state: "live", reused: true });
@@ -345,6 +345,7 @@ describe("broker-owned connect ceremony", () => {
       );
       await expect(h.host.call({ action: "join", agentConfigs: [] })).resolves.toEqual({
         state: "none",
+        brokerRelogin: true,
       });
       await expect(
         h.host.call({ action: "join", profile: "work", agentConfigs: [] }),

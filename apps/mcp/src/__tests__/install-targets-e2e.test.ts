@@ -273,7 +273,7 @@ async function emulateBrokerCeremony(
   profileDir: string,
   request: CeremonyRequest,
 ): Promise<CeremonyView> {
-  if (request.action !== "start") return { state: "none" };
+  if (request.action !== "start") return { state: "none", brokerRelogin: true };
   const logout = request.forceRelogin
     ? await prepareCeremonyRelogin(profileDir, request.forceRelogin)
     : [];
@@ -624,8 +624,6 @@ describe("connect --target=<agent> writes a valid config", () => {
       vi.mocked(detectProviderSessionsFromProfile).mockClear();
       vi.mocked(requestBrokerCeremony).mockImplementation(async (_profileDir, request) => {
         if (request.action === "join") {
-          if (request.forceRelogin)
-            throw new BrokerRefusal("ceremony_active", "Finish sign-in first.");
           return {
             state: "live",
             confirm_url: "https://test.invalid/install?token=first_code",
@@ -662,10 +660,14 @@ describe("connect --target=<agent> writes a valid config", () => {
         else await result;
         expect(requestBrokerCeremony).toHaveBeenCalledWith(expect.any(String), {
           action: "join",
-          ...(forceRelogin ? { forceRelogin: "all" } : {}),
-          agentConfigs: [
-            expect.objectContaining({ target: "hermes", configPath: AGENTS.hermes.config_path() }),
-          ],
+          agentConfigs: forceRelogin
+            ? []
+            : [
+                expect.objectContaining({
+                  target: "hermes",
+                  configPath: AGENTS.hermes.config_path(),
+                }),
+              ],
         });
         expect(detectProviderSessionsFromProfile).not.toHaveBeenCalled();
         expect(installInitiate).not.toHaveBeenCalled();
