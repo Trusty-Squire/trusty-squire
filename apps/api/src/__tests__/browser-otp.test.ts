@@ -911,6 +911,215 @@ describe("server-derived browser-otp & TOTP vault lifecycle", () => {
     expect(rec2?.failureCode).toBe("audit_failed");
   });
 
+  it("expires abandoned claiming reservations consistently across polling, resume, and late workers", async () => {
+    const created = await server.inject({
+      method: "POST",
+      url: "/v1/vault/credentials/manual",
+      headers: { cookie: webCookie },
+      payload: {
+        service: "abandoned.example.com",
+        auth_strategy: "username_password",
+        login_hosts: ["abandoned.example.com"],
+        fields: { login: "alice", password: "pw", totp_secret: TOTP_SEED },
+        require_vouchflow_for_2fa: true,
+      },
+    });
+    const reference = created.json().reference as string;
+
+    const makeApproved = async (): Promise<string> => {
+      const started = await server.inject({
+        method: "POST",
+        url: "/v1/vault/browser-otp",
+        headers: { authorization: `Bearer ${agentToken}` },
+        payload: {
+          reference,
+          current_host: "https://abandoned.example.com/2fa",
+          encrypted_response_public_key: brokerPublicKey,
+        },
+      });
+      const id = started.json().approval_id as string;
+      const ceremony = (
+        await server.inject({ method: "GET", url: `/v1/vault/otp-approvals/${id}/ceremony` })
+      ).json();
+      expect(
+        (
+          await server.inject({
+            method: "POST",
+            url: `/v1/vault/otp-approvals/${id}/approve`,
+            payload: { jws: await signMandate(ceremony.payload, TOTP_RELEASE_VOUCH_CONTEXT) },
+          })
+        ).statusCode,
+      ).toBe(200);
+      return id;
+    };
+
+    // Case 1: Worker reserves approval (approved -> claiming) and dies; clock advances past expiry.
+    // Poll first, then retry — both must report "expired", never "approved" or 409 already_consumed.
+    const id1 = await makeApproved();
+    const claim1 = await deps.totpReleaseApprovalStore.claim(id1, accountId);
+    expect(claim1.kind).toBe("claimed");
+    const id2 = await makeApproved();
+    const claim2 = await deps.totpReleaseApprovalStore.claim(id2, accountId);
+    expect(claim2.kind).toBe("claimed");
+
+    // Advance past the 5-minute approval TTL.
+    nowMs += 6 * 60 * 1000;
+
+    const poll1 = await server.inject({
+      method: "GET",
+      url: `/v1/vault/otp-approvals/${id1}`,
+      headers: { authorization: `Bearer ${agentToken}` },
+    });
+    expect(poll1.statusCode).toBe(200);
+    expect(poll1.json().status).toBe("expired");
+    const ceremony1 = await server.inject({
+      method: "GET",
+      url: `/v1/vault/otp-approvals/${id1}/ceremony`,
+    });
+    expect(ceremony1.statusCode).toBe(200);
+    expect(ceremony1.json().status).toBe("expired");
+    const retry1 = await server.inject({
+      method: "POST",
+      url: "/v1/vault/browser-otp",
+      headers: { authorization: `Bearer ${agentToken}` },
+      payload: {
+        reference,
+        current_host: "https://abandoned.example.com/2fa",
+        encrypted_response_public_key: brokerPublicKey,
+        approval_id: id1,
+      },
+    });
+    expect(retry1.statusCode).toBe(200);
+    expect(retry1.json().status).toBe("expired");
+    expect(retry1.json().encrypted_code).toBeUndefined();
+    const rec1 = await deps.totpReleaseApprovalStore.getById(id1);
+    expect(rec1?.status).toBe("failed");
+    expect(rec1?.failureCode).toBe("expired");
+    expect(rec1?.deliveredAt).toBeNull();
+
+    // Case 2: Retry first on an abandoned claiming row past expiry, then poll.
+    const retry2 = await server.inject({
+      method: "POST",
+      url: "/v1/vault/browser-otp",
+      headers: { authorization: `Bearer ${agentToken}` },
+      payload: {
+        reference,
+        current_host: "https://abandoned.example.com/2fa",
+        encrypted_response_public_key: brokerPublicKey,
+        approval_id: id2,
+      },
+    });
+    expect(retry2.statusCode).toBe(200);
+    expect(retry2.json().status).toBe("expired");
+    expect(retry2.json().encrypted_code).toBeUndefined();
+    const poll2 = await server.inject({
+      method: "GET",
+      url: `/v1/vault/otp-approvals/${id2}`,
+      headers: { authorization: `Bearer ${agentToken}` },
+    });
+    expect(poll2.statusCode).toBe(200);
+    expect(poll2.json().status).toBe("expired");
+
+    // Case 3: Worker pauses during the audit write until AFTER expiry, so completeDelivery()
+    // itself rejects finalization (row expired) and no code is returned.
+    const id3 = await makeApproved();
+    const origRecord = deps.vaultAuditStore.record.bind(deps.vaultAuditStore);
+    let releaseAudit!: () => void;
+    let enteredAudit!: () => void;
+    const auditPaused = new Promise<void>((resolve) => {
+      enteredAudit = resolve;
+    });
+    const auditGate = new Promise<void>((resolve) => {
+      releaseAudit = resolve;
+    });
+    const auditSpy = vi
+      .spyOn(deps.vaultAuditStore, "record")
+      .mockImplementation(async (event) => {
+        if (event.type === VAULT_AUDIT_TYPES.totpReleased && event.payload.outcome === "success") {
+          enteredAudit();
+          await auditGate;
+        }
+        return origRecord(event);
+      });
+
+    const lateWorkerPromise = server.inject({
+      method: "POST",
+      url: "/v1/vault/browser-otp",
+      headers: { authorization: `Bearer ${agentToken}` },
+      payload: {
+        reference,
+        current_host: "https://abandoned.example.com/2fa",
+        encrypted_response_public_key: brokerPublicKey,
+        approval_id: id3,
+      },
+    });
+    await auditPaused;
+    nowMs += 6 * 60 * 1000;
+    releaseAudit();
+    const lateWorkerRes = await lateWorkerPromise;
+    auditSpy.mockRestore();
+
+    expect(lateWorkerRes.statusCode).toBe(200);
+    expect(lateWorkerRes.json().status).toBe("expired");
+    expect(lateWorkerRes.json().encrypted_code).toBeUndefined();
+    const rec3 = await deps.totpReleaseApprovalStore.getById(id3);
+    expect(rec3?.status).toBe("failed");
+    expect(rec3?.failureCode).toBe("expired");
+    expect(rec3?.deliveredAt).toBeNull();
+
+    // Case 4: Worker pauses during vault decryption until AFTER expiry (and a poller expires it
+    // first); resuming worker neither logs a success audit nor returns a code.
+    const id4 = await makeApproved();
+    const origRetrieve = deps.vault.retrieveForAgentBrowserFill.bind(deps.vault);
+    let releaseDecrypt!: () => void;
+    let enteredDecrypt!: () => void;
+    const decryptPaused = new Promise<void>((resolve) => {
+      enteredDecrypt = resolve;
+    });
+    const decryptGate = new Promise<void>((resolve) => {
+      releaseDecrypt = resolve;
+    });
+    const decryptSpy = vi
+      .spyOn(deps.vault, "retrieveForAgentBrowserFill")
+      .mockImplementation(async (...args) => {
+        enteredDecrypt();
+        await decryptGate;
+        return origRetrieve(...args);
+      });
+
+    const lateDecryptPromise = server.inject({
+      method: "POST",
+      url: "/v1/vault/browser-otp",
+      headers: { authorization: `Bearer ${agentToken}` },
+      payload: {
+        reference,
+        current_host: "https://abandoned.example.com/2fa",
+        encrypted_response_public_key: brokerPublicKey,
+        approval_id: id4,
+      },
+    });
+    await decryptPaused;
+    nowMs += 6 * 60 * 1000;
+    const poll4 = await server.inject({
+      method: "GET",
+      url: `/v1/vault/otp-approvals/${id4}`,
+      headers: { authorization: `Bearer ${agentToken}` },
+    });
+    expect(poll4.json().status).toBe("expired");
+    releaseDecrypt();
+    const lateDecryptRes = await lateDecryptPromise;
+    decryptSpy.mockRestore();
+
+    expect(lateDecryptRes.statusCode).toBe(200);
+    expect(lateDecryptRes.json().status).toBe("expired");
+    expect(lateDecryptRes.json().encrypted_code).toBeUndefined();
+    const audits4 = (await deps.vaultAuditStore.list(accountId)).filter(
+      (e) => e.payload.approval_id === id4,
+    );
+    expect(audits4.some((e) => e.payload.outcome === "success")).toBe(false);
+    expect(audits4.filter((e) => e.payload.outcome === "expired")).toHaveLength(1);
+  });
+
   it("does not block third-party external vault reveals for fields named otp_secret or totp", async () => {
     const extServer = await buildServer({
       deps,

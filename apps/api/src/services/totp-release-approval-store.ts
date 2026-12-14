@@ -74,8 +74,11 @@ export interface TotpReleaseApprovalStore {
   deny(id: string, now: Date): Promise<TotpReleaseDenyResult>;
   /** Atomically reserve approved → claiming, exactly once (does not set deliveredAt). */
   claim(id: string, accountId: string): Promise<TotpReleaseClaimResult>;
-  /** Finalize claiming → consumed after sealed code is ready and success audit has landed. */
-  completeDelivery(id: string): Promise<void>;
+  /**
+   * Finalize claiming → consumed after sealed code is ready and success audit has landed.
+   * Returns true only when this call updated the live (unexpired) claiming row.
+   */
+  completeDelivery(id: string, now?: Date): Promise<boolean>;
   /** Record a post-claim delivery failure so the approval never appears consumed. */
   markDeliveryFailed(id: string, failureCode: string): Promise<void>;
   expire(id: string, now: Date): Promise<TotpReleaseExpireResult>;
@@ -170,7 +173,13 @@ export class InMemoryTotpReleaseApprovalStore implements TotpReleaseApprovalStor
   async expire(id: string, now: Date): Promise<TotpReleaseExpireResult> {
     const record = this.records.get(id);
     if (record === undefined) return "already_terminal";
-    if (record.status !== "pending" && record.status !== "approved") return "already_terminal";
+    if (
+      record.status !== "pending" &&
+      record.status !== "approved" &&
+      record.status !== "claiming"
+    ) {
+      return "already_terminal";
+    }
     if (record.expiresAt > now) return "already_terminal";
     record.status = "failed";
     record.failureCode = "expired";
@@ -182,13 +191,19 @@ export class InMemoryTotpReleaseApprovalStore implements TotpReleaseApprovalStor
     if (record === undefined || record.accountId !== accountId) {
       return { kind: "not_found" };
     }
-    if (record.status === "consumed" || record.status === "claiming") {
+    if (record.status === "consumed") {
+      return { kind: "already_consumed", record: cloneRecord(record) };
+    }
+    const now = this.now();
+    if (record.status === "claiming") {
+      if (record.expiresAt <= now) {
+        return { kind: "expired", record: cloneRecord(record) };
+      }
       return { kind: "already_consumed", record: cloneRecord(record) };
     }
     if (record.status !== "approved") {
       return { kind: "not_approved", record: cloneRecord(record) };
     }
-    const now = this.now();
     if (record.expiresAt <= now) {
       return { kind: "expired", record: cloneRecord(record) };
     }
@@ -196,11 +211,14 @@ export class InMemoryTotpReleaseApprovalStore implements TotpReleaseApprovalStor
     return { kind: "claimed", record: cloneRecord(record) };
   }
 
-  async completeDelivery(id: string): Promise<void> {
+  async completeDelivery(id: string, now: Date = this.now()): Promise<boolean> {
     const record = this.records.get(id);
-    if (record === undefined || record.status !== "claiming") return;
+    if (record === undefined || record.status !== "claiming" || record.expiresAt <= now) {
+      return false;
+    }
     record.status = "consumed";
-    record.deliveredAt = this.now();
+    record.deliveredAt = now;
+    return true;
   }
 
   async markDeliveryFailed(id: string, failureCode: string): Promise<void> {

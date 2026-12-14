@@ -115,7 +115,11 @@ export class PrismaTotpReleaseApprovalStore implements TotpReleaseApprovalStore 
 
   async expire(id: string, now: Date): Promise<TotpReleaseExpireResult> {
     const settled = await this.prisma.totpReleaseApproval.updateMany({
-      where: { id, status: { in: ["pending", "approved"] }, expires_at: { lte: now } },
+      where: {
+        id,
+        status: { in: ["pending", "approved", "claiming"] },
+        expires_at: { lte: now },
+      },
       data: { status: "failed", failure_code: "expired" },
     });
     return settled.count === 1 ? "expired" : "already_terminal";
@@ -133,19 +137,25 @@ export class PrismaTotpReleaseApprovalStore implements TotpReleaseApprovalStore 
     const current = await this.getByIdForAccount(id, accountId);
     if (current === null) return { kind: "not_found" };
     if (claimed.count === 1) return { kind: "claimed", record: current };
-    if (current.status === "consumed" || current.status === "claiming") {
+    if (current.status === "consumed") {
+      return { kind: "already_consumed", record: current };
+    }
+    if (current.status === "claiming") {
+      if (current.expiresAt <= now) {
+        return { kind: "expired", record: current };
+      }
       return { kind: "already_consumed", record: current };
     }
     if (current.status === "approved") return { kind: "expired", record: current };
     return { kind: "not_approved", record: current };
   }
 
-  async completeDelivery(id: string): Promise<void> {
-    const now = this.now();
-    await this.prisma.totpReleaseApproval.updateMany({
-      where: { id, status: "claiming" },
+  async completeDelivery(id: string, now: Date = this.now()): Promise<boolean> {
+    const updated = await this.prisma.totpReleaseApproval.updateMany({
+      where: { id, status: "claiming", expires_at: { gt: now } },
       data: { status: "consumed", delivered_at: now },
     });
+    return updated.count === 1;
   }
 
   async markDeliveryFailed(id: string, failureCode: string): Promise<void> {

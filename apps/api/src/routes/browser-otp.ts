@@ -132,7 +132,13 @@ async function settleExpiredIfNeeded(
   now: Date,
 ): Promise<boolean> {
   if (record.expiresAt > now) return false;
-  if (record.status !== "pending" && record.status !== "approved") return false;
+  if (
+    record.status !== "pending" &&
+    record.status !== "approved" &&
+    record.status !== "claiming"
+  ) {
+    return false;
+  }
   const settled = await deps.totpReleaseApprovalStore.expire(record.id, now);
   if (settled === "expired") {
     await deps.vaultAuditStore.record({
@@ -232,9 +238,8 @@ export const registerBrowserOtpRoutes: FastifyPluginAsync<{
     publicKeyPem: string,
     mode: "auto" | "vouchflow",
     reply: FastifyReply,
-    approval?: { id: string; mandateId: string | null; signingDeviceId: string | null },
+    approval?: TotpReleaseApprovalRecord,
   ): Promise<void> {
-    const now = opts.deps.now?.() ?? new Date();
     const service = typeof selected.metadata.service === "string" ? selected.metadata.service : null;
     const recordFailure = async (
       failureCode: string,
@@ -291,7 +296,7 @@ export const registerBrowserOtpRoutes: FastifyPluginAsync<{
       });
       return;
     }
-    const generated = generateTotp(seed, now.getTime());
+    const generated = generateTotp(seed, (opts.deps.now?.() ?? new Date()).getTime());
     if (generated === null) {
       await recordFailure("invalid_totp_secret", "internal_error");
       reply.code(200).send({
@@ -308,6 +313,18 @@ export const registerBrowserOtpRoutes: FastifyPluginAsync<{
       await recordFailure("invalid_public_key", "internal_error");
       reply.code(400).send({ error: "invalid_public_key" });
       return;
+    }
+    if (approval !== undefined) {
+      const preAuditNow = opts.deps.now?.() ?? new Date();
+      if (approval.expiresAt <= preAuditNow) {
+        await settleExpiredIfNeeded(opts.deps, approval, preAuditNow);
+        reply.code(200).send({
+          status: "expired",
+          reference: selected.reference,
+          approval_id: approval.id,
+        });
+        return;
+      }
     }
     try {
       await opts.deps.vaultAuditStore.record({
@@ -336,9 +353,42 @@ export const registerBrowserOtpRoutes: FastifyPluginAsync<{
       throw err;
     }
     // Only mark consumed + delivered_at AFTER the sealed response is ready AND
-    // the success audit has landed.
+    // the success audit has landed, and confirm the live claiming row was updated
+    // before returning any code.
     if (approval !== undefined) {
-      await opts.deps.totpReleaseApprovalStore.completeDelivery(approval.id);
+      const finalizeNow = opts.deps.now?.() ?? new Date();
+      const finalized = await opts.deps.totpReleaseApprovalStore.completeDelivery(
+        approval.id,
+        finalizeNow,
+      );
+      if (!finalized) {
+        const latest = await opts.deps.totpReleaseApprovalStore.getByIdForAccount(
+          approval.id,
+          accountId,
+        );
+        if (latest !== null && (await settleExpiredIfNeeded(opts.deps, latest, finalizeNow))) {
+          reply.code(200).send({
+            status: "expired",
+            reference: selected.reference,
+            approval_id: approval.id,
+          });
+          return;
+        }
+        if (latest !== null && latest.status === "failed" && latest.failureCode === "expired") {
+          reply.code(200).send({
+            status: "expired",
+            reference: selected.reference,
+            approval_id: approval.id,
+          });
+          return;
+        }
+        reply.code(409).send({
+          error: "approval_not_finalized",
+          status: latest?.status ?? "failed",
+          approval_id: approval.id,
+        });
+        return;
+      }
     }
     reply.code(200).send({
       status: "available",
@@ -446,7 +496,23 @@ export const registerBrowserOtpRoutes: FastifyPluginAsync<{
         });
         return;
       }
-      if (record.status === "consumed" || record.status === "claiming") {
+      if (record.status === "claiming") {
+        if (await settleExpiredIfNeeded(opts.deps, record, now)) {
+          reply.code(200).send({
+            status: "expired",
+            reference: selected.reference,
+            approval_id: record.id,
+          });
+          return;
+        }
+        reply.code(409).send({
+          error: "approval_already_consumed",
+          status: record.status,
+          approval_id: record.id,
+        });
+        return;
+      }
+      if (record.status === "consumed") {
         reply.code(409).send({
           error: "approval_already_consumed",
           status: record.status,
@@ -480,6 +546,25 @@ export const registerBrowserOtpRoutes: FastifyPluginAsync<{
         return;
       }
       if (claim.kind !== "claimed") {
+        if (claim.record.status === "denied") {
+          reply.code(200).send({
+            status: "denied",
+            reference: selected.reference,
+            approval_id: record.id,
+          });
+          return;
+        }
+        if (claim.record.status === "failed") {
+          reply.code(200).send({
+            status: claim.record.failureCode === "expired" ? "expired" : "failed",
+            reference: selected.reference,
+            approval_id: record.id,
+            ...(claim.record.failureCode !== null
+              ? { failure_code: claim.record.failureCode }
+              : {}),
+          });
+          return;
+        }
         reply.code(202).send({
           status: "approval_pending",
           reference: selected.reference,
@@ -497,11 +582,7 @@ export const registerBrowserOtpRoutes: FastifyPluginAsync<{
         data.encrypted_response_public_key,
         "vouchflow",
         reply,
-        {
-          id: claim.record.id,
-          mandateId: claim.record.mandateId,
-          signingDeviceId: claim.record.signingDeviceId,
-        },
+        claim.record,
       );
       return;
     }
@@ -784,6 +865,10 @@ export const registerBrowserOtpRoutes: FastifyPluginAsync<{
         return;
       }
       const now = opts.deps.now?.() ?? new Date();
+      if (await settleExpiredIfNeeded(opts.deps, record, now)) {
+        reply.code(410).send({ error: "approval_expired" });
+        return;
+      }
       const result = await opts.deps.totpReleaseApprovalStore.deny(record.id, now);
       if (result === "expired") {
         await settleExpiredIfNeeded(opts.deps, record, now);
