@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import { useParams, useRouter } from "next/navigation";
+import { useParams } from "next/navigation";
 import { WrongAccountNotice } from "../../../components/WrongAccountNotice";
 import {
   ApprovalFrame,
@@ -16,13 +16,15 @@ import { errorText } from "../../../lib/error-text";
 import {
   approvalErrorMessage,
   DEVICE_ENROLLMENT_REQUIRED_MESSAGE,
-  getPairingState,
   isDeviceEnrollmentRequired,
+  isPasskeyRecoveryRequired,
+  isPaymentPasskeyUnavailable,
   isUnlinkedSigningDevice,
   pairDevice,
   registerEnrolledDevice,
   WRONG_ACCOUNT_DEVICE_MESSAGE,
 } from "../../../lib/pairing";
+import { navigateTo } from "../../../lib/navigation";
 import { getVouchflow } from "../../../lib/vouchflow";
 import {
   hostStatus,
@@ -105,7 +107,6 @@ function metadataChanges({ before, after }: MutationCeremony): ApprovalRow[] {
 
 export default function CredentialMutationApprovalPage() {
   const { id } = useParams<{ id: string }>();
-  const router = useRouter();
   const [ceremony, setCeremony] = useState<MutationCeremony | null>(null);
   const [busy, setBusy] = useState(false);
   const [denying, setDenying] = useState(false);
@@ -130,8 +131,8 @@ export default function CredentialMutationApprovalPage() {
       requireWindow();
       return;
     }
-    router.replace(loginUrl(`/vault/mutate/${encodeURIComponent(id)}`));
-  }, [id, inSheet, loginUrl, requireWindow, router]);
+    navigateTo(loginUrl(`/vault/mutate/${encodeURIComponent(id)}`));
+  }, [id, inSheet, loginUrl, requireWindow]);
 
   // A signed-in browser opening this link attempts an automatic first-time claim
   // (refreshes an already-claimed device or binds an unseen browser). Removed
@@ -202,12 +203,6 @@ export default function CredentialMutationApprovalPage() {
         }
         return;
       }
-      const pairing = await getPairingState();
-      if (!pairing.enrolled) {
-        if (inSheet) requireWindow();
-        else setNeedsPasskeySetup(true);
-        return;
-      }
       const signed = await getVouchflow().signPayload({
         context: "vault_credential_mutation",
         payload: ceremony.payload,
@@ -245,6 +240,11 @@ export default function CredentialMutationApprovalPage() {
         requireWindow();
         return;
       }
+      if (isPasskeyRecoveryRequired(caught) || isPaymentPasskeyUnavailable(caught)) {
+        if (inSheet) requireWindow();
+        else setNeedsPasskeySetup(true);
+        return;
+      }
       setError(approvalErrorMessage(caught, "Approval failed."));
     } finally {
       setBusy(false);
@@ -280,8 +280,8 @@ export default function CredentialMutationApprovalPage() {
     setBusy(true);
     setError(null);
     try {
-      await apiGet("/v1/vault/e2e");
       await pairDevice({ forceNew });
+      await apiGet("/v1/vault/e2e");
       // Setting up here needed a session (the /v1/vault/e2e probe above), so
       // this is the moment the new device can be claimed for the account — and
       // a claim that lands here counts, or the next refusal would send a human

@@ -24,6 +24,7 @@ const api = vi.hoisted(() => ({
 }));
 const router = vi.hoisted(() => ({ push: vi.fn(), replace: vi.fn() }));
 const vouchflow = vi.hoisted(() => ({ signPayload: vi.fn() }));
+const navigation = vi.hoisted(() => ({ navigateTo: vi.fn() }));
 const pairing = vi.hoisted(() => ({
   getPairingState: vi.fn(),
   pairDevice: vi.fn(),
@@ -50,6 +51,7 @@ vi.mock("../../../../lib/pairing", async (importOriginal) => ({
 vi.mock("../../../../lib/passkey", () => passkey);
 vi.mock("@trusty-squire/vault/e2e", () => e2e);
 
+vi.mock("../../../../lib/navigation", () => navigation);
 import CardMutationApprovalPage from "../page";
 
 const CEREMONY = {
@@ -169,7 +171,7 @@ describe("card mutation approval page", () => {
     render(<CardMutationApprovalPage />);
 
     await waitFor(() =>
-      expect(router.replace).toHaveBeenCalledWith("/login?next=/vault/mutate-card/card_mutation_1"),
+      expect(navigation.navigateTo).toHaveBeenCalledWith("/login?next=/vault/mutate-card/card_mutation_1"),
     );
     expect(api.apiPost).not.toHaveBeenCalled();
     expect(vouchflow.signPayload).not.toHaveBeenCalled();
@@ -217,7 +219,7 @@ describe("card mutation approval page", () => {
     render(<CardMutationApprovalPage />);
     await userEvent.setup().click(await screen.findByRole("button", { name: "Deny" }));
     await waitFor(() =>
-      expect(router.replace).toHaveBeenCalledWith("/login?next=/vault/mutate-card/card_mutation_1"),
+      expect(navigation.navigateTo).toHaveBeenCalledWith("/login?next=/vault/mutate-card/card_mutation_1"),
     );
     expect(screen.queryByText("Denied — no change made.")).toBeNull();
     expect(e2e.decryptCard).not.toHaveBeenCalled();
@@ -313,17 +315,17 @@ describe("card mutation approval page", () => {
     await user.type(expiry, "1230");
     await user.click(screen.getByRole("button", { name: "Save and confirm" }));
     await waitFor(() =>
-      expect(router.replace).toHaveBeenCalledWith("/login?next=/vault/mutate-card/card_mutation_1"),
+      expect(navigation.navigateTo).toHaveBeenCalledWith("/login?next=/vault/mutate-card/card_mutation_1"),
     );
   });
 
-  it("does not open the card when no passkey is enrolled", async () => {
-    render(<CardMutationApprovalPage />);
+  it("opens a card with a recoverable passkey when local enrollment state is empty", async () => {
     pairing.getPairingState.mockResolvedValue({ enrolled: false });
+    render(<CardMutationApprovalPage />);
     const user = userEvent.setup();
     await user.click(await screen.findByRole("button", { name: "Unlock & edit" }));
-    expect(e2e.decryptCard).not.toHaveBeenCalled();
-    expect(await screen.findByRole("button", { name: /set up passkey/i })).toBeTruthy();
+    await waitFor(() => expect(e2e.decryptCard).toHaveBeenCalledTimes(1));
+    expect(screen.queryByRole("button", { name: /set up passkey/i })).toBeNull();
   });
 
   it("renders a deletion confirmation for delete_card and signs without decrypting the card", async () => {
@@ -427,7 +429,7 @@ describe("card mutation approval page", () => {
     );
   });
 
-  it("stops approval and shows passkey recovery when device claim resolves to false", async () => {
+  it("signs with an available passkey when local device claim is absent", async () => {
     pairing.registerEnrolledDevice.mockResolvedValue(false);
 
     const deleteCeremony = {
@@ -449,13 +451,15 @@ describe("card mutation approval page", () => {
     const user = userEvent.setup();
     await user.click(approveBtn);
 
-    expect(await screen.findByRole("button", { name: /set up passkey/i })).toBeTruthy();
-    expect(screen.getByText(/couldn't verify this device's passkey/i)).toBeTruthy();
-    expect(vouchflow.signPayload).not.toHaveBeenCalled();
-    expect(api.apiPost).not.toHaveBeenCalled();
+    await waitFor(() => expect(vouchflow.signPayload).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(api.apiPost).toHaveBeenCalledWith(
+      "/v1/vault/card-mutation-approvals/card_mutation_1/approve",
+      { jws: "signed-card-mutation-jws" },
+    ));
+    expect(screen.queryByRole("button", { name: /set up passkey/i })).toBeNull();
   });
 
-  it("redirects to sign-in when claim retry fails with 401 instead of showing passkey setup", async () => {
+  it("redirects to sign-in when approval submission requires a session", async () => {
     pairing.registerEnrolledDevice.mockRejectedValue(
       new api.ApiError("web_session_required", 401),
     );
@@ -473,16 +477,17 @@ describe("card mutation approval page", () => {
       }
       return Promise.reject(new Error(`unexpected GET ${path}`));
     });
+    api.apiPost.mockRejectedValue(new api.ApiError("web_session_required", 401));
 
     render(<CardMutationApprovalPage />);
     const approveBtn = await screen.findByRole("button", { name: "Approve delete" });
     await userEvent.setup().click(approveBtn);
 
     await waitFor(() =>
-      expect(router.replace).toHaveBeenCalledWith("/login?next=/vault/mutate-card/card_mutation_1"),
+      expect(navigation.navigateTo).toHaveBeenCalledWith("/login?next=/vault/mutate-card/card_mutation_1"),
     );
     expect(screen.queryByRole("button", { name: /set up passkey/i })).toBeNull();
-    expect(vouchflow.signPayload).not.toHaveBeenCalled();
+    expect(vouchflow.signPayload).toHaveBeenCalledTimes(1);
   });
 
   it("shows passkey setup without redirecting when claim retry fails with 409 device_enrollment_required", async () => {

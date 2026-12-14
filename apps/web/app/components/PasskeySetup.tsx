@@ -46,7 +46,10 @@ export function PasskeySetup({
           !window.confirm(
             `Create a new passkey? A new passkey cannot unlock cards saved with the old one.${affected}`,
           )
-        ) return;
+        ) {
+          setError("Passkey setup was cancelled.");
+          return;
+        }
       }
       await onSetup(forceNew);
       setRecoveryRequired(false);

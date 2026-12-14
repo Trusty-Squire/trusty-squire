@@ -18,6 +18,7 @@ const api = vi.hoisted(() => {
 });
 const router = vi.hoisted(() => ({ push: vi.fn(), replace: vi.fn() }));
 const vouchflow = vi.hoisted(() => ({ signPayload: vi.fn() }));
+const navigation = vi.hoisted(() => ({ navigateTo: vi.fn() }));
 const pairing = vi.hoisted(() => ({
   getPairingState: vi.fn(),
   pairDevice: vi.fn(),
@@ -45,6 +46,7 @@ vi.mock("../../../../lib/pairing", async (importOriginal) => ({
   registerEnrolledDevice: pairing.registerEnrolledDevice,
 }));
 
+vi.mock("../../../../lib/navigation", () => navigation);
 import CredentialMutationApprovalPage from "../page";
 
 const ceremony = {
@@ -176,7 +178,7 @@ describe("credential mutation approval page", () => {
     render(<CredentialMutationApprovalPage />);
     await userEvent.setup().click(await screen.findByRole("button", { name: "Deny" }));
     await waitFor(() =>
-      expect(router.replace).toHaveBeenCalledWith("/login?next=/vault/mutate/mutation_1"),
+      expect(navigation.navigateTo).toHaveBeenCalledWith("/login?next=/vault/mutate/mutation_1"),
     );
     expect(screen.queryByText("Denied — no change made.")).toBeNull();
     expect(vouchflow.signPayload).not.toHaveBeenCalled();
@@ -221,7 +223,7 @@ describe("credential mutation approval page", () => {
     await userEvent.setup().click(await screen.findByRole("button", { name: "Approve edit" }));
 
     await waitFor(() =>
-      expect(router.replace).toHaveBeenCalledWith("/login?next=/vault/mutate/mutation_1"),
+      expect(navigation.navigateTo).toHaveBeenCalledWith("/login?next=/vault/mutate/mutation_1"),
     );
     expect(screen.queryByText(/mandate_signer_not_authorized/)).toBeNull();
     // One attempt, never a retry loop.
@@ -287,6 +289,9 @@ describe("credential mutation approval page", () => {
     pairing.getPairingState.mockResolvedValueOnce({ enrolled: false, deviceId: null });
     // The mount claim finds nothing enrolled yet; only the setup below claims.
     pairing.registerEnrolledDevice.mockResolvedValueOnce(false).mockResolvedValue(true);
+    vouchflow.signPayload.mockRejectedValueOnce(
+      Object.assign(new Error("recover passkey"), { code: "passkey_recovery_required" }),
+    );
     render(<CredentialMutationApprovalPage />);
     const user = userEvent.setup();
 
@@ -303,13 +308,29 @@ describe("credential mutation approval page", () => {
     expect(router.replace).not.toHaveBeenCalled();
   });
 
-  it("does not submit when no passkey is enrolled", async () => {
+  it("signs a recoverable passkey even when local enrollment state is empty", async () => {
     pairing.getPairingState.mockResolvedValue({ enrolled: false });
     render(<CredentialMutationApprovalPage />);
     const user = userEvent.setup();
     await user.click(await screen.findByRole("button", { name: "Approve edit" }));
-    expect(api.apiPost).not.toHaveBeenCalled();
-    expect(await screen.findByRole("button", { name: /set up passkey/i })).toBeTruthy();
+    await waitFor(() => expect(vouchflow.signPayload).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(api.apiPost).toHaveBeenCalledWith(
+      "/v1/vault/mutation-approvals/mutation_1/approve",
+      { jws: "signed-mutation-jws" },
+    ));
+    expect(screen.queryByRole("button", { name: /set up passkey/i })).toBeNull();
+  });
+
+  it("keeps the approval action after biometric cancellation", async () => {
+    vouchflow.signPayload.mockRejectedValue(
+      Object.assign(new Error("biometric_cancelled"), { code: "biometric_cancelled" }),
+    );
+    render(<CredentialMutationApprovalPage />);
+    await userEvent.setup().click(await screen.findByRole("button", { name: "Approve edit" }));
+
+    expect(await screen.findByText("Approval failed.")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Approve edit" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: /set up passkey/i })).toBeNull();
   });
 
   it("keeps a removed browser unclaimed on mount and requires explicit re-enrollment", async () => {
