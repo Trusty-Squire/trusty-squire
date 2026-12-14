@@ -79,6 +79,7 @@ export type ReplToolInput = z.infer<typeof replInputSchema>;
 
 export interface ReplToolResult {
   readonly ok: boolean;
+  readonly profile: string;
   readonly status?: "needs_owner_action";
   readonly needsOwnerAction?: NeedsOwnerActionStatus;
   readonly sessionId?: string;
@@ -214,6 +215,7 @@ function extractNeedsOwnerAction(
  * session so overlapping turns never spawn duplicate worker processes.
  */
 export class ReplToolRuntime {
+  private readonly profiles = new Map<string, string>();
   private readonly hostPromises = new Map<string, Promise<ReplWorkerHost>>();
   private readonly closingSessions = new Set<string>();
   private closed = false;
@@ -221,6 +223,7 @@ export class ReplToolRuntime {
   constructor(
     private readonly transport: ReplCapableForwarder,
     private readonly hostOptions?: WireReplWorkerHostOptions,
+    private readonly defaultProfile = "default",
   ) {}
 
   private assertNotClosing(sessionId: string): void {
@@ -308,6 +311,7 @@ export class ReplToolRuntime {
     //    before the turn (navigation to `url`, open landing) are carried into
     //    the turn result so a captcha hand-off is never dropped.
     let sessionId = "";
+    let profile = this.defaultProfile;
     const preTurnReceipts: BrokerCallReceipt[] = [];
     let openOwnerAction: NeedsOwnerActionStatus | undefined;
     if (args.sessionId !== undefined) {
@@ -337,6 +341,7 @@ export class ReplToolRuntime {
           "Connected broker transport cannot open REPL sessions",
         );
       }
+      profile = args.ephemeral === true ? "ephemeral" : (args.profile ?? this.defaultProfile);
       const openOpts = {
         ...(args.profile !== undefined ? { profile: args.profile } : {}),
         ...(args.ephemeral === true ? { ephemeral: true } : {}),
@@ -390,6 +395,7 @@ export class ReplToolRuntime {
         };
         return {
           ok: false,
+          profile,
           status: "needs_owner_action",
           needsOwnerAction,
           value: opened.observation,
@@ -404,10 +410,13 @@ export class ReplToolRuntime {
         };
       }
       sessionId = opened.sessionId;
+      this.profiles.set(sessionId, profile);
       openOwnerAction = landingOwnerAction(opened.observation, `${requestId}:open`);
     } else {
       sessionId = this.transport.defaultSessionId?.() ?? "";
     }
+
+    profile = this.profiles.get(sessionId) ?? profile;
 
     // 3. Run the turn in the OS-confined REPL worker over broker wire `rpc`.
     this.assertNotClosing(sessionId);
@@ -528,8 +537,10 @@ export class ReplToolRuntime {
         await host.close().catch(() => undefined);
       }
     }
+    if (closed || sessionExpired) this.profiles.delete(sessionId);
     return {
       ok: turn.ok,
+      profile,
       ...(needsOwnerAction !== undefined
         ? { status: "needs_owner_action" as const, needsOwnerAction }
         : {}),
@@ -549,6 +560,7 @@ export class ReplToolRuntime {
 
   async closeAll(): Promise<void> {
     this.closed = true;
+    this.profiles.clear();
     const pendingEntries = [...this.hostPromises.values()];
     this.hostPromises.clear();
     await Promise.allSettled(

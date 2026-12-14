@@ -562,8 +562,6 @@ export class OperatorBroker implements BrokerTransportPort {
       vaultRevealApprover?: VaultRevealApprover;
       /** Optional default durable Chrome profile dir for non-ephemeral Squirewright sessions (defaults to `currentProfileDir()`). */
       defaultProfileDir?: string;
-      /** When true, pin `defaultProfileDir` even if a managed named profile has a newer recorded sign-in. */
-      pinDefaultProfileDir?: boolean;
       /** Driver backend (Squirewright-only). */
       driverBackend?: DriverBackendKind;
       /** Optional remote CDP endpoint for Squirewright (overrides `BOT_CDP_ENDPOINT`). */
@@ -1351,7 +1349,6 @@ export class OperatorBroker implements BrokerTransportPort {
     input: {
       profile?: string | undefined;
       ephemeral?: boolean | undefined;
-      ceremony?: boolean | undefined;
     },
     accountId?: string | null,
   ): Promise<{
@@ -1367,23 +1364,12 @@ export class OperatorBroker implements BrokerTransportPort {
       };
     }
     const defaultProfileDir = this.config.defaultProfileDir ?? currentProfileDir();
-    // Both installed and on-demand brokers set `TRUSTY_SQUIRE_PROFILE_DIR` to
-    // identify the startup profile they serve, so it is startup config, never a
-    // user pin. Only connect ceremonies (which bind and finalize the broker's
-    // own profile), explicit config (`pinDefaultProfileDir`), or
-    // `TRUSTY_SQUIRE_PIN_PROFILE=1` pin `defaultProfileDir` against newer
-    // named-profile sign-ins.
-    const pinDefaultProfileDir =
-      input.ceremony === true ||
-      this.config.pinDefaultProfileDir === true ||
-      /^(?:1|true)$/i.test((process.env.TRUSTY_SQUIRE_PIN_PROFILE ?? "").trim());
     const resolvedDefault = await resolveDefaultDurableProfile({
       defaultProfileDir,
       ...(this.config.profilesRootDir !== undefined
         ? { profilesRootDir: this.config.profilesRootDir }
         : {}),
       ...(accountId !== undefined ? { accountId } : {}),
-      pinDefaultProfileDir,
     });
     if (input.profile !== undefined) {
       const profileDir = resolveNamedProfileDir(

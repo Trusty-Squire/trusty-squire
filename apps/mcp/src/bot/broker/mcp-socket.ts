@@ -7,6 +7,7 @@ import { ApiClient, playbookBaseUrl, registryBaseUrl } from "../../api-client.js
 import { ApprovalDecisionClaims } from "../../approval-decided-notifier.js";
 import { buildServer, createServerCallAdmission, runBoundedServerCleanup } from "../../server.js";
 import { shutdownDeadlineMs } from "../../server.js";
+import type { SessionData } from "../../session.js";
 import { createSessionGuard, type SessionGuard } from "../../session-guard.js";
 import type { OperatorBroker } from "./operator.js";
 import { InProcessOperatorPrincipal } from "./mcp-principal.js";
@@ -105,14 +106,9 @@ export async function listenSharedMcp(
       }
       if (rest.length) socket.unshift(rest);
       void (async () => {
-        // A relay pinned by TRUSTY_SQUIRE_PROFILE serves only that profile's
-        // account; a bad or unbound profile is reported on every tool call by
-        // the guard rather than falling back to the broker's own account.
-        // The relay's own TRUSTY_SQUIRE_ACCOUNT_ID wins over the profile; the
-        // broker's env account never applies to a pinned connection.
-        const guard = makeGuard(
-          profile === undefined ? { profile: null } : { profile, accountId: identity?.accountId },
-        );
+        // Ignore launch-time account IDs from both the daemon and legacy relays.
+        // A named relay reads the current binding for its chosen profile.
+        const guard = makeGuard({ profile: profile ?? null, accountId: undefined });
         if (profile !== undefined) socket.write(`${relayProfileAck(profile)}\n`);
         const owner = new InProcessOperatorPrincipal(
           { agentId, clientId: randomUUID() },
@@ -120,9 +116,7 @@ export async function listenSharedMcp(
           guard,
           profile,
         );
-        const loadApi = async () => {
-          const session =
-            profile !== undefined ? await guard.bind().catch(() => null) : await guard.bind();
+        const loadApi = async (session: SessionData | null) => {
           return session?.agent_session_token
             ? new ApiClient({
                 apiBaseUrl: session.api_base_url,
@@ -145,7 +139,7 @@ export async function listenSharedMcp(
         const admission = createServerCallAdmission();
         const connection = new AbortController();
         const server = await buildServer(
-          await loadApi(),
+          null,
           admission,
           loadApi,
           guard,
@@ -153,6 +147,8 @@ export async function listenSharedMcp(
           agentId,
           connection.signal,
           approvalClaims,
+          undefined,
+          profile,
         );
         const transport = new StdioServerTransport(socket, socket);
         let retired = false;

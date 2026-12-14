@@ -367,7 +367,7 @@ describe("provider identity discovery and latest-signed-in defaults", () => {
     expect(fallback.defaultGitHubUsername).toBe("lunchboxfortwo");
   });
 
-  it("selects the latest signed-in compatible profile by default unless pinned or bound to another account", async () => {
+  it("keeps the configured default when named profiles record newer sign-ins", async () => {
     const root = makeTempDir("ts-profiles-default-");
     const defaultDir = join(root, "chrome-profile");
     const profilesRoot = join(root, "profiles");
@@ -413,17 +413,17 @@ describe("provider identity discovery and latest-signed-in defaults", () => {
       accountId: "acct_b",
     });
 
-    const latest = await resolveDefaultDurableProfile({
+    const resolved = await resolveDefaultDurableProfile({
       defaultProfileDir: defaultDir,
       profilesRootDir: profilesRoot,
       accountId: "acct_a",
     });
-    expect(latest.profileDir).toBe(workDir);
-    expect(latest.profile).toBe("work");
-    expect(latest.profiles.map((p) => ({ name: p.name, isDefault: p.isDefault }))).toEqual([
-      { name: "work", isDefault: true },
+    expect(resolved.profileDir).toBe(defaultDir);
+    expect(resolved.profile).toBeNull();
+    expect(resolved.profiles.map((p) => ({ name: p.name, isDefault: p.isDefault }))).toEqual([
+      { name: "work", isDefault: false },
       { name: "personal", isDefault: false },
-      { name: null, isDefault: false },
+      { name: null, isDefault: true },
     ]);
     // Verify record persistence preserves pinned defaults and per-identity timestamps across updates.
     await recordProfileSignIn(workDir, {
@@ -439,16 +439,6 @@ describe("provider identity discovery and latest-signed-in defaults", () => {
     expect(updated?.githubSignIns).toEqual({
       "work-handle": "2026-12-11T12:00:00.000Z",
     });
-
-    // Explicit pin keeps defaultProfileDir even when a named profile is newer.
-    const pinned = await resolveDefaultDurableProfile({
-      defaultProfileDir: defaultDir,
-      profilesRootDir: profilesRoot,
-      accountId: "acct_a",
-      pinDefaultProfileDir: true,
-    });
-    expect(pinned.profileDir).toBe(defaultDir);
-    expect(pinned.profile).toBeNull();
   });
 
   it("keeps connect ceremonies on the requested startup profile and carries authenticated Google identity through completion (even when the finish page shows no email)", async () => {
@@ -1093,14 +1083,17 @@ describe("provider identity discovery and latest-signed-in defaults", () => {
     };
 
     try {
-      // 1. Even with TRUSTY_SQUIRE_PROFILE_DIR set (normal broker startup), omitted `profile`
-      //    routes to latest signed-in profile (`work`), and lower-slot recency wins for BOTH
-      //    browser.identities() AND Gmail verification!
+      const defaultSession = await openSession({ url: "https://example.test/login", transport });
+      expect(openedProfileDirs[0]).toBe(defaultDir);
+      expect((await defaultSession.identities()).result?.profile).toBeNull();
+      await defaultSession.close();
+
       const session = await openSession({
         url: "https://example.test/login",
+        profile: "work",
         transport,
       });
-      expect(openedProfileDirs[0]).toBe(workDir);
+      expect(openedProfileDirs[1]).toBe(workDir);
       const idReply = await session.identities();
       expect(idReply.ok).toBe(true);
       expect(idReply.result).toEqual({
@@ -1117,14 +1110,14 @@ describe("provider identity discovery and latest-signed-in defaults", () => {
         ],
         defaultGitHubUsername: "newer-gh",
         profiles: [
-          { name: "work", signedInAt: "2026-12-11T12:00:00.000Z", isDefault: true },
+          { name: "work", signedInAt: "2026-12-11T12:00:00.000Z", isDefault: false },
           {
             name: "personal",
             signedInAt: "2026-12-11T09:00:00.000Z",
             isDefault: false,
             defaultGoogleEmail: "pinned-personal@gmail.com",
           },
-          { name: null, signedInAt: null, isDefault: false },
+          { name: null, signedInAt: null, isDefault: true },
         ],
       } satisfies ProfileProviderIdentities);
       expect(JSON.stringify(idReply.result)).not.toContain(root);
@@ -1144,13 +1137,13 @@ describe("provider identity discovery and latest-signed-in defaults", () => {
       ]);
       await session.close();
 
-      // 2. Explicit `profile: "personal"` overrides the latest-signed-in default.
+      // An explicit profile keeps its own identities.
       const explicit = await openSession({
         url: "https://example.test/login",
         profile: "personal",
         transport,
       });
-      expect(openedProfileDirs[1]).toBe(personalDir);
+      expect(openedProfileDirs[2]).toBe(personalDir);
       const explicitIds = await explicit.identities();
       expect(explicitIds.result?.profile).toBe("personal");
       expect(explicitIds.result?.defaultGoogleEmail).toBe("pinned-personal@gmail.com");
@@ -1177,21 +1170,11 @@ describe("provider identity discovery and latest-signed-in defaults", () => {
       expect(JSON.stringify(ephIds.result)).not.toContain("pinned-personal@gmail.com");
       await ephemeral.close();
 
-      // 4. Explicit TRUSTY_SQUIRE_PIN_PROFILE=1 pins the startup default profile.
-      vi.stubEnv("TRUSTY_SQUIRE_PIN_PROFILE", "1");
-      const pinned = await openSession({
-        url: "https://example.test/login",
-        transport,
-      });
-      expect(openedProfileDirs[3]).toBe(defaultDir);
-      await pinned.close();
-      vi.stubEnv("TRUSTY_SQUIRE_PIN_PROFILE", "");
-
-      // 5. Sandboxed REPL worker can call `await browser.identities()`.
       const runtime = new ReplToolRuntime(transport);
       try {
         const turn = await runtime.execute({
           url: "https://example.test/login",
+          profile: "work",
           code: "return await browser.identities();",
           close: true,
         });

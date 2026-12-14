@@ -24,7 +24,13 @@ import {
   type ReplToolInput,
 } from "./tools/repl.js";
 import type { WireReplWorkerHostOptions } from "./bot/repl/worker-host.js";
-import { createSessionGuard, withServingAccountId, type SessionGuard } from "./session-guard.js";
+import type { SessionData } from "./session.js";
+import {
+  createSessionGuard,
+  withCallSession,
+  withServingAccountId,
+  type SessionGuard,
+} from "./session-guard.js";
 import { VERSION } from "./version.js";
 
 const SERVER_NAME = "trusty-squire";
@@ -81,11 +87,8 @@ export interface ServerCallAdmission extends ServerCallLifecycle {
   inFlightCount(): number;
 }
 
-// `connect` may complete while the host's stdio server is already running.
-// Keep the post-install read behind an injected loader so the call boundary can
-// pick up the account-bound session that Finish just published without making
-// an unauthenticated startup snapshot permanent for the server lifetime.
-export type AccountSessionLoader = () => Promise<ApiClient | null>;
+// Use the same session snapshot for the API client, broker RPCs, and result metadata.
+export type AccountSessionLoader = (session: SessionData | null) => Promise<ApiClient | null>;
 
 export function createServerCallAdmission(): ServerCallAdmission {
   let accepting = true;
@@ -153,10 +156,10 @@ export async function buildServer(
   connectionSignal?: AbortSignal,
   approvalClaims?: ApprovalDecisionClaims,
   replHostOptions?: WireReplWorkerHostOptions,
+  profile = "default",
 ): Promise<Server> {
-  let activeApi = api;
   const tools = buildToolRegistry();
-  const replRuntime = new ReplToolRuntime(operatorForwarder, replHostOptions);
+  const replRuntime = new ReplToolRuntime(operatorForwarder, replHostOptions, profile);
   const advertisedTools = tools.map((t) => ({
     name: t.name,
     description: t.description,
@@ -209,28 +212,11 @@ export async function buildServer(
           .join("; ")}`,
       );
     }
-    // Which account is this server serving? Sessions are stored per account, so
-    // a `connect` under a different account no longer overwrites this one — but
-    // this server must still refuse rather than fall back to another account's
-    // scope if its own entry is gone.
     if (sessionGuard !== undefined) {
       const report = await sessionGuard.inspect();
       if (report.problem !== null) {
         return errorContent(report.problem.code, report.problem.message);
       }
-    }
-    // The install ceremony publishes the agent token after the operator may
-    // already have launched this stdio server. Retry the canonical session
-    // read only while unauthenticated; once bound, keep the in-memory client
-    // for the rest of this server lifetime.
-    if (activeApi === null && loadPublishedAccountSession !== undefined) {
-      activeApi = await loadPublishedAccountSession();
-    }
-    if (activeApi === null) {
-      return errorContent(
-        "reconnect_required",
-        `This install isn't bound to an account. Run \`npx @trusty-squire/mcp connect\` to connect it.`,
-      );
     }
     if (callLifecycle !== undefined && !callLifecycle.started()) {
       return errorContent("server_unavailable", "server is shutting down");
@@ -240,7 +226,24 @@ export async function buildServer(
     const composed = composeOperatorSignals([extra.signal]);
     let lifecycleHeldByWork = false;
     try {
-      const callApi = activeApi;
+      const session =
+        loadPublishedAccountSession !== undefined && sessionGuard !== undefined
+          ? await sessionGuard.bind()
+          : undefined;
+      const callApi =
+        loadPublishedAccountSession === undefined
+          ? api
+          : await loadPublishedAccountSession(session ?? null);
+      if (callApi === null) {
+        return errorContent(
+          "reconnect_required",
+          `This install isn't bound to an account. Run \`npx @trusty-squire/mcp connect\` to connect it.`,
+        );
+      }
+      const accountId =
+        session === undefined
+          ? (sessionGuard?.boundAccountId() ?? null)
+          : (session?.account_id ?? null);
       callApi.setRequestingAgent(
         requestingAgent ?? server.getClientVersion()?.name ?? "unknown-agent",
       );
@@ -252,34 +255,35 @@ export async function buildServer(
           data: { message, ...data },
         });
       };
-      const invokeHandler = async () =>
-        await withOperatorRequestContext(
-          composed.signal,
-          async () =>
-            await withServingAccountId(
-              sessionGuard?.boundAccountId() ?? null,
-              async () =>
-                await tool.handler(parsed.data, callApi, {
-                  signal: composed.signal,
-                  notifyUser,
-                }),
-            ),
-          undefined,
-          { operationId },
-        );
-      const work =
+      const invoke = () =>
         tool.name === "repl"
           ? replRuntime.execute(parsed.data as ReplToolInput, {
               requestId: String(extra.requestId),
               signal: composed.signal,
               notifyUser,
             })
-          : invokeHandler();
+          : withOperatorRequestContext(
+              composed.signal,
+              async () =>
+                await withServingAccountId(accountId, async () =>
+                  await tool.handler(parsed.data, callApi, {
+                    signal: composed.signal,
+                    notifyUser,
+                  }),
+                ),
+              undefined,
+              { operationId },
+            );
+      const work = session === undefined ? invoke() : withCallSession(session, invoke);
       lifecycleHeldByWork = true;
       const trackedWork = work.finally(() => callLifecycle?.finished());
       const result = await awaitOperatorSettlement(trackedWork, composed.signal, 2_000);
       approvalNotifier.watch(tool.name, result, callApi);
-      return toolResultContent(result);
+      return toolResultContent(
+        result !== null && typeof result === "object" && !Array.isArray(result)
+          ? { profile, ...result, account_id: accountId }
+          : result,
+      );
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       const brokerUnavailable = err instanceof BrokerRefusal && err.code === "broker_unavailable";

@@ -407,7 +407,7 @@ async function expectDeprecatedExit(argv: string[]): Promise<string> {
   }
 }
 
-it("lists local identities and marks the most recent sign-in without printing paths or tokens", async () => {
+it("lists local identities and marks the configured default without printing paths or tokens", async () => {
   const output = vi.spyOn(console, "log").mockImplementation(() => {});
   try {
     await runCli(["profiles"]);
@@ -445,7 +445,7 @@ it("lists local identities and marks the most recent sign-in without printing pa
         {
           name: "default",
           connected: false,
-          is_default: false,
+          is_default: true,
           account_id: null,
           google_email: null,
           github_username: null,
@@ -454,7 +454,7 @@ it("lists local identities and marks the most recent sign-in without printing pa
         {
           name: "work",
           connected: true,
-          is_default: true,
+          is_default: false,
           account_id: "acct_work",
           google_email: null,
           github_username: "worker",
@@ -465,7 +465,7 @@ it("lists local identities and marks the most recent sign-in without printing pa
     output.mockClear();
     await runCli(["profiles"]);
     expect(output.mock.calls.flat().join("\n")).toBe(
-      "Trusty Squire\n\n  default  not connected\n* work     @worker   connected",
+      "Trusty Squire\n\n* default  not connected\n  work     @worker   connected",
     );
     await recordProfileSignIn(work, { signedInAt, signedInGoogleEmails: ["prior@example.com"] });
     await recordProfileSignIn(work, {
@@ -475,7 +475,7 @@ it("lists local identities and marks the most recent sign-in without printing pa
     output.mockClear();
     await runCli(["profiles"]);
     expect(output.mock.calls.flat().join("\n")).toContain(
-      "* work     current@example.com   connected",
+      "  work     current@example.com   connected",
     );
 
     const storage = await openSessionStorage();

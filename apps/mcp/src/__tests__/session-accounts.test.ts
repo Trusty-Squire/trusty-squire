@@ -342,7 +342,7 @@ describe("two concurrent servers, two accounts", () => {
     expect(await b.inspect()).toEqual({ problem: null });
   });
 
-  it("a server with no account in its launch env adopts the account it reads", async () => {
+  it("an unpinned guard follows the current machine account on each read", async () => {
     const store = new SessionStore(tmpFile);
     await store.write(entry(ACCOUNT_A, "tok_a"));
     const legacy = guardFor(undefined, 1905550);
@@ -350,9 +350,9 @@ describe("two concurrent servers, two accounts", () => {
     expect(await legacy.bind()).toMatchObject({ agent_session_token: "tok_a" });
     expect(legacy.boundAccountId()).toBe(ACCOUNT_A);
 
-    // Having adopted A, a later connect under B does not move it.
     await store.write(entry(ACCOUNT_B, "tok_b"));
-    expect(await legacy.bind()).toMatchObject({ agent_session_token: "tok_a" });
+    expect(await legacy.bind()).toMatchObject({ agent_session_token: "tok_b" });
+    expect(legacy.boundAccountId()).toBe(ACCOUNT_B);
   });
 
   it("fails loudly when its own account entry is removed, naming what is installed", async () => {

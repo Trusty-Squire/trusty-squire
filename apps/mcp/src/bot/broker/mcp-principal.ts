@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { withServingAccountId, type SessionGuard } from "../../session-guard.js";
+import { currentCallSession, withServingAccountId, type SessionGuard } from "../../session-guard.js";
 import { BrokerRefusal } from "./refusal.js";
 import type { OperatorBroker } from "./operator.js";
 import { withBrokerNotifier, type BrokerClient, type BrokerNotifier } from "./transport.js";
@@ -35,7 +35,8 @@ export class InProcessOperatorPrincipal implements OperatorRpcTransport {
   ) {}
 
   private async account(): Promise<BrokerAccount | undefined> {
-    const session = await this.guard.bind();
+    const scopedSession = currentCallSession();
+    const session = scopedSession === undefined ? await this.guard.bind() : scopedSession;
     return session?.account_id && session.agent_session_token && session.api_base_url
       ? {
           accountId: session.account_id,

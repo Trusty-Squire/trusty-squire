@@ -258,11 +258,6 @@ export interface ResolveDefaultDurableProfileOptions {
   readonly defaultProfileDir: string;
   readonly profilesRootDir?: string;
   readonly accountId?: string | null;
-  /**
-   * When true, the user explicitly pinned `defaultProfileDir` (distinct from
-   * normal broker startup configuration), so do not redirect to a named profile.
-   */
-  readonly pinDefaultProfileDir?: boolean;
 }
 
 export interface ResolvedDefaultDurableProfile {
@@ -273,17 +268,11 @@ export interface ResolvedDefaultDurableProfile {
 
 interface CandidateProfile {
   readonly name: string | null;
-  readonly dir: string;
   readonly record: ProfileSignInRecord | null;
   readonly signedInMs: number;
 }
 
-/**
- * Resolve which durable Chrome profile should be used when a session open omits
- * `profile`. Unless `pinDefaultProfileDir` is set, the compatible profile with
- * the most recent recorded sign-in wins (default profile breaks ties and serves
- * as the fallback when no sign-in timestamps exist).
- */
+/** Return the configured default and the compatible profiles available by name. */
 export async function resolveDefaultDurableProfile(
   options: ResolveDefaultDurableProfileOptions,
 ): Promise<ResolvedDefaultDurableProfile> {
@@ -304,7 +293,6 @@ export async function resolveDefaultDurableProfile(
     defaultRecord !== null ? Date.parse(defaultRecord.signedInAt) : Number.NEGATIVE_INFINITY;
   const defaultCandidate: CandidateProfile = {
     name: null,
-    dir: options.defaultProfileDir,
     record: defaultRecord,
     signedInMs: Number.isFinite(defaultSignedInMs) ? defaultSignedInMs : Number.NEGATIVE_INFINITY,
   };
@@ -336,30 +324,9 @@ export async function resolveDefaultDurableProfile(
     const signedInMs = record !== null ? Date.parse(record.signedInAt) : Number.NEGATIVE_INFINITY;
     candidates.push({
       name: entry.name,
-      dir,
       record,
       signedInMs: Number.isFinite(signedInMs) ? signedInMs : Number.NEGATIVE_INFINITY,
     });
-  }
-
-  let selected: CandidateProfile = defaultCandidate;
-  if (options.pinDefaultProfileDir !== true) {
-    let best: CandidateProfile | null = null;
-    for (const candidate of candidates) {
-      if (!Number.isFinite(candidate.signedInMs)) continue;
-      if (
-        best === null ||
-        candidate.signedInMs > best.signedInMs ||
-        (candidate.signedInMs === best.signedInMs && candidate.name === null)
-      ) {
-        best = candidate;
-      }
-    }
-    if (best !== null) {
-      selected = best;
-    } else if (!defaultCompatible && candidates.length > 0) {
-      selected = candidates[0]!;
-    }
   }
 
   const ordered = [...candidates].sort((a, b) => {
@@ -375,7 +342,7 @@ export async function resolveDefaultDurableProfile(
   const profiles: ProfileSummary[] = ordered.map((candidate) => ({
     name: candidate.name,
     signedInAt: candidate.record?.signedInAt ?? null,
-    isDefault: candidate.dir === selected.dir,
+    isDefault: candidate.name === null,
     ...(candidate.record?.defaultGoogleEmail !== undefined
       ? { defaultGoogleEmail: candidate.record.defaultGoogleEmail }
       : {}),
@@ -385,8 +352,8 @@ export async function resolveDefaultDurableProfile(
   }));
 
   return {
-    profileDir: selected.dir,
-    profile: selected.name,
+    profileDir: options.defaultProfileDir,
+    profile: null,
     profiles,
   };
 }

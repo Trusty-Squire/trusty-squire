@@ -307,12 +307,16 @@ broker builds (and caches per connection) the API client for it at that call.
 Driving a tab names none. A ceremony open names none: enrollment CREATES an
 account rather than acting as one, so it passes through.
 
-The account is re-read per call by the forwarder, never cached on the
-connection: a session that outlives a re-enrollment acts as the freshly
-enrolled account on its next account-acting call. The profile's on-disk account
-binding is written and checked from the account an open names (the first one
-that acts as an account), so a profile can serve the enrollment ceremony before
-any account exists and still refuse a second account afterwards.
+Each MCP tool call reads the current machine session. A relay configured with
+`TRUSTY_SQUIRE_PROFILE` reads that named profile's current account binding.
+Browser opens use the broker's configured default directory unless the caller
+selects a profile or requests an ephemeral context. MCP REPL and vault results
+include `profile` and `account_id` for the call.
+
+Broker clients send the account per call, so an existing session can use
+fresh enrollment credentials on its next account-acting call. The first open
+that names an account establishes the profile binding. Later opens check that
+binding, and a completed sign-in ceremony can replace it.
 `broker-only-path-acceptance.test.ts` proves both behaviours against a real
 broker, real Chrome, and real MCP stdio servers.
 

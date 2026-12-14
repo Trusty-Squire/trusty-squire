@@ -843,7 +843,6 @@ describe.runIf(CHROME_BINARY !== null)(
         const operator = new OperatorBroker({
           registryBaseUrl: apiProxy.origin,
           defaultProfileDir: profileDir,
-          pinDefaultProfileDir: true,
           squirewrightHeadless: true,
           cookieFlushHoldMs: 50,
         });
@@ -1057,7 +1056,6 @@ describe.runIf(CHROME_BINARY !== null)(
       const operator = new OperatorBroker({
         registryBaseUrl: fixture.origin,
         defaultProfileDir: profileDir,
-        pinDefaultProfileDir: true,
         squirewrightHeadless: !HAS_XVFB,
         cookieFlushHoldMs: 50,
       });

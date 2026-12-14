@@ -1,21 +1,5 @@
-// A server's account-scoped view of the session store.
-//
-// The store keeps one entry per account, so a `connect` under a second account
-// no longer overwrites the first account's binding. What remains is telling the
-// server WHICH account it is: it binds one at startup and reads only that
-// entry, so it can never fall back to another account's scope, and it says so
-// loudly if its own entry is removed.
-//
-// The account a server binds comes from TRUSTY_SQUIRE_ACCOUNT_ID — `connect`
-// writes it into the host agent's MCP config env, so an already-running server
-// keeps the account it was launched for even after a later connect installs a
-// different one. Without that env (a config written before this existed) it
-// falls back to the store's most recently connected account.
-//
-// TRUSTY_SQUIRE_PROFILE=<name> (when no account id is pinned) binds the account
-// recorded in that named profile's broker binding instead. A profile-pinned
-// guard never reads the store's current account: a missing profile or binding
-// is a refusal, not a fallback to the default.
+// Resolve the current machine session for unpinned callers. Explicit account
+// selections and named profile bindings instead read their own account entry.
 
 import {
   AccountSessionMissingError,
@@ -38,25 +22,26 @@ export interface SessionGuardReport {
 }
 
 export interface SessionGuard {
-  /** Read this server's account entry, adopting an account on first success. */
+  /** Read the session selected for this call. */
   bind(): Promise<SessionData | null>;
   /** Per-tool-call check; never throws. */
   inspect(): Promise<SessionGuardReport>;
-  /** The account this server is serving, once bound. */
+  /** The explicit binding or the account returned by the latest read. */
   boundAccountId(): string | null;
 }
 
-// The account THIS process is acting for, published by whoever owns the guard.
-//
-// Tools must read it from here and must NEVER fall back to the store's
-// current-account pointer: a server launched from a pre-pin config binds by
-// fallback, and re-resolving later would hand it whichever account connected
-// most recently — the original "acting as an account it never bound to"
-// defect. The launch env is a different thing and is a legitimate source: it
-// is the pinned value the guard itself starts from, and operator/CI paths
-// (skill CLI, direct registry publishes) run with no guard at all.
+// Account identity for tool handlers, scoped to the individual call.
 let servingAccount: string | null = null;
 const callAccount = new AsyncLocalStorage<string | null>();
+const callSession = new AsyncLocalStorage<SessionData | null>();
+
+export function withCallSession<T>(session: SessionData | null, work: () => T): T {
+  return callSession.run(session, work);
+}
+
+export function currentCallSession(): SessionData | null | undefined {
+  return callSession.getStore();
+}
 
 export async function withServingAccountId<T>(
   id: string | null,
@@ -131,49 +116,40 @@ export function createSessionGuard(
   // no "not installed yet" state: the profile already names its account.
   let served = false;
 
-  const resolvePinned = async (): Promise<void> => {
+  const selectedAccountId = async (): Promise<string | undefined> => {
     if (profileError !== undefined) throw profileError;
-    if (profile !== undefined && bound === null) {
-      bound = await resolveProfileAccountId(
-        profile,
-        options.profilesRootDir !== undefined ? { profilesRootDir: options.profilesRootDir } : {},
-      );
-    }
+    return profile === undefined
+      ? configured
+      : await resolveProfileAccountId(
+          profile,
+          options.profilesRootDir !== undefined ? { profilesRootDir: options.profilesRootDir } : {},
+        );
   };
-
-  const readOwn = async (storage: SessionStore): Promise<SessionData | null> =>
-    bound === null ? await storage.read() : await storage.read(bound);
 
   return {
     async bind(): Promise<SessionData | null> {
-      await resolvePinned();
+      const accountId = await selectedAccountId();
       const storage = await openStorage();
-      const data = await readOwn(storage);
-      if (
-        data !== null &&
-        data.agent_session_token !== undefined &&
-        data.account_id !== undefined
-      ) {
-        bound = data.account_id;
-        served = true;
-      }
+      const data = await storage.read(accountId);
+      bound = accountId ?? data?.account_id ?? null;
+      served ||= data?.agent_session_token !== undefined && data.account_id !== undefined;
       return data;
     },
 
     async inspect(): Promise<SessionGuardReport> {
-      if (pinned) {
-        try {
-          await resolvePinned();
-        } catch (err) {
-          return { problem: problemFrom(err) };
-        }
+      if (!pinned && (configured === undefined || !served)) return { problem: null };
+      let accountId: string | undefined;
+      try {
+        accountId = await selectedAccountId();
+      } catch (err) {
+        return { problem: problemFrom(err) };
       }
-      if (bound === null || (!served && !pinned)) return { problem: null };
+      if (accountId === undefined) return { problem: null };
       let storage: SessionStore;
       let data: SessionData | null;
       try {
         storage = await openStorage();
-        data = await storage.read(bound);
+        data = await storage.read(accountId);
       } catch {
         // A transient read failure is not evidence the account is gone. Stay
         // quiet and let the existing unauthenticated path report it.
@@ -181,7 +157,7 @@ export function createSessionGuard(
       }
       if (data !== null) return { problem: null };
       const available = await storage.listAccounts().catch(() => []);
-      const error = new AccountSessionMissingError(bound, available, self);
+      const error = new AccountSessionMissingError(accountId, available, self);
       return { problem: { code: error.code, message: error.message } };
     },
 
