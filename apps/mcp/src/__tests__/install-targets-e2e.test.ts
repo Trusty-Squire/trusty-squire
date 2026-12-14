@@ -2030,6 +2030,12 @@ describe("connect profile selection", () => {
       });
       await connect(parseArgs(["connect", "--json"]));
       expect(channel.terminal()).toMatchObject({ account: { id: "acct_A" } });
+      expect(channel.terminal()).not.toHaveProperty("profile_name");
+      await connect(parseArgs(["connect", "--profile=default", "--json"]));
+      expect(channel.terminal()).toMatchObject({
+        profile_name: "default",
+        account: { id: "acct_A" },
+      });
       await connect(parseArgs([...named, "--force-relogin"]));
       expect(clearBrowserProfile).toHaveBeenLastCalledWith(work);
       expect(clearProviderCookies).toHaveBeenLastCalledWith(work);
@@ -2040,26 +2046,70 @@ describe("connect profile selection", () => {
     }
   });
 
+  it("leaves a new reservation intact when an older waiter sees expiry", async () => {
+    const dir = path.join(tmpHome, ".trusty-squire", "profiles", "work");
+    const stdin = Object.getOwnPropertyDescriptor(process.stdin, "isTTY");
+    const stdout = Object.getOwnPropertyDescriptor(process.stdout, "isTTY");
+    Object.defineProperty(process.stdin, "isTTY", { value: true, configurable: true });
+    Object.defineProperty(process.stdout, "isTTY", { value: true, configurable: true });
+    const exit = vi.spyOn(process, "exit").mockImplementation((code) => {
+      throw new Error(`exit:${code}`);
+    });
+    vi.mocked(requestBrokerCeremony).mockImplementation(async (_, request) => {
+      if (request.action === "get") {
+        // The broker released the expired directory and another caller reserved it.
+        await fs.rmdir(dir);
+        await fs.mkdir(dir);
+        return {
+          state: "settled",
+          confirm_url: request.confirmUrl!,
+          outcome: "expired",
+          reason: "expired",
+        };
+      }
+      return pendingCeremony(request);
+    });
+    try {
+      await expect(connect(parseArgs(["connect", "--new-profile=work"]))).rejects.toThrow("exit:1");
+      expect((await fs.stat(dir)).isDirectory()).toBe(true);
+    } finally {
+      exit.mockRestore();
+      if (stdin) Object.defineProperty(process.stdin, "isTTY", stdin);
+      else Reflect.deleteProperty(process.stdin, "isTTY");
+      if (stdout) Object.defineProperty(process.stdout, "isTTY", stdout);
+      else Reflect.deleteProperty(process.stdout, "isTTY");
+    }
+  });
+
+  function pendingCeremony(request: CeremonyRequest): CeremonyView {
+    if (request.action !== "start") return { state: "none" };
+    return {
+      state: "live",
+      reused: false,
+      confirm_url: request.confirmUrl,
+      browser_location: { kind: "none" },
+    };
+  }
+
   it("retains detached reservations and releases failed starts without reusing an occupied name", async () => {
     const root = path.join(tmpHome, ".trusty-squire", "profiles");
-    const fresh = () => connect(parseArgs(["connect", "--new-profile", "--no-wait"]));
+    const fresh = (name: string) =>
+      connect(parseArgs(["connect", "--new-profile", name, "--no-wait"]));
     vi.mocked(requestBrokerCeremony).mockImplementation(async (_, request) =>
-      request.action === "start"
-        ? {
-            state: "live",
-            reused: false,
-            confirm_url: request.confirmUrl,
-            browser_location: { kind: "none" },
-          }
-        : { state: "none" },
+      pendingCeremony(request),
     );
-    await fresh();
-    expect(lastCeremonyStart().profile).toBe("profile-1");
+    const attempts = await Promise.allSettled([fresh("work"), fresh("work")]);
+    expect(attempts.filter((attempt) => attempt.status === "fulfilled")).toHaveLength(1);
+    const rejected = attempts.find((attempt) => attempt.status === "rejected");
+    expect(rejected?.reason.message).toContain('Profile "work" already exists');
+    expect(lastCeremonyStart().profile).toBe("work");
+    const calls = vi.mocked(requestBrokerCeremony).mock.calls.length;
+    await expect(fresh("work")).rejects.toThrow("Use --profile-name=work");
+    expect(requestBrokerCeremony).toHaveBeenCalledTimes(calls);
     refuseCeremonyStart(new Error("start failed"));
-    await expect(fresh()).rejects.toThrow("start failed");
-    expect(lastCeremonyStart().profile).toBe("profile-2");
-    expect((await fs.readdir(root)).filter((name) => name.startsWith("profile-"))).toEqual([
-      "profile-1",
-    ]);
+    await expect(fresh("staging")).rejects.toThrow("start failed");
+    expect(lastCeremonyStart().profile).toBe("staging");
+    expect((await fs.stat(path.join(root, "work"))).isDirectory()).toBe(true);
+    await expect(fs.stat(path.join(root, "staging"))).rejects.toMatchObject({ code: "ENOENT" });
   });
 });

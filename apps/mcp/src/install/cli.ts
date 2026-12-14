@@ -34,7 +34,7 @@ import {
   resolveNamedProfileDir,
   validateNamedProfileSlug,
 } from "../bot/profile-path.js";
-import { resolveDefaultDurableProfile } from "../bot/provider-identity.js";
+import { readProfileSignInRecord, resolveDefaultDurableProfile } from "../bot/provider-identity.js";
 import { readBrokerAccountBinding } from "../bot/broker/account-binding.js";
 import { cpSync, mkdirSync, rmdirSync, rmSync } from "node:fs";
 import { homedir } from "node:os";
@@ -107,6 +107,8 @@ const DEFAULT_API_BASE = process.env.TRUSTY_SQUIRE_API_BASE ?? "https://trusty-s
 type ProviderArg = "google" | "github";
 
 type Argv = {
+  // Explicit "default" is visible to the caller but never sent as a named profile.
+  explicitProfileName?: string;
   profileName?: string;
   newProfile?: boolean;
   command: string;
@@ -268,10 +270,19 @@ function parseArgs(argv: string[]): Argv {
       return value;
     };
     switch (flag) {
+      case "--new-profile":
       case "--profile":
       case "--profile-name": {
-        if (profileName !== undefined) rejectUsage("Specify a profile only once.");
+        if (profileName !== undefined) {
+          if (seen.has("--new-profile")) {
+            rejectUsage("--new-profile cannot be combined with --profile-name or --profile.");
+          }
+          rejectUsage("Specify a profile only once.");
+        }
         const value = attached ?? tokens[++i];
+        if (flag === "--new-profile" && (!value || value.startsWith("-"))) {
+          rejectUsage("--new-profile requires a name. Use --new-profile=<name>.");
+        }
         try {
           profileName = validateNamedProfileSlug(value);
         } catch {
@@ -309,7 +320,6 @@ function parseArgs(argv: string[]): Argv {
         forceReloginProvider = value;
         break;
       }
-      case "--new-profile":
       case "--skip-browser":
       case "--no-wait":
       case "--json":
@@ -324,10 +334,11 @@ function parseArgs(argv: string[]): Argv {
         break;
     }
   }
-  if (seen.has("--new-profile") && profileName !== undefined) {
-    rejectUsage("--new-profile cannot be combined with --profile-name or --profile.");
+  if (seen.has("--new-profile") && profileName === "default") {
+    rejectUsage('The name "default" is reserved. Use --profile-name=default to connect it.');
   }
   const args: Argv = {
+    ...(profileName ? { explicitProfileName: profileName } : {}),
     ...(profileName && profileName !== "default" ? { profileName } : {}),
     ...(seen.has("--new-profile") ? { newProfile: true } : {}),
     command: showHelp ? "help" : parsedCommand,
@@ -660,6 +671,13 @@ async function resolveConnectTargets(
   return await detectInstalledAgents();
 }
 
+// A ceremony records provider sign-ins without necessarily pinning a default identity.
+function latestSignIn(history?: Readonly<Record<string, string>>): string | null {
+  const entries = Object.entries(history ?? {});
+  entries.sort(([, a], [, b]) => Date.parse(b) - Date.parse(a));
+  return entries[0]?.[0] ?? null;
+}
+
 async function listProfiles(json = false): Promise<void> {
   const storage = await openSessionStorage();
   const local = await resolveDefaultDurableProfile({ defaultProfileDir: CHROME_PROFILE_DIR });
@@ -668,7 +686,10 @@ async function listProfiles(json = false): Promise<void> {
       .filter((p) => p.name !== "default")
       .map(async (p) => {
         const dir = p.name ? resolveNamedProfileDir(p.name) : CHROME_PROFILE_DIR;
-        const account = await readBrokerAccountBinding(dir);
+        const [account, record] = await Promise.all([
+          readBrokerAccountBinding(dir),
+          readProfileSignInRecord(dir),
+        ]);
         const session =
           account && p.name
             ? await storage.readAccountFile(account)
@@ -682,8 +703,8 @@ async function listProfiles(json = false): Promise<void> {
             session?.machine_token && session.agent_session_token && session.account_id === account,
           ),
           account_id: account,
-          google_email: p.defaultGoogleEmail ?? null,
-          github_username: p.defaultGitHubUsername ?? null,
+          google_email: record?.defaultGoogleEmail ?? latestSignIn(record?.googleSignIns),
+          github_username: record?.defaultGitHubUsername ?? latestSignIn(record?.githubSignIns),
           signed_in_at: p.signedInAt,
         };
       }),
@@ -720,38 +741,35 @@ async function listProfiles(json = false): Promise<void> {
   }
 }
 
-function reserveProfile(): string {
+function reserveProfile(name: string): string {
+  const dir = resolveNamedProfileDir(name);
   mkdirSync(namedProfilesRootDir(), { recursive: true, mode: 0o700 });
-  for (let index = 1; ; index++) {
-    const name = `profile-${index}`;
-    try {
-      mkdirSync(resolveNamedProfileDir(name), { mode: 0o700 });
-      return name;
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-    }
+  try {
+    mkdirSync(dir, { mode: 0o700 });
+    return dir;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+    throw new Error(`Profile "${name}" already exists. Use --profile-name=${name} to connect it.`);
   }
 }
 
 async function connect(args: Argv, argv: readonly string[] = []): Promise<void> {
   beginConnectRun();
   let reportProfileDir = CHROME_PROFILE_DIR;
-  let reservation: string | undefined;
+  const placed: BrowserPlacementSlot = { value: null, ownBrowserPid: null };
   const release = () => {
-    if (!reservation) return;
+    if (!placed.reservedProfileDir) return;
     try {
-      rmdirSync(reservation);
+      rmdirSync(placed.reservedProfileDir);
     } catch {
       // Only an empty, unclaimed reservation is safe to remove.
     }
-    reservation = undefined;
+    delete placed.reservedProfileDir;
   };
-  const placed: BrowserPlacementSlot = { value: null, ownBrowserPid: null };
   try {
     await ensureLatestVersion(argv);
-    if (args.newProfile) {
-      args = { ...args, profileName: reserveProfile() };
-      reservation = resolveNamedProfileDir(args.profileName);
+    if (args.newProfile && args.profileName) {
+      placed.reservedProfileDir = reserveProfile(args.profileName);
       process.once("exit", release);
     }
     const { agents, wantInteractive } = await prepareConnect(args);
@@ -854,7 +872,7 @@ async function connect(args: Argv, argv: readonly string[] = []): Promise<void> 
       }
     }
     const brokerProfileDir = profilePathIdentity(
-      args.profileName ? CHROME_PROFILE_DIR : context.profileDir,
+      args.explicitProfileName ? CHROME_PROFILE_DIR : context.profileDir,
     );
     const canonicalProfileDir = args.profileName
       ? resolveNamedProfileDir(args.profileName)
@@ -1025,7 +1043,7 @@ function emitConnectStatus(
 ): void {
   emitConnectReport(
     buildConnectReport({
-      ...(args.profileName ? { profileName: args.profileName } : {}),
+      ...(args.explicitProfileName ? { profileName: args.explicitProfileName } : {}),
       outcome: input.outcome,
       holder: snapshotConnectHolder(input.profileDir, input.ownBrowserPid ?? null),
       browser_location: input.browser_location,
@@ -1100,8 +1118,8 @@ async function settleAlreadyConnected(
       browser_location: { kind: "none" },
     });
     ui.success(
-      args.profileName
-        ? `Already connected (profile: ${args.profileName}).`
+      args.explicitProfileName
+        ? `Already connected (profile: ${args.explicitProfileName}).`
         : alreadyConnectedMessage(providers, targetsLabel),
     );
     printProviderState(providers);
@@ -1499,6 +1517,9 @@ async function reportCeremonyHandedOff(
   placed: BrowserPlacementSlot,
   targetsLabel?: string,
 ): Promise<void> {
+  // Once live, only the broker releases the reservation. By the time a waiter
+  // observes expiry another caller may already have reused the name.
+  delete placed.reservedProfileDir;
   placed.value = ceremony.browser_location;
   emitConnectStatus(args, {
     outcome: { kind: "sign_in_handed_off", confirm_url: ceremony.confirm_url },
@@ -1506,7 +1527,7 @@ async function reportCeremonyHandedOff(
     browser_location: ceremony.browser_location,
     ownBrowserPid: placed.ownBrowserPid,
   });
-  if (args.profileName) console.error(`Profile: ${args.profileName}\n`);
+  if (args.explicitProfileName) console.error(`Profile: ${args.explicitProfileName}\n`);
   if (ceremony.reused) ui.info("Sign-in already open:");
   if (ceremony.browser_location.kind === "virtual") {
     printRemoteSignInBanner(ceremony.browser_location.url);
@@ -1525,7 +1546,7 @@ async function reportCeremonyHandedOff(
 
   const result = await waitForBrokerCeremony({
     profileDir: args.profileName ? CHROME_PROFILE_DIR : profileDir,
-    ...(args.profileName ? { profileName: args.profileName } : {}),
+    ...(args.explicitProfileName ? { profileName: args.explicitProfileName } : {}),
     ceremony,
     ...(targetsLabel !== undefined ? { targetsLabel } : {}),
   });
@@ -1728,6 +1749,7 @@ async function ensureConsentRecorded(
 // `ownBrowserPid` is the Chrome this run launched, so the holder snapshot can
 // tell its own ceremony window apart from another session's.
 interface BrowserPlacementSlot {
+  reservedProfileDir?: string;
   value: ConnectBrowserLocation | null;
   ownBrowserPid: number | null;
 }
@@ -1888,7 +1910,7 @@ function printHelp(): void {
   console.warn(
     "  --profile-name=<name>          select a profile (alias --profile, default: default)",
   );
-  console.warn("  --new-profile                  allocate a new browser profile");
+  console.warn("  --new-profile=<name>           create a profile with a unique name");
   console.warn(`  --target=<${Object.keys(AGENTS).join("|")}>`);
   console.warn(
     `  --skip-browser               sign in with your own browser instead of the bot's Chrome`,

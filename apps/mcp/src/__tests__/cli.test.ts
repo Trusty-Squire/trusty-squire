@@ -193,9 +193,17 @@ describe("strict command flags", () => {
   it("selects named, default and new profiles", () => {
     for (const flag of ["--profile", "--profile-name"]) {
       expect(parseArgs(["connect", flag + "=work"]).profileName).toBe("work");
-      expect(parseArgs(["connect", flag, "default"]).profileName).toBeUndefined();
+      const explicit = parseArgs(["connect", flag, "default"]);
+      expect(explicit.profileName).toBeUndefined();
+      expect(explicit.explicitProfileName).toBe("default");
     }
-    expect(parseArgs(["connect", "--new-profile"]).newProfile).toBe(true);
+    for (const flags of [["--new-profile=work"], ["--new-profile", "work"]]) {
+      expect(parseArgs(["connect", ...flags])).toMatchObject({
+        newProfile: true,
+        profileName: "work",
+        explicitProfileName: "work",
+      });
+    }
     expect(parseArgs(["profiles", "--json"])).toMatchObject({ command: "profiles", json: true });
   });
 
@@ -225,7 +233,13 @@ describe("strict command flags", () => {
       argv: ["connect", "--profile-name=" + name],
       message: "Invalid profile",
     })),
-    { argv: ["connect", "--new-profile", "--profile=work"], message: "cannot be combined" },
+    { argv: ["connect", "--new-profile"], message: "requires a name" },
+    { argv: ["connect", "--new-profile", "--json"], message: "requires a name" },
+    { argv: ["connect", "--new-profile=default"], message: "reserved" },
+    { argv: ["connect", "--new-profile=../bad"], message: "Invalid profile" },
+    { argv: ["connect", "--new-profile=UPPER"], message: "Invalid profile" },
+    { argv: ["connect", "--new-profile=work", "--profile-name=work"], message: "cannot be combined" },
+    { argv: ["connect", "--profile=work", "--new-profile=test"], message: "cannot be combined" },
     { argv: ["connect", "--targte=codex"], message: "Valid flags" },
     { argv: ["settings", "--json"], message: "Valid flags" },
     { argv: ["logout", "--target=codex"], message: "Valid flags" },
@@ -362,7 +376,7 @@ it("lists local identities and marks the most recent sign-in without printing pa
     const work = resolveNamedProfileDir("work");
     const signedInAt = "2026-12-10T12:00:00.000Z";
     await rebindBrokerProfileAccount(work, "acct_work");
-    await recordProfileSignIn(work, { signedInAt, defaultGitHubUsername: "worker" });
+    await recordProfileSignIn(work, { signedInAt, signedInGitHubUsernames: ["worker"] });
     await (
       await openSessionStorage()
     ).write({
@@ -402,6 +416,14 @@ it("lists local identities and marks the most recent sign-in without printing pa
     expect(output.mock.calls.flat().join("\n")).toBe(
       "Trusty Squire\n\n  default  not connected\n* work     @worker   connected",
     );
+    await recordProfileSignIn(work, { signedInAt, signedInGoogleEmails: ["prior@example.com"] });
+    await recordProfileSignIn(work, {
+      signedInAt: "2026-12-11T12:00:00.000Z",
+      signedInGoogleEmails: ["current@example.com"],
+    });
+    output.mockClear();
+    await runCli(["profiles"]);
+    expect(output.mock.calls.flat().join("\n")).toContain("* work     current@example.com   connected");
   } finally {
     output.mockRestore();
   }
