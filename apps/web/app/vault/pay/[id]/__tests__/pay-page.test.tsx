@@ -16,6 +16,7 @@ const api = vi.hoisted(() => {
   return { ApiError, apiGet: vi.fn(), apiPost: vi.fn() };
 });
 const router = vi.hoisted(() => ({ push: vi.fn(), replace: vi.fn() }));
+const navigation = vi.hoisted(() => ({ navigateTo: vi.fn() }));
 const vouchflow = vi.hoisted(() => ({ signPayload: vi.fn() }));
 const vault = vi.hoisted(() => ({ decryptCard: vi.fn() }));
 const pairing = vi.hoisted(() => ({
@@ -30,6 +31,7 @@ vi.mock("next/navigation", () => ({
   useRouter: () => router,
   usePathname: () => "/vault/pay/appr_1",
 }));
+vi.mock("../../../../lib/navigation", () => navigation);
 
 vi.mock("../../../../lib/api", () => ({
   ApiError: api.ApiError,
@@ -365,7 +367,7 @@ describe("pay page — JIT add-card ceremony", () => {
     await userEvent.setup().click(await screen.findByRole("button", { name: "Deny" }));
 
     await waitFor(() =>
-      expect(router.replace).toHaveBeenCalledWith("/login?next=/vault/pay/appr_1"),
+      expect(navigation.navigateTo).toHaveBeenCalledWith("/login?next=/vault/pay/appr_1"),
     );
   });
 
@@ -599,9 +601,25 @@ describe("pay page — single payment authorization", () => {
     expect(router.push).not.toHaveBeenCalled();
   });
 
-  it("uses OAuth only as the setup fallback when no PRF passkey is enrolled", async () => {
+  it("signs and approves directly without OAuth when local IndexedDB enrollment is cold", async () => {
     bound = true;
-    pairing.getPairingState.mockResolvedValue({ enrolled: false });
+    pairing.getPairingState.mockResolvedValue({ enrolled: false, deviceId: null });
+    render(<PaymentApprovalPage />);
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole("button", { name: /Approve payment/ }));
+    await waitFor(() => expect(vouchflow.signPayload).toHaveBeenCalledTimes(1));
+    expect(await screen.findByText("Approved — completing checkout.")).toBeTruthy();
+    expect(navigation.navigateTo).not.toHaveBeenCalled();
+  });
+
+  it("uses OAuth only as the setup fallback when signPayload reports recovery required", async () => {
+    bound = true;
+    vouchflow.signPayload.mockRejectedValueOnce(
+      Object.assign(new Error("Recovery required"), {
+        code: "passkey_recovery_required",
+        reason: "unregistered_passkey",
+      }),
+    );
     render(<PaymentApprovalPage />);
     const user = userEvent.setup();
     await user.click(await screen.findByRole("button", { name: /Approve payment/ }));
@@ -614,6 +632,94 @@ describe("pay page — single payment authorization", () => {
     expect(
       api.apiPost.mock.calls.some(([path]) => path === "/v1/pay/approvals/appr_1/approve"),
     ).toBe(false);
+  });
+
+  it("preserves Approve payment on cold-cache not_found_or_cancelled while offering setup", async () => {
+    bound = true;
+    vouchflow.signPayload.mockRejectedValueOnce(
+      Object.assign(new Error("Passkey recovery could not complete."), {
+        code: "passkey_recovery_required",
+        reason: "not_found_or_cancelled",
+      }),
+    );
+    render(<PaymentApprovalPage />);
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole("button", { name: /Approve payment/ }));
+    expect(await screen.findByText(/cancelled or no passkey was found/i)).toBeTruthy();
+    expect(screen.getByRole("button", { name: /Approve payment/ })).toBeTruthy();
+    expect(screen.getByRole("button", { name: /Sign in and set up passkey/ })).toBeTruthy();
+  });
+
+  it("keeps Approve payment and hides setup when biometric signing is cancelled", async () => {
+    bound = true;
+    vouchflow.signPayload.mockRejectedValueOnce(
+      Object.assign(new Error("Cancelled"), { code: "biometric_cancelled" }),
+    );
+    render(<PaymentApprovalPage />);
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole("button", { name: /Approve payment/ }));
+    expect(await screen.findByText(/Passkey verification was cancelled/i)).toBeTruthy();
+    expect(screen.getByRole("button", { name: /Approve payment/ })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: /set up passkey/i })).toBeNull();
+  });
+
+  it("redirects top-level on 401 and keeps setup visible if claim returns false", async () => {
+    bound = true;
+    vouchflow.signPayload.mockRejectedValueOnce(
+      Object.assign(new Error("Recovery required"), {
+        code: "passkey_recovery_required",
+        reason: "unregistered_passkey",
+      }),
+    );
+    const originalGet = api.apiGet.getMockImplementation()!;
+    let e2eUnauthorized = true;
+    api.apiGet.mockImplementation((path: string) =>
+      path === "/v1/vault/e2e" && e2eUnauthorized
+        ? Promise.reject(new api.ApiError("web_session_required", 401))
+        : originalGet(path),
+    );
+    render(<PaymentApprovalPage />);
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole("button", { name: /Approve payment/ }));
+    await user.click(await screen.findByRole("button", { name: /Sign in and set up passkey/ }));
+
+    await waitFor(() =>
+      expect(navigation.navigateTo).toHaveBeenCalledWith("/login?next=/vault/pay/appr_1"),
+    );
+    expect(pairing.pairDevice).not.toHaveBeenCalled();
+
+    e2eUnauthorized = false;
+    pairing.registerEnrolledDevice.mockResolvedValueOnce(false);
+    await user.click(screen.getByRole("button", { name: /Sign in and set up passkey/ }));
+    expect(await screen.findByText(/couldn't verify this device's passkey/i)).toBeTruthy();
+    expect(screen.getByRole("button", { name: /Sign in and set up passkey/ })).toBeTruthy();
+  });
+
+  it("hands off to a window when passkey recovery fails inside an embedded payment sheet", async () => {
+    bound = true;
+    const parent = { postMessage: vi.fn() };
+    Object.defineProperty(window, "parent", { value: parent, configurable: true });
+    window.history.replaceState(
+      {},
+      "",
+      `/vault/pay/appr_1?embed=sheet&return_origin=${encodeURIComponent("https://app.example.test")}`,
+    );
+    try {
+      vouchflow.signPayload.mockRejectedValueOnce(
+        Object.assign(new Error("Passkey recovery could not complete."), {
+          code: "passkey_recovery_required",
+          reason: "not_found_or_cancelled",
+        }),
+      );
+      render(<PaymentApprovalPage />);
+      const user = userEvent.setup();
+      await user.click(await screen.findByRole("button", { name: /Approve payment/ }));
+      expect(await screen.findByRole("button", { name: "Continue in a new window" })).toBeTruthy();
+      expect(screen.queryByRole("button", { name: /set up passkey/i })).toBeNull();
+    } finally {
+      Object.defineProperty(window, "parent", { value: window, configurable: true });
+      window.history.replaceState({}, "", "/vault/pay/appr_1");
+    }
   });
 
   it("does not prepare or submit when the passkey cannot decrypt this account's card", async () => {

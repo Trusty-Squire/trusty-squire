@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import { useParams, useRouter } from "next/navigation";
+import { useParams } from "next/navigation";
 import { WrongAccountNotice } from "../../../components/WrongAccountNotice";
 import {
   ApprovalFrame,
@@ -13,13 +13,20 @@ import { PasskeySetup } from "../../../components/PasskeySetup";
 import { ApiError, apiGet, apiPost } from "../../../lib/api";
 import { credentialDisplayName } from "../../../lib/approval-display";
 import { errorText } from "../../../lib/error-text";
+import { navigateTo } from "../../../lib/navigation";
 import {
   approvalErrorMessage,
+  BIOMETRIC_CANCELLED_MESSAGE,
+  DEVICE_CLAIM_FAILED_MESSAGE,
   DEVICE_ENROLLMENT_REQUIRED_MESSAGE,
-  getPairingState,
+  isAmbiguousPasskeyRecovery,
+  isBiometricCancelled,
   isDeviceEnrollmentRequired,
+  isPasskeyRecoveryRequired,
+  isPaymentPasskeyUnavailable,
   isUnlinkedSigningDevice,
   pairDevice,
+  PASSKEY_RECOVERY_CANCELLED_OR_MISSING_MESSAGE,
   registerEnrolledDevice,
   WRONG_ACCOUNT_DEVICE_MESSAGE,
 } from "../../../lib/pairing";
@@ -105,11 +112,11 @@ function metadataChanges({ before, after }: MutationCeremony): ApprovalRow[] {
 
 export default function CredentialMutationApprovalPage() {
   const { id } = useParams<{ id: string }>();
-  const router = useRouter();
   const [ceremony, setCeremony] = useState<MutationCeremony | null>(null);
   const [busy, setBusy] = useState(false);
   const [denying, setDenying] = useState(false);
   const [needsPasskeySetup, setNeedsPasskeySetup] = useState(false);
+  const [offerPasskeySetup, setOfferPasskeySetup] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const fetchCeremony = useCallback(
@@ -130,8 +137,8 @@ export default function CredentialMutationApprovalPage() {
       requireWindow();
       return;
     }
-    router.replace(loginUrl(`/vault/mutate/${encodeURIComponent(id)}`));
-  }, [id, inSheet, loginUrl, requireWindow, router]);
+    navigateTo(loginUrl(`/vault/mutate/${encodeURIComponent(id)}`));
+  }, [id, inSheet, loginUrl, requireWindow]);
 
   // A signed-in browser opening this link attempts an automatic first-time claim
   // (refreshes an already-claimed device or binds an unseen browser). Removed
@@ -140,21 +147,20 @@ export default function CredentialMutationApprovalPage() {
   // immediate click never acts on stale enrollment state.
   type MountClaimOutcome = "claimed" | "unclaimed" | "enrollment_required";
   const claimPromiseRef = useRef<Promise<MountClaimOutcome> | null>(null);
-  const [deviceClaimed, setDeviceClaimed] = useState(false);
-  const [deviceEnrollmentRequired, setDeviceEnrollmentRequired] = useState(false);
+  const claimOutcomeRef = useRef<MountClaimOutcome>("unclaimed");
   useEffect(() => {
     const promise: Promise<MountClaimOutcome> = registerEnrolledDevice({ auto: true }).then(
       (claimed) => {
-        setDeviceClaimed(claimed);
-        if (claimed) setDeviceEnrollmentRequired(false);
-        return claimed ? "claimed" : "unclaimed";
+        const outcome: MountClaimOutcome = claimed ? "claimed" : "unclaimed";
+        claimOutcomeRef.current = outcome;
+        return outcome;
       },
       (caught) => {
         if (isDeviceEnrollmentRequired(caught)) {
-          setDeviceClaimed(false);
-          setDeviceEnrollmentRequired(true);
+          claimOutcomeRef.current = "enrollment_required";
           return "enrollment_required";
         }
+        claimOutcomeRef.current = "unclaimed";
         return "unclaimed";
       },
     );
@@ -180,14 +186,15 @@ export default function CredentialMutationApprovalPage() {
     if (ceremony === null || ceremony.status !== "pending") return;
     setBusy(true);
     setError(null);
-    let claimedNow = deviceClaimed;
-    let enrollmentRequiredNow = deviceEnrollmentRequired;
+    let claimedNow = claimOutcomeRef.current === "claimed";
+    let enrollmentRequiredNow = claimOutcomeRef.current === "enrollment_required";
     try {
       const mountClaim =
-        claimPromiseRef.current !== null ? await claimPromiseRef.current : "unclaimed";
-      claimedNow = deviceClaimed || mountClaim === "claimed";
+        claimPromiseRef.current !== null ? await claimPromiseRef.current : claimOutcomeRef.current;
+      claimedNow = claimOutcomeRef.current === "claimed" || mountClaim === "claimed";
       enrollmentRequiredNow =
-        !claimedNow && (deviceEnrollmentRequired || mountClaim === "enrollment_required");
+        !claimedNow &&
+        (claimOutcomeRef.current === "enrollment_required" || mountClaim === "enrollment_required");
 
       if (inSheet && !passkeysAllowedHere()) {
         requireWindow();
@@ -198,14 +205,9 @@ export default function CredentialMutationApprovalPage() {
           requireWindow();
         } else {
           setNeedsPasskeySetup(true);
+          setOfferPasskeySetup(false);
           setError(DEVICE_ENROLLMENT_REQUIRED_MESSAGE);
         }
-        return;
-      }
-      const pairing = await getPairingState();
-      if (!pairing.enrolled) {
-        if (inSheet) requireWindow();
-        else setNeedsPasskeySetup(true);
         return;
       }
       const signed = await getVouchflow().signPayload({
@@ -219,6 +221,7 @@ export default function CredentialMutationApprovalPage() {
       );
       setCeremony(await fetchCeremony());
       setNeedsPasskeySetup(false);
+      setOfferPasskeySetup(false);
     } catch (caught) {
       // An unclaimed passkey on a signed-OUT browser is recoverable: signing in
       // claims it on the way back. Once the claim HAS landed, the same refusal
@@ -230,6 +233,7 @@ export default function CredentialMutationApprovalPage() {
             requireWindow();
           } else {
             setNeedsPasskeySetup(true);
+            setOfferPasskeySetup(false);
             setError(DEVICE_ENROLLMENT_REQUIRED_MESSAGE);
           }
           return;
@@ -241,23 +245,34 @@ export default function CredentialMutationApprovalPage() {
         redirectToLogin();
         return;
       }
-      if (inSheet && isFramePasskeyFailure(caught)) {
+      if (
+        inSheet &&
+        (isFramePasskeyFailure(caught) ||
+          isPasskeyRecoveryRequired(caught) ||
+          isPaymentPasskeyUnavailable(caught))
+      ) {
         requireWindow();
+        return;
+      }
+      if (isAmbiguousPasskeyRecovery(caught)) {
+        setOfferPasskeySetup(true);
+        setError(PASSKEY_RECOVERY_CANCELLED_OR_MISSING_MESSAGE);
+        return;
+      }
+      if (isPasskeyRecoveryRequired(caught) || isPaymentPasskeyUnavailable(caught)) {
+        setNeedsPasskeySetup(true);
+        setOfferPasskeySetup(false);
+        return;
+      }
+      if (isBiometricCancelled(caught)) {
+        setError(BIOMETRIC_CANCELLED_MESSAGE);
         return;
       }
       setError(approvalErrorMessage(caught, "Approval failed."));
     } finally {
       setBusy(false);
     }
-  }, [
-    ceremony,
-    deviceClaimed,
-    deviceEnrollmentRequired,
-    fetchCeremony,
-    inSheet,
-    redirectToLogin,
-    requireWindow,
-  ]);
+  }, [ceremony, fetchCeremony, inSheet, redirectToLogin, requireWindow]);
 
   const deny = useCallback(async () => {
     setDenying(true);
@@ -287,10 +302,15 @@ export default function CredentialMutationApprovalPage() {
       // a claim that lands here counts, or the next refusal would send a human
       // who already has a session back through login for nothing.
       const claimed = await registerEnrolledDevice();
-      claimPromiseRef.current = Promise.resolve(claimed ? "claimed" : "unclaimed");
-      setDeviceClaimed(claimed);
-      if (claimed) setDeviceEnrollmentRequired(false);
+      if (!claimed) {
+        claimOutcomeRef.current = "unclaimed";
+        claimPromiseRef.current = Promise.resolve("unclaimed");
+        throw new Error(DEVICE_CLAIM_FAILED_MESSAGE);
+      }
+      claimOutcomeRef.current = "claimed";
+      claimPromiseRef.current = Promise.resolve("claimed");
       setNeedsPasskeySetup(false);
+      setOfferPasskeySetup(false);
     } catch (caught) {
       if (caught instanceof ApiError && caught.status === 401) {
         redirectToLogin();
@@ -379,14 +399,23 @@ export default function CredentialMutationApprovalPage() {
               {needsPasskeySetup ? (
                 <PasskeySetup onSetup={setUpPasskey} busy={busy || denying} />
               ) : (
-                <button
-                  className={`${styles.btn} ${isDelete ? styles.btnDangerSolid : styles.btnAuth}`}
-                  type="button"
-                  onClick={() => void approve()}
-                  disabled={busy || denying}
-                >
-                  {busy ? "Approving…" : isDelete ? "Approve delete" : "Approve edit"}
-                </button>
+                <>
+                  <button
+                    className={`${styles.btn} ${isDelete ? styles.btnDangerSolid : styles.btnAuth}`}
+                    type="button"
+                    onClick={() => void approve()}
+                    disabled={busy || denying}
+                  >
+                    {busy ? "Approving…" : isDelete ? "Approve delete" : "Approve edit"}
+                  </button>
+                  {offerPasskeySetup && (
+                    <PasskeySetup
+                      onSetup={setUpPasskey}
+                      busy={busy || denying}
+                      variant="secondary"
+                    />
+                  )}
+                </>
               )}
               <button
                 className={`${styles.btn} ${styles.btnDangerOutline}`}

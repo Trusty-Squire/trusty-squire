@@ -1,18 +1,28 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import { useParams, useRouter } from "next/navigation";
+import { useParams } from "next/navigation";
 import { decryptCard, encryptCard, type E2EBlob } from "@trusty-squire/vault/e2e";
 import { WrongAccountNotice } from "../../../components/WrongAccountNotice";
 import { ApprovalFrame, ApprovalRows, useApprovalEmbed } from "../../../components/ApprovalFrame";
 import { PasskeySetup } from "../../../components/PasskeySetup";
 import { ApiError, apiGet, apiPost } from "../../../lib/api";
 import { cardUnlockError, errorText } from "../../../lib/error-text";
+import { navigateTo } from "../../../lib/navigation";
 import {
+  approvalErrorMessage,
+  BIOMETRIC_CANCELLED_MESSAGE,
+  DEVICE_CLAIM_FAILED_MESSAGE,
+  DEVICE_ENROLLMENT_REQUIRED_MESSAGE,
   getPairingState,
+  isAmbiguousPasskeyRecovery,
+  isBiometricCancelled,
   isDeviceEnrollmentRequired,
+  isPasskeyRecoveryRequired,
+  isPaymentPasskeyUnavailable,
   isUnlinkedSigningDevice,
   pairDevice,
+  PASSKEY_RECOVERY_CANCELLED_OR_MISSING_MESSAGE,
   registerEnrolledDevice,
   WRONG_ACCOUNT_DEVICE_MESSAGE,
 } from "../../../lib/pairing";
@@ -50,8 +60,20 @@ interface CardMutationCeremony {
   after: CardMetadata | null;
   expires_at: string;
   blob: string | null;
+  prf_salt?: string | null;
+  unlock_payload?: unknown;
+  unlock_payload_sha256?: string | null;
   payload: unknown;
   payload_sha256: string;
+}
+
+function fromBase64(value: string): Uint8Array<ArrayBuffer> {
+  const decoded = atob(value);
+  const bytes = new Uint8Array(decoded.length);
+  for (let index = 0; index < decoded.length; index += 1) {
+    bytes[index] = decoded.charCodeAt(index);
+  }
+  return bytes;
 }
 
 // What the decrypted blob contains. The CVV is prefilled into the edit form
@@ -88,12 +110,13 @@ function billingObject(value: unknown): Record<string, string> {
 
 export default function CardMutationApprovalPage() {
   const { id } = useParams<{ id: string }>();
-  const router = useRouter();
   const [ceremony, setCeremony] = useState<CardMutationCeremony | null>(null);
+  const [unlockedBlob, setUnlockedBlob] = useState<string | null>(null);
   const [decrypted, setDecrypted] = useState<DecryptedCard | null>(null);
   const [busy, setBusy] = useState(false);
   const [denying, setDenying] = useState(false);
   const [needsPasskeySetup, setNeedsPasskeySetup] = useState(false);
+  const [offerPasskeySetup, setOfferPasskeySetup] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   // Edit-form state. Prefilled from the decrypted card.
@@ -123,42 +146,49 @@ export default function CardMutationApprovalPage() {
   const { embed, requireWindow, loginUrl } = embedState;
   const inSheet = embed?.mode === "sheet";
 
-  // Card edits need a signed-in session, which another app's sheet cannot
-  // carry; a window of our own can.
+  // Sign-in cannot complete inside another app's sheet; a window of our own can.
   const redirectToLogin = useCallback(() => {
     if (inSheet) {
       requireWindow();
       return;
     }
-    router.replace(loginUrl(`/vault/mutate-card/${encodeURIComponent(id)}`));
-  }, [id, inSheet, loginUrl, requireWindow, router]);
+    navigateTo(loginUrl(`/vault/mutate-card/${encodeURIComponent(id)}`));
+  }, [id, inSheet, loginUrl, requireWindow]);
 
-  // Attempt an automatic first-time claim when already signed in so a legacy
-  // browser works on the first click, without silently re-enrolling a browser
-  // that was explicitly removed from Settings.
-  const claimPromiseRef = useRef<Promise<boolean> | null>(null);
+  // A signed-in browser opening this link attempts an automatic first-time claim
+  // (refreshes an already-claimed device or binds an unseen browser). Signed-out
+  // visits stay unclaimed without redirecting; removed browsers are refused by
+  // the server (409) and require explicit re-enrollment.
+  type MountClaimOutcome = "claimed" | "unclaimed" | "enrollment_required";
+  const claimPromiseRef = useRef<Promise<MountClaimOutcome> | null>(null);
+  const claimOutcomeRef = useRef<MountClaimOutcome>("unclaimed");
   useEffect(() => {
-    claimPromiseRef.current = registerEnrolledDevice({ auto: true }).catch(() => false);
+    const promise: Promise<MountClaimOutcome> = registerEnrolledDevice({ auto: true }).then(
+      (claimed) => {
+        const outcome: MountClaimOutcome = claimed ? "claimed" : "unclaimed";
+        claimOutcomeRef.current = outcome;
+        return outcome;
+      },
+      (caught) => {
+        if (isDeviceEnrollmentRequired(caught)) {
+          claimOutcomeRef.current = "enrollment_required";
+          return "enrollment_required";
+        }
+        claimOutcomeRef.current = "unclaimed";
+        return "unclaimed";
+      },
+    );
+    claimPromiseRef.current = promise;
   }, []);
 
-  const ensureDeviceClaimed = useCallback(async (): Promise<boolean> => {
+  const resolveClaimState = useCallback(async (): Promise<MountClaimOutcome> => {
+    if (claimOutcomeRef.current === "claimed") return "claimed";
     if (claimPromiseRef.current !== null) {
-      const claimed = await claimPromiseRef.current;
-      if (claimed) return true;
+      const outcome = await claimPromiseRef.current;
+      claimOutcomeRef.current = outcome;
+      return outcome;
     }
-    const retry = registerEnrolledDevice({ auto: true });
-    claimPromiseRef.current = retry.catch(() => false);
-    try {
-      return await retry;
-    } catch (caught) {
-      // Only an explicit removal / enrollment refusal maps to passkey setup;
-      // session expiry (401) and other errors must propagate so callers can
-      // redirect to sign-in or surface the failure.
-      if (isDeviceEnrollmentRequired(caught)) {
-        return false;
-      }
-      throw caught;
-    }
+    return claimOutcomeRef.current;
   }, []);
 
   useEffect(() => {
@@ -169,52 +199,71 @@ export default function CardMutationApprovalPage() {
       })
       .catch((caught: unknown) => {
         if (cancelled) return;
-        if (caught instanceof ApiError && caught.status === 401) {
-          redirectToLogin();
-          return;
-        }
         setError(errorText(caught, "Failed to load approval."));
       });
     return () => {
       cancelled = true;
     };
-  }, [fetchCeremony, redirectToLogin]);
+  }, [fetchCeremony]);
 
-  // Decrypt into the edit form. This is the same passkey PRF ceremony the
-  // wallet's reveal uses — the only way the PAN can exist outside the blob.
+  // Unlock the card ciphertext with a passkey-signed owner mandate and decrypt
+  // into the edit form locally (reusing the PRF key returned by the same tap
+  // when available).
   const startEditing = useCallback(async () => {
     if (
       ceremony === null ||
       ceremony.status !== "pending" ||
       ceremony.operation !== "edit_card" ||
-      ceremony.blob === null
+      (ceremony.blob === null &&
+        (ceremony.unlock_payload === null || ceremony.unlock_payload === undefined))
     ) {
       return;
     }
     setBusy(true);
     setError(null);
+    let claimedNow = claimOutcomeRef.current === "claimed";
+    let enrollmentRequiredNow = claimOutcomeRef.current === "enrollment_required";
     try {
+      const claimState = await resolveClaimState();
+      claimedNow = claimState === "claimed";
+      enrollmentRequiredNow = claimState === "enrollment_required";
       if (inSheet && !passkeysAllowedHere()) {
         requireWindow();
         return;
       }
-      const pairing = await getPairingState();
-      if (!pairing.enrolled) {
-        if (inSheet) requireWindow();
-        else setNeedsPasskeySetup(true);
+      if (enrollmentRequiredNow) {
+        if (inSheet) {
+          requireWindow();
+        } else {
+          setNeedsPasskeySetup(true);
+          setOfferPasskeySetup(false);
+          setError(DEVICE_ENROLLMENT_REQUIRED_MESSAGE);
+        }
         return;
       }
-      const stored = JSON.parse(ceremony.blob) as StoredCard;
-      const salt = atob(stored.prf_salt);
-      const saltBytes = new Uint8Array(salt.length);
-      for (let index = 0; index < salt.length; index += 1) {
-        saltBytes[index] = salt.charCodeAt(index);
+      let blobText = ceremony.blob;
+      let key: Uint8Array | undefined;
+      if (blobText === null) {
+        const prfSalt =
+          typeof ceremony.prf_salt === "string" && ceremony.prf_salt.length > 0
+            ? fromBase64(ceremony.prf_salt)
+            : undefined;
+        const signed = await getVouchflow().signPayload({
+          context: "vault_credential_mutation",
+          payload: ceremony.unlock_payload,
+          minConfidence: "low",
+          ...(prfSalt !== undefined ? { prfSalt } : {}),
+        });
+        const unlocked = await apiPost<{ blob: string }>(
+          `/v1/vault/card-mutation-approvals/${encodeURIComponent(ceremony.approval_id)}/unlock`,
+          { jws: signed.assertion },
+        );
+        blobText = unlocked.blob;
+        key = signed.prfResult;
       }
-      let key: Uint8Array;
-      try {
-        key = await evaluatePrf(saltBytes);
-      } catch {
-        throw new Error("This device can't use passkeys, or the request was cancelled.");
+      const stored = JSON.parse(blobText) as StoredCard;
+      if (key === undefined) {
+        key = await evaluatePrf(fromBase64(stored.prf_salt));
       }
       try {
         let card: Record<string, unknown>;
@@ -223,6 +272,7 @@ export default function CardMutationApprovalPage() {
         } catch (decryptFailure) {
           throw new Error(cardUnlockError(decryptFailure));
         }
+        setUnlockedBlob(blobText);
         setDecrypted({
           pan: asString(card.pan),
           exp_month: asString(card.exp_month),
@@ -247,19 +297,67 @@ export default function CardMutationApprovalPage() {
         setState(asString(billing.state));
         setPostalCode(asString(billing.postal_code));
         setCountry(asString(billing.country));
+        setNeedsPasskeySetup(false);
+        setOfferPasskeySetup(false);
       } finally {
         key.fill(0);
       }
     } catch (caught) {
-      if (caught instanceof ApiError && caught.status === 401) {
+      if (isUnlinkedSigningDevice(caught)) {
+        if (enrollmentRequiredNow) {
+          if (inSheet) {
+            requireWindow();
+          } else {
+            setNeedsPasskeySetup(true);
+            setOfferPasskeySetup(false);
+            setError(DEVICE_ENROLLMENT_REQUIRED_MESSAGE);
+          }
+          return;
+        }
+        if (claimedNow) {
+          setError(WRONG_ACCOUNT_DEVICE_MESSAGE);
+          return;
+        }
         redirectToLogin();
         return;
       }
-      setError(errorText(caught, "Couldn't open this card for editing."));
+      if (
+        inSheet &&
+        (isFramePasskeyFailure(caught) ||
+          isPasskeyRecoveryRequired(caught) ||
+          isPaymentPasskeyUnavailable(caught))
+      ) {
+        requireWindow();
+        return;
+      }
+      if (isAmbiguousPasskeyRecovery(caught)) {
+        setOfferPasskeySetup(true);
+        setError(PASSKEY_RECOVERY_CANCELLED_OR_MISSING_MESSAGE);
+        return;
+      }
+      if (isPasskeyRecoveryRequired(caught) || isPaymentPasskeyUnavailable(caught)) {
+        setNeedsPasskeySetup(true);
+        setOfferPasskeySetup(false);
+        return;
+      }
+      if (isBiometricCancelled(caught)) {
+        const enrolled = await getPairingState().then(
+          (state) => state.enrolled,
+          () => false,
+        );
+        if (!enrolled) {
+          setOfferPasskeySetup(true);
+          setError(PASSKEY_RECOVERY_CANCELLED_OR_MISSING_MESSAGE);
+        } else {
+          setError(BIOMETRIC_CANCELLED_MESSAGE);
+        }
+        return;
+      }
+      setError(approvalErrorMessage(caught, "Couldn't open this card for editing."));
     } finally {
       setBusy(false);
     }
-  }, [ceremony, inSheet, redirectToLogin, requireWindow]);
+  }, [ceremony, inSheet, redirectToLogin, requireWindow, resolveClaimState]);
 
   // Deleting a saved card signs the server's deletion payload directly with
   // Vouchflow without decrypting or revealing any card details.
@@ -273,26 +371,23 @@ export default function CardMutationApprovalPage() {
     }
     setBusy(true);
     setError(null);
+    let claimedNow = claimOutcomeRef.current === "claimed";
+    let enrollmentRequiredNow = claimOutcomeRef.current === "enrollment_required";
     try {
+      const claimState = await resolveClaimState();
+      claimedNow = claimState === "claimed";
+      enrollmentRequiredNow = claimState === "enrollment_required";
       if (inSheet && !passkeysAllowedHere()) {
         requireWindow();
         return;
       }
-      const pairing = await getPairingState();
-      if (!pairing.enrolled) {
-        if (inSheet) requireWindow();
-        else setNeedsPasskeySetup(true);
-        return;
-      }
-      const claimed = await ensureDeviceClaimed();
-      if (!claimed) {
+      if (enrollmentRequiredNow) {
         if (inSheet) {
           requireWindow();
         } else {
           setNeedsPasskeySetup(true);
-          setError(
-            "Couldn't verify this device's passkey for your account. Set up or recover your passkey to continue.",
-          );
+          setOfferPasskeySetup(false);
+          setError(DEVICE_ENROLLMENT_REQUIRED_MESSAGE);
         }
         return;
       }
@@ -307,24 +402,54 @@ export default function CardMutationApprovalPage() {
       );
       setCeremony(await fetchCeremony());
       setNeedsPasskeySetup(false);
+      setOfferPasskeySetup(false);
     } catch (caught) {
-      if (caught instanceof ApiError && caught.status === 401) {
+      if (isUnlinkedSigningDevice(caught)) {
+        if (enrollmentRequiredNow) {
+          if (inSheet) {
+            requireWindow();
+          } else {
+            setNeedsPasskeySetup(true);
+            setOfferPasskeySetup(false);
+            setError(DEVICE_ENROLLMENT_REQUIRED_MESSAGE);
+          }
+          return;
+        }
+        if (claimedNow) {
+          setError(WRONG_ACCOUNT_DEVICE_MESSAGE);
+          return;
+        }
         redirectToLogin();
         return;
       }
-      if (inSheet && isFramePasskeyFailure(caught)) {
+      if (
+        inSheet &&
+        (isFramePasskeyFailure(caught) ||
+          isPasskeyRecoveryRequired(caught) ||
+          isPaymentPasskeyUnavailable(caught))
+      ) {
         requireWindow();
         return;
       }
-      setError(
-        isUnlinkedSigningDevice(caught)
-          ? WRONG_ACCOUNT_DEVICE_MESSAGE
-          : errorText(caught, "Approval failed."),
-      );
+      if (isAmbiguousPasskeyRecovery(caught)) {
+        setOfferPasskeySetup(true);
+        setError(PASSKEY_RECOVERY_CANCELLED_OR_MISSING_MESSAGE);
+        return;
+      }
+      if (isPasskeyRecoveryRequired(caught) || isPaymentPasskeyUnavailable(caught)) {
+        setNeedsPasskeySetup(true);
+        setOfferPasskeySetup(false);
+        return;
+      }
+      if (isBiometricCancelled(caught)) {
+        setError(BIOMETRIC_CANCELLED_MESSAGE);
+        return;
+      }
+      setError(approvalErrorMessage(caught, "Approval failed."));
     } finally {
       setBusy(false);
     }
-  }, [ceremony, ensureDeviceClaimed, fetchCeremony, inSheet, redirectToLogin, requireWindow]);
+  }, [ceremony, fetchCeremony, inSheet, redirectToLogin, requireWindow, resolveClaimState]);
 
   const deny = useCallback(async () => {
     setDenying(true);
@@ -332,6 +457,7 @@ export default function CardMutationApprovalPage() {
     try {
       await apiPost(`/v1/approvals/${encodeURIComponent(id)}/deny`, {});
       setDecrypted(null);
+      setUnlockedBlob(null);
       setCeremony((current) => current === null ? null : { ...current, status: "denied" });
     } catch (caught) {
       if (caught instanceof ApiError && caught.status === 401) {
@@ -348,19 +474,24 @@ export default function CardMutationApprovalPage() {
     setBusy(true);
     setError(null);
     try {
+      await apiGet("/v1/vault/e2e");
       await pairDevice({ forceNew });
       const claimed = await registerEnrolledDevice();
-      claimPromiseRef.current = Promise.resolve(claimed);
       if (!claimed) {
-        throw new Error(
-          "Couldn't verify this device's passkey for your account. Try setting up your passkey again.",
-        );
+        claimOutcomeRef.current = "unclaimed";
+        claimPromiseRef.current = Promise.resolve("unclaimed");
+        throw new Error(DEVICE_CLAIM_FAILED_MESSAGE);
       }
+      claimOutcomeRef.current = "claimed";
+      claimPromiseRef.current = Promise.resolve("claimed");
       setNeedsPasskeySetup(false);
-      if (ceremony?.operation === "delete_card") {
-        await approveDelete();
-      } else {
-        await startEditing();
+      setOfferPasskeySetup(false);
+      if (decrypted === null) {
+        if (ceremony?.operation === "delete_card") {
+          await approveDelete();
+        } else {
+          await startEditing();
+        }
       }
     } catch (caught) {
       if (caught instanceof ApiError && caught.status === 401) {
@@ -371,23 +502,26 @@ export default function CardMutationApprovalPage() {
     } finally {
       setBusy(false);
     }
-  }, [approveDelete, ceremony, redirectToLogin, startEditing]);
+  }, [approveDelete, ceremony, decrypted, redirectToLogin, startEditing]);
 
   // Re-encrypt with the SAME key the card was opened with, then sign the
   // ceremony payload with the edited card swapped in as `mutation.after`.
   const saveEdits = useCallback(
     async (event: React.FormEvent) => {
       event.preventDefault();
+      const activeBlob = unlockedBlob ?? ceremony?.blob ?? null;
       if (
         ceremony === null ||
         decrypted === null ||
         ceremony.status !== "pending" ||
-        ceremony.blob === null
+        activeBlob === null
       ) {
         return;
       }
       setBusy(true);
       setError(null);
+      let claimedNow = claimOutcomeRef.current === "claimed";
+      let enrollmentRequiredNow = claimOutcomeRef.current === "enrollment_required";
       try {
         const expiryMatch = expiry.match(/^(\d{2})\s*\/\s*(\d{2})$/);
         if (expiryMatch === null) {
@@ -414,18 +548,26 @@ export default function CardMutationApprovalPage() {
           cvv,
           billing: { line1, line2, city, state, postal_code: postalCode, country },
         };
-        const stored = JSON.parse(ceremony.blob) as StoredCard;
-        const salt = atob(stored.prf_salt);
-        const saltBytes = new Uint8Array(salt.length);
-        for (let index = 0; index < salt.length; index += 1) {
-          saltBytes[index] = salt.charCodeAt(index);
+        const stored = JSON.parse(activeBlob) as StoredCard;
+        const saltBytes = fromBase64(stored.prf_salt);
+        const claimState = await resolveClaimState();
+        claimedNow = claimState === "claimed";
+        enrollmentRequiredNow = claimState === "enrollment_required";
+        if (inSheet && !passkeysAllowedHere()) {
+          requireWindow();
+          return;
         }
-        let key: Uint8Array;
-        try {
-          key = await evaluatePrf(saltBytes);
-        } catch {
-          throw new Error("This device can't use passkeys, or the request was cancelled.");
+        if (enrollmentRequiredNow) {
+          if (inSheet) {
+            requireWindow();
+          } else {
+            setNeedsPasskeySetup(true);
+            setOfferPasskeySetup(false);
+            setError(DEVICE_ENROLLMENT_REQUIRED_MESSAGE);
+          }
+          return;
         }
+        const key = await evaluatePrf(saltBytes);
         try {
           const encrypted = await encryptCard(key, card);
           const blob = JSON.stringify({ ...encrypted, prf_salt: stored.prf_salt });
@@ -445,19 +587,6 @@ export default function CardMutationApprovalPage() {
               after: { label, blob, brand, last4 },
             },
           };
-          const claimed = await ensureDeviceClaimed();
-          if (!claimed) {
-            if (inSheet) {
-              requireWindow();
-            } else {
-              setDecrypted(null);
-              setNeedsPasskeySetup(true);
-              setError(
-                "Couldn't verify this device's passkey for your account. Set up or recover your passkey to continue.",
-              );
-            }
-            return;
-          }
           const signed = await getVouchflow().signPayload({
             context: "vault_credential_mutation",
             payload,
@@ -475,25 +604,60 @@ export default function CardMutationApprovalPage() {
           );
           setCeremony(await fetchCeremony());
           setDecrypted(null);
+          setUnlockedBlob(null);
           setNeedsPasskeySetup(false);
+          setOfferPasskeySetup(false);
         } finally {
           key.fill(0);
         }
       } catch (caught) {
-        if (caught instanceof ApiError && caught.status === 401) {
+        if (isUnlinkedSigningDevice(caught)) {
+          if (enrollmentRequiredNow) {
+            if (inSheet) {
+              requireWindow();
+            } else {
+              setNeedsPasskeySetup(true);
+              setOfferPasskeySetup(false);
+              setError(DEVICE_ENROLLMENT_REQUIRED_MESSAGE);
+            }
+            return;
+          }
+          if (claimedNow) {
+            setError(WRONG_ACCOUNT_DEVICE_MESSAGE);
+            return;
+          }
           redirectToLogin();
           return;
         }
-        setError(
-          isUnlinkedSigningDevice(caught)
-            ? WRONG_ACCOUNT_DEVICE_MESSAGE
-            : errorText(caught, "Approval failed."),
-        );
+        if (
+          inSheet &&
+          (isFramePasskeyFailure(caught) ||
+            isPasskeyRecoveryRequired(caught) ||
+            isPaymentPasskeyUnavailable(caught))
+        ) {
+          requireWindow();
+          return;
+        }
+        if (isAmbiguousPasskeyRecovery(caught)) {
+          setOfferPasskeySetup(true);
+          setError(PASSKEY_RECOVERY_CANCELLED_OR_MISSING_MESSAGE);
+          return;
+        }
+        if (isPasskeyRecoveryRequired(caught) || isPaymentPasskeyUnavailable(caught)) {
+          setNeedsPasskeySetup(true);
+          setOfferPasskeySetup(false);
+          return;
+        }
+        if (isBiometricCancelled(caught)) {
+          setError(BIOMETRIC_CANCELLED_MESSAGE);
+          return;
+        }
+        setError(approvalErrorMessage(caught, "Approval failed."));
       } finally {
         setBusy(false);
       }
     },
-    [ceremony, city, country, cvv, decrypted, ensureDeviceClaimed, expiry, fetchCeremony, inSheet, label, line1, line2, name, pan, postalCode, redirectToLogin, requireWindow, state],
+    [ceremony, city, country, cvv, decrypted, expiry, fetchCeremony, inSheet, label, line1, line2, name, pan, postalCode, redirectToLogin, requireWindow, resolveClaimState, state, unlockedBlob],
   );
 
   const isDelete = ceremony?.operation === "delete_card";
@@ -577,24 +741,36 @@ export default function CardMutationApprovalPage() {
                   busy={busy || denying}
                   cardName={ceremony.card.label}
                 />
-              ) : isDelete ? (
-                <button
-                  className={`${styles.btn} ${styles.btnDangerSolid}`}
-                  type="button"
-                  onClick={() => void approveDelete()}
-                  disabled={busy || denying}
-                >
-                  {busy ? "Deleting…" : "Approve delete"}
-                </button>
               ) : (
-                <button
-                  className={`${styles.btn} ${styles.btnPay}`}
-                  type="button"
-                  onClick={() => void startEditing()}
-                  disabled={busy || denying}
-                >
-                  {busy ? "Opening…" : "Unlock & edit"}
-                </button>
+                <>
+                  {isDelete ? (
+                    <button
+                      className={`${styles.btn} ${styles.btnDangerSolid}`}
+                      type="button"
+                      onClick={() => void approveDelete()}
+                      disabled={busy || denying}
+                    >
+                      {busy ? "Deleting…" : "Approve delete"}
+                    </button>
+                  ) : (
+                    <button
+                      className={`${styles.btn} ${styles.btnPay}`}
+                      type="button"
+                      onClick={() => void startEditing()}
+                      disabled={busy || denying}
+                    >
+                      {busy ? "Opening…" : "Unlock & edit"}
+                    </button>
+                  )}
+                  {offerPasskeySetup && (
+                    <PasskeySetup
+                      onSetup={setUpPasskey}
+                      busy={busy || denying}
+                      cardName={ceremony.card.label}
+                      variant="secondary"
+                    />
+                  )}
+                </>
               )}
               <button
                 className={`${styles.btn} ${styles.btnDangerOutline}`}
@@ -721,9 +897,27 @@ export default function CardMutationApprovalPage() {
               <p className="trust-copy">{CARD_TRUST_COPY}</p>
 
               <div className={styles.actions}>
-                <button className={`${styles.btn} ${styles.btnPay}`} type="submit" disabled={busy || denying}>
-                  {busy ? "Approving…" : "Save and confirm"}
-                </button>
+                {needsPasskeySetup ? (
+                  <PasskeySetup
+                    onSetup={setUpPasskey}
+                    busy={busy || denying}
+                    cardName={ceremony.card.label}
+                  />
+                ) : (
+                  <>
+                    <button className={`${styles.btn} ${styles.btnPay}`} type="submit" disabled={busy || denying}>
+                      {busy ? "Approving…" : "Save and confirm"}
+                    </button>
+                    {offerPasskeySetup && (
+                      <PasskeySetup
+                        onSetup={setUpPasskey}
+                        busy={busy || denying}
+                        cardName={ceremony.card.label}
+                        variant="secondary"
+                      />
+                    )}
+                  </>
+                )}
                 <button
                   className={`${styles.btn} ${styles.btnDangerOutline}`}
                   type="button"

@@ -55,6 +55,8 @@ const deleteApproveBody = z
   })
   .strict();
 
+const unlockBody = deleteApproveBody;
+
 // Same shape and limits as the store route's e2eBody: the blob is opaque
 // ciphertext, brand holds no digits (no full PAN can hide in it), last4 is
 // exactly 4 digits.
@@ -118,6 +120,40 @@ export function cardMutationPayload(
     },
     nonce: record.nonce,
   };
+}
+
+export function cardMutationUnlockPayload(
+  record: CardMutationApprovalRecord,
+  cardBlob: string,
+): unknown {
+  return {
+    account_binding: accountBinding(record.accountId),
+    agent: record.agent,
+    requester_kind: record.requesterKind,
+    approval_id: record.id,
+    card: {
+      id: record.cardId,
+      label: record.cardLabel,
+      brand: record.before.brand,
+      last4: record.before.last4,
+      blob_sha256: createHash("sha256").update(cardBlob, "utf8").digest("base64url"),
+    },
+    mutation: {
+      operation: "card.edit_card.unlock",
+    },
+    nonce: record.nonce,
+  };
+}
+
+function extractPrfSalt(blob: string): string | null {
+  try {
+    const parsed = JSON.parse(blob) as { prf_salt?: unknown };
+    return typeof parsed.prf_salt === "string" && parsed.prf_salt.length > 0
+      ? parsed.prf_salt
+      : null;
+  } catch {
+    return null;
+  }
 }
 
 function mutationStatus(record: CardMutationApprovalRecord, now: Date): string {
@@ -208,7 +244,6 @@ async function resolveCardForAccount(
 export const registerCardMutationRoutes: FastifyPluginAsync<{
   deps: ApiDeps;
   requireAny: (req: FastifyRequest, reply: FastifyReply) => Promise<void>;
-  requireWeb: (req: FastifyRequest, reply: FastifyReply) => Promise<void>;
   vouchVerifier?: VouchMandateVerifier;
 }> = async (fastify, opts) => {
   const verifyVouch = opts.vouchVerifier ?? createVouchMandateVerifier();
@@ -302,17 +337,16 @@ export const registerCardMutationRoutes: FastifyPluginAsync<{
     },
   );
 
-  // The human half. Web session only, and the response carries the card's
-  // current sealed blob so the owner's browser can decrypt locally — the
-  // same disclosure GET /v1/vault/e2e/:id already makes to this account.
+  // The human half. Sessionless like credential-mutations and pay-approvals:
+  // reading ceremony display metadata authorizes nothing and NEVER discloses
+  // the sealed card ciphertext (`blob` is always null here). To retrieve the
+  // ciphertext for editing, the owner signs `unlock_payload` with an enrolled
+  // device and submits it to POST .../unlock.
   fastify.get<{ Params: { id: string } }>(
     "/v1/vault/card-mutation-approvals/:id/ceremony",
-    { preHandler: opts.requireWeb },
+    {},
     async (req, reply) => {
-      const record = await opts.deps.cardMutationApprovalStore.getByIdForAccount(
-        req.params.id,
-        req.auth!.account_id,
-      );
+      const record = await opts.deps.cardMutationApprovalStore.getById(req.params.id);
       if (record === null) {
         reply.code(404).send({ error: "card_mutation_approval_not_found" });
         return;
@@ -320,33 +354,132 @@ export const registerCardMutationRoutes: FastifyPluginAsync<{
       const now = opts.deps.now?.() ?? new Date();
       const card = await opts.deps.e2eCredentialStore.getByIdForAccount(
         record.cardId,
-        req.auth!.account_id,
+        record.accountId,
       );
       if (record.operation !== "delete_card" && card === null) {
         reply.code(404).send({ error: "card_not_found" });
         return;
       }
+      const status = mutationStatus(record, now);
+      const canUnlock = record.operation === "edit_card" && status === "pending" && card !== null;
+      const unlockPayload = canUnlock ? cardMutationUnlockPayload(record, card.blob) : null;
       const payload = cardMutationPayload(record, null);
       const displayMeta = card !== null ? cardMetadataOf(card) : record.before;
       return reply.code(200).send({
         ...approvalResponse(record, now, displayMeta),
         requested_by: requesterName(record.agent, record.requesterKind),
-        // Deleting a card never decrypts it, so never transmit the sealed blob.
-        blob: record.operation === "delete_card" ? null : card!.blob,
+        // Never transmit ciphertext from the unauthenticated ceremony read.
+        blob: null,
+        prf_salt: canUnlock ? extractPrfSalt(card.blob) : null,
+        unlock_payload: unlockPayload,
+        unlock_payload_sha256:
+          unlockPayload !== null ? hashVouchPayload(unlockPayload).toString("base64url") : null,
         payload,
         payload_sha256: hashVouchPayload(payload).toString("base64url"),
       });
     },
   );
 
+  // Ciphertext release for edit_card, sessionless: requires a verified
+  // Vouchflow assertion over `card.edit_card.unlock` signed by a device
+  // registered to the card owner's account. An agent, stranger, or wrong
+  // account cannot obtain the sealed card blob.
+  fastify.post<{ Params: { id: string } }>(
+    "/v1/vault/card-mutation-approvals/:id/unlock",
+    {},
+    async (req, reply) => {
+      const parsed = unlockBody.safeParse(req.body);
+      if (!parsed.success) {
+        reply.code(400).send({ error: "invalid_request", issues: parsed.error.issues });
+        return;
+      }
+      const record = await opts.deps.cardMutationApprovalStore.getById(req.params.id);
+      if (record === null) {
+        reply.code(404).send({ error: "card_mutation_approval_not_found" });
+        return;
+      }
+      if (record.operation !== "edit_card") {
+        reply.code(409).send({ error: "card_mutation_not_editable" });
+        return;
+      }
+      const now = opts.deps.now?.() ?? new Date();
+      if (record.status !== "pending") {
+        reply.code(409).send({ error: "card_mutation_approval_not_pending" });
+        return;
+      }
+      if (record.expiresAt <= now) {
+        reply.code(409).send({ error: "card_mutation_approval_expired" });
+        return;
+      }
+      const card = await opts.deps.e2eCredentialStore.getByIdForAccount(
+        record.cardId,
+        record.accountId,
+      );
+      if (card === null) {
+        reply.code(404).send({ error: "card_not_found" });
+        return;
+      }
+      const claims = await verifyApprovalMandate(
+        verifyVouch,
+        {
+          jws: parsed.data.jws,
+          expectedPayloadHash: hashVouchPayload(cardMutationUnlockPayload(record, card.blob)),
+          expectedContext: CREDENTIAL_MUTATION_VOUCH_CONTEXT,
+          expectedAudience: vouchflowAudience,
+        },
+        reply,
+      );
+      if (claims === null) return;
+
+      const signer = await resolveApprovalMandateSigner(
+        opts.deps.vouchflowDeviceStore,
+        claims,
+        record.accountId,
+        reply,
+      );
+      if (signer === null) return;
+
+      // Read and compare the ciphertext first, then recheck approval status
+      // and expiry immediately before sending with no intervening await so a
+      // denial or expiry during the card lookup can never release ciphertext.
+      const latestCard = await opts.deps.e2eCredentialStore.getByIdForAccount(
+        record.cardId,
+        record.accountId,
+      );
+      if (latestCard === null) {
+        reply.code(404).send({ error: "card_not_found" });
+        return;
+      }
+      if (latestCard.blob !== card.blob) {
+        reply.code(409).send({ error: "card_changed" });
+        return;
+      }
+      const latestRecord = await opts.deps.cardMutationApprovalStore.getById(req.params.id);
+      if (latestRecord === null) {
+        reply.code(404).send({ error: "card_mutation_approval_not_found" });
+        return;
+      }
+      if (latestRecord.status !== "pending") {
+        reply.code(409).send({ error: "card_mutation_approval_not_pending" });
+        return;
+      }
+      const postVerifyNow = opts.deps.now?.() ?? new Date();
+      if (latestRecord.expiresAt <= postVerifyNow) {
+        reply.code(409).send({ error: "card_mutation_approval_expired" });
+        return;
+      }
+      return reply.code(200).send({ blob: latestCard.blob });
+    },
+  );
+
+  // The human's YES, sessionless like credential-mutations and pay-approvals:
+  // the authority is the Vouchflow assertion itself over this exact approval's
+  // account-bound payload, signed by a device registered to the owning account.
   fastify.post<{ Params: { id: string } }>(
     "/v1/vault/card-mutation-approvals/:id/approve",
-    { preHandler: opts.requireWeb },
+    {},
     async (req, reply) => {
-      const record = await opts.deps.cardMutationApprovalStore.getByIdForAccount(
-        req.params.id,
-        req.auth!.account_id,
-      );
+      const record = await opts.deps.cardMutationApprovalStore.getById(req.params.id);
       if (record === null) {
         reply.code(404).send({ error: "card_mutation_approval_not_found" });
         return;

@@ -5,7 +5,7 @@ import { InMemoryVaultAuditStore, VAULT_AUDIT_TYPES } from "@trusty-squire/vault
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { issueAgentSession } from "../auth/agent.js";
 import { issueSession, SESSION_COOKIE_NAME, signSessionJwt } from "../auth/session.js";
-import { cardMutationPayload } from "../routes/card-mutations.js";
+import { cardMutationPayload, cardMutationUnlockPayload } from "../routes/card-mutations.js";
 import { buildInMemoryDeps, type ApiDeps } from "../services/deps.js";
 import { InMemoryCardMutationApprovalStore } from "../services/card-mutation-approval-store.js";
 import {
@@ -118,20 +118,39 @@ describe("vouch-gated card mutations", () => {
     });
   }
 
-  async function cardCeremony(id: string, cookie = webCookie) {
+  async function cardCeremony(id: string) {
     const response = await server.inject({
       method: "GET",
       url: `/v1/vault/card-mutation-approvals/${id}/ceremony`,
-      headers: { cookie },
     });
     expect(response.statusCode, response.body).toBe(200);
     return response.json() as {
       status: string;
       payload: unknown;
       payload_sha256: string;
+      unlock_payload: unknown;
+      unlock_payload_sha256: string | null;
+      prf_salt: string | null;
       blob: string | null;
       operation: "edit_card" | "delete_card";
     };
+  }
+
+  async function unlockCard(id: string, deviceToken: string | null = OWNER_DEVICE_TOKEN) {
+    const ceremony = await cardCeremony(id);
+    expect(ceremony.unlock_payload_sha256).not.toBeNull();
+    const jws = await signHash(
+      ceremony.unlock_payload_sha256!,
+      CREDENTIAL_MUTATION_VOUCH_CONTEXT,
+      `mandate_unlock_${id}`,
+      "10m",
+      deviceToken,
+    );
+    return await server.inject({
+      method: "POST",
+      url: `/v1/vault/card-mutation-approvals/${id}/unlock`,
+      payload: { jws },
+    });
   }
 
   async function signHash(
@@ -158,7 +177,7 @@ describe("vouch-gated card mutations", () => {
 
   // Mirrors the ceremony page: take the ceremony payload (after = null),
   // swap in the edited card as mutation.after, sign, and submit the new
-  // opaque blob with re-derived display metadata.
+  // opaque blob with re-derived display metadata — without a web cookie.
   async function approveCard(
     id: string,
     after: { label: string; blob?: string; brand?: string; last4?: string },
@@ -166,6 +185,7 @@ describe("vouch-gated card mutations", () => {
   ) {
     const ceremony = await cardCeremony(id);
     const payload = ceremony.payload as { mutation: Record<string, unknown> };
+    const blob = after.blob ?? ORIGINAL_BLOB;
     const fullPayload = {
       ...payload,
       mutation: {
@@ -175,7 +195,7 @@ describe("vouch-gated card mutations", () => {
         // that shape.
         after: {
           label: after.label,
-          blob: after.blob ?? ceremony.blob,
+          blob,
           brand: after.brand ?? null,
           last4: after.last4 ?? null,
         },
@@ -189,10 +209,9 @@ describe("vouch-gated card mutations", () => {
     return await server.inject({
       method: "POST",
       url: `/v1/vault/card-mutation-approvals/${id}/approve`,
-      headers: { cookie: webCookie },
       payload: {
         jws,
-        blob: after.blob ?? ceremony.blob,
+        blob,
         label: after.label,
         ...(after.brand !== undefined ? { brand: after.brand } : {}),
         ...(after.last4 !== undefined ? { last4: after.last4 } : {}),
@@ -236,7 +255,7 @@ describe("vouch-gated card mutations", () => {
     return messages;
   }
 
-  it("binds ceremony and settlement to the owner web account and never exposes the blob to the agent", async () => {
+  it("supports sessionless ceremony, protects ciphertext behind owner passkey unlock, and blocks agents/foreign signers", async () => {
     const cardId = await storeCard();
     const created = await createMutation({ operation: "edit_card", card_id: cardId });
     expect(created.statusCode, created.body).toBe(201);
@@ -247,17 +266,24 @@ describe("vouch-gated card mutations", () => {
     expect(created.body).not.toContain("original-ct");
     expect(approval.card).toMatchObject({ id: cardId, label: "Personal card" });
 
-    // The agent can poll status but can NEVER open the ceremony (the only
-    // place the sealed blob is disclosed).
-    const agentCeremony = await server.inject({
+    // Ceremony loads sessionlessly (no web cookie) and NEVER discloses ciphertext.
+    const rawCeremony = await server.inject({
       method: "GET",
       url: `/v1/vault/card-mutation-approvals/${approval.approval_id}/ceremony`,
       headers: { authorization: `Bearer ${agentToken}` },
     });
-    expect(agentCeremony.statusCode).toBe(401);
-
-    const ceremony = await cardCeremony(approval.approval_id);
-    expect(ceremony.blob).toBe(ORIGINAL_BLOB);
+    expect(rawCeremony.statusCode).toBe(200);
+    expect(rawCeremony.body).not.toContain("original-ct");
+    const ceremony = rawCeremony.json() as {
+      blob: string | null;
+      prf_salt: string | null;
+      payload: unknown;
+      payload_sha256: string;
+      unlock_payload: unknown;
+      unlock_payload_sha256: string | null;
+    };
+    expect(ceremony.blob).toBeNull();
+    expect(ceremony.prf_salt).toBe("c3ludGhldGljLXNhbHQ");
     expect(ceremony.payload).toMatchObject({
       account_binding: createHash("sha256")
         .update("trusty-squire/card-mutation/account/v1\n")
@@ -265,32 +291,91 @@ describe("vouch-gated card mutations", () => {
         .digest("base64url"),
       mutation: { operation: "card.edit_card", after: null },
     });
+    const stored = await deps.cardMutationApprovalStore.getById(approval.approval_id);
+    expect(ceremony.unlock_payload_sha256).toBe(
+      hashVouchPayload(cardMutationUnlockPayload(stored!, ORIGINAL_BLOB)).toString("base64url"),
+    );
 
+    // Agent or unsigned caller cannot unlock ciphertext.
+    const unsignedUnlock = await server.inject({
+      method: "POST",
+      url: `/v1/vault/card-mutation-approvals/${approval.approval_id}/unlock`,
+      headers: { authorization: `Bearer ${agentToken}` },
+      payload: {},
+    });
+    expect(unsignedUnlock.statusCode).toBe(400);
+    expect(unsignedUnlock.body).not.toContain("original-ct");
+
+    // Foreign account with its own registered Vouchflow device cannot unlock or approve.
     const intruder = await deps.accountStore.createAccount("intruder@example.test", "Intruder");
-    const intruderSession = issueSession({
-      account_id: intruder.id,
-      ip: null,
-      user_agent: null,
-      now: new Date(nowMs),
+    const intruderDevice = "vfd_intruder_device";
+    await deps.vouchflowDeviceStore.register(intruder.id, intruderDevice, new Date(nowMs));
+    const intruderUnlock = await unlockCard(approval.approval_id, intruderDevice);
+    expect(intruderUnlock.statusCode).toBe(403);
+    expect(intruderUnlock.json()).toEqual({ error: "mandate_signer_not_authorized" });
+    expect(intruderUnlock.body).not.toContain("original-ct");
+
+    const missingDeviceUnlock = await unlockCard(approval.approval_id, null);
+    expect(missingDeviceUnlock.statusCode).toBe(403);
+    expect(missingDeviceUnlock.json()).toEqual({ error: "missing_device_token" });
+    expect(missingDeviceUnlock.body).not.toContain("original-ct");
+
+    // Wrong payload hash (e.g. ceremony payload instead of unlock_payload) is rejected.
+    const wrongHashJws = await signHash(
+      ceremony.payload_sha256,
+      CREDENTIAL_MUTATION_VOUCH_CONTEXT,
+      `mandate_wrong_unlock_${approval.approval_id}`,
+    );
+    const wrongHashUnlock = await server.inject({
+      method: "POST",
+      url: `/v1/vault/card-mutation-approvals/${approval.approval_id}/unlock`,
+      payload: { jws: wrongHashJws },
     });
-    await deps.sessionStore.insert(intruderSession.record);
-    const intruderCookie = `${SESSION_COOKIE_NAME}=${signSessionJwt(
-      intruderSession.jwt,
-      SESSION_SECRET,
-    )}`;
-    const foreignCeremony = await server.inject({
-      method: "GET",
-      url: `/v1/vault/card-mutation-approvals/${approval.approval_id}/ceremony`,
-      headers: { cookie: intruderCookie },
+    expect(wrongHashUnlock.statusCode).toBe(403);
+    expect(wrongHashUnlock.json()).toEqual({ error: "payload_hash_mismatch" });
+    expect(wrongHashUnlock.body).not.toContain("original-ct");
+
+    // Owner's registered passkey unlocks the ciphertext without any web cookie.
+    const unlocked = await unlockCard(approval.approval_id);
+    expect(unlocked.statusCode).toBe(200);
+    expect(unlocked.json()).toEqual({ blob: ORIGINAL_BLOB });
+
+    // Unlock JWS cannot be replayed to approve.
+    const unlockJws = await signHash(
+      ceremony.unlock_payload_sha256!,
+      CREDENTIAL_MUTATION_VOUCH_CONTEXT,
+      `mandate_replay_${approval.approval_id}`,
+    );
+    const replayApprove = await server.inject({
+      method: "POST",
+      url: `/v1/vault/card-mutation-approvals/${approval.approval_id}/approve`,
+      payload: { jws: unlockJws, blob: ORIGINAL_BLOB, label: "Replayed" },
     });
-    expect(foreignCeremony.statusCode).toBe(404);
+    expect(replayApprove.statusCode).toBe(403);
+    expect(replayApprove.json()).toEqual({ error: "payload_hash_mismatch" });
+
+    // Foreign device cannot settle /approve either.
+    const foreignApproveJws = await signHash(
+      hashVouchPayload(
+        cardMutationPayload(stored!, {
+          label: "Stolen",
+          blob: "stolen-blob",
+          brand: null,
+          last4: null,
+        }),
+      ).toString("base64url"),
+      CREDENTIAL_MUTATION_VOUCH_CONTEXT,
+      `mandate_foreign_${approval.approval_id}`,
+      "10m",
+      intruderDevice,
+    );
     const foreignApprove = await server.inject({
       method: "POST",
       url: `/v1/vault/card-mutation-approvals/${approval.approval_id}/approve`,
-      headers: { cookie: intruderCookie },
-      payload: { jws: "synthetic", blob: "synthetic", label: "synthetic" },
+      payload: { jws: foreignApproveJws, blob: "stolen-blob", label: "Stolen" },
     });
-    expect(foreignApprove.statusCode).toBe(404);
+    expect(foreignApprove.statusCode).toBe(403);
+    expect(foreignApprove.json()).toEqual({ error: "mandate_signer_not_authorized" });
 
     const agentPoll = await server.inject({
       method: "GET",
@@ -341,8 +426,7 @@ describe("vouch-gated card mutations", () => {
     const stale = await server.inject({
       method: "POST",
       url: `/v1/vault/card-mutation-approvals/${id}/approve`,
-      headers: { cookie: webCookie },
-      payload: { jws: staleJws, blob: ceremony.blob, label: "Personal card" },
+      payload: { jws: staleJws, blob: ORIGINAL_BLOB, label: "Personal card" },
     });
     expect(stale.statusCode).toBe(403);
     expect((await deps.e2eCredentialStore.getByIdForAccount(cardId, accountId))?.blob).toBe(
@@ -453,16 +537,30 @@ describe("vouch-gated card mutations", () => {
     expect(await deps.e2eCredentialStore.getByIdForAccount(cardId, accountId)).not.toBeNull();
 
     const ceremonyRes = await cardCeremony(id);
+    expect(ceremonyRes.blob).toBeNull();
+    expect(ceremonyRes.unlock_payload).toBeNull();
+    expect(ceremonyRes.prf_salt).toBeNull();
+
+    // delete_card can never call /unlock.
+    const deleteUnlock = await server.inject({
+      method: "POST",
+      url: `/v1/vault/card-mutation-approvals/${id}/unlock`,
+      payload: { jws: "any" },
+    });
+    expect(deleteUnlock.statusCode).toBe(409);
+    expect(deleteUnlock.json()).toEqual({ error: "card_mutation_not_editable" });
+
     const jws = await signHash(
       ceremonyRes.payload_sha256,
       CREDENTIAL_MUTATION_VOUCH_CONTEXT,
       `mandate_del_${id}`,
     );
 
+    // Signed-out delete approval succeeds without any web cookie.
     const approved = await server.inject({
       method: "POST",
       url: `/v1/vault/card-mutation-approvals/${id}/approve`,
-      headers: { cookie: webCookie, "content-type": "application/json" },
+      headers: { "content-type": "application/json" },
       payload: { jws },
     });
     expect(approved.statusCode).toBe(200);
@@ -738,7 +836,7 @@ describe("vouch-gated card mutations", () => {
     const payload = ceremony.payload as { mutation: Record<string, unknown> };
     const fullPayload = {
       ...payload,
-      mutation: { ...payload.mutation, after: { label: "late", blob: ceremony.blob } },
+      mutation: { ...payload.mutation, after: { label: "late", blob: ORIGINAL_BLOB } },
     };
     const jws = await signHash(
       hashVouchPayload(fullPayload).toString("base64url"),
@@ -748,8 +846,7 @@ describe("vouch-gated card mutations", () => {
     const response = await server.inject({
       method: "POST",
       url: `/v1/vault/card-mutation-approvals/${id}/approve`,
-      headers: { cookie: webCookie },
-      payload: { jws, blob: ceremony.blob, label: "late" },
+      payload: { jws, blob: ORIGINAL_BLOB, label: "late" },
     });
     expect(response.statusCode).toBe(409);
     expect(response.json()).toEqual({ error: "card_mutation_approval_expired" });
@@ -787,5 +884,199 @@ describe("vouch-gated card mutations", () => {
     expect((await deps.e2eCredentialStore.getByIdForAccount(cardId, accountId))?.blob).toBe(
       "round-trip-blob",
     );
+  });
+
+  it("refuses to release replacement ciphertext when the stored card changes before or during unlock", async () => {
+    const cardId = await storeCard();
+    const created = await createMutation({ operation: "edit_card", card_id: cardId });
+    const id = (created.json() as { approval_id: string }).approval_id;
+    const ceremony = await cardCeremony(id);
+    const unlockJws = await signHash(
+      ceremony.unlock_payload_sha256!,
+      CREDENTIAL_MUTATION_VOUCH_CONTEXT,
+      `mandate_unlock_v1_${id}`,
+    );
+
+    // Replace the stored card blob directly (simulating a card update before unlock replay).
+    const replacementBlob = JSON.stringify({
+      v: 1,
+      cipher: "aes-256-gcm",
+      iv: "replacement-iv",
+      ct: "replacement-ct",
+      prf_salt: "c3ludGhldGljLXNhbHQ",
+    });
+    await deps.e2eCredentialStore.updateCardForAccount(cardId, accountId, {
+      label: "Personal card",
+      blob: replacementBlob,
+      brand: "Visa",
+      last4: "4242",
+    });
+
+    // Reusing the old unlock mandate must NOT release the replacement ciphertext.
+    const staleUnlock = await server.inject({
+      method: "POST",
+      url: `/v1/vault/card-mutation-approvals/${id}/unlock`,
+      payload: { jws: unlockJws },
+    });
+    expect(staleUnlock.statusCode).toBe(403);
+    expect(staleUnlock.json()).toEqual({ error: "payload_hash_mismatch" });
+    expect(staleUnlock.body).not.toContain("replacement-ct");
+
+    // Now simulate the card ciphertext rotating WHILE mandate verification is in flight.
+    const freshCeremony = await cardCeremony(id);
+    const freshUnlockJws = await signHash(
+      freshCeremony.unlock_payload_sha256!,
+      CREDENTIAL_MUTATION_VOUCH_CONTEXT,
+      `mandate_unlock_v2_${id}`,
+    );
+    const thirdBlob = JSON.stringify({
+      v: 1,
+      cipher: "aes-256-gcm",
+      iv: "third-iv",
+      ct: "third-ct",
+      prf_salt: "c3ludGhldGljLXNhbHQ",
+    });
+    let releaseVerify!: () => void;
+    const verifyStarted = new Promise<void>((resolve) => {
+      releaseVerify = resolve;
+    });
+    let continueVerify!: () => void;
+    const verifyGate = new Promise<void>((resolve) => {
+      continueVerify = resolve;
+    });
+
+    await server.close();
+    server = await buildServer({
+      deps,
+      vouchVerifier: async () => {
+        releaseVerify();
+        await verifyGate;
+        return { mandate_id: `mandate_unlock_v2_${id}`, device_token: OWNER_DEVICE_TOKEN };
+      },
+    });
+
+    const unlockPromise = server.inject({
+      method: "POST",
+      url: `/v1/vault/card-mutation-approvals/${id}/unlock`,
+      payload: { jws: freshUnlockJws },
+    });
+    await verifyStarted;
+    await deps.e2eCredentialStore.updateCardForAccount(cardId, accountId, {
+      label: "Personal card",
+      blob: thirdBlob,
+      brand: "Visa",
+      last4: "4242",
+    });
+    continueVerify();
+
+    const concurrentResult = await unlockPromise;
+    expect(concurrentResult.statusCode).toBe(409);
+    expect(concurrentResult.json()).toEqual({ error: "card_changed" });
+    expect(concurrentResult.body).not.toContain("third-ct");
+  });
+
+  it("refuses to release ciphertext if the approval is denied while unlock verification is in flight", async () => {
+    const cardId = await storeCard();
+    const created = await createMutation({ operation: "edit_card", card_id: cardId });
+    const id = (created.json() as { approval_id: string }).approval_id;
+    const ceremony = await cardCeremony(id);
+    const unlockJws = await signHash(
+      ceremony.unlock_payload_sha256!,
+      CREDENTIAL_MUTATION_VOUCH_CONTEXT,
+      `mandate_unlock_deny_${id}`,
+    );
+
+    let markVerifyStarted!: () => void;
+    const verifyStarted = new Promise<void>((resolve) => {
+      markVerifyStarted = resolve;
+    });
+    let resumeVerify!: () => void;
+    const verifyGate = new Promise<void>((resolve) => {
+      resumeVerify = resolve;
+    });
+
+    await server.close();
+    server = await buildServer({
+      deps,
+      vouchVerifier: async () => {
+        markVerifyStarted();
+        await verifyGate;
+        return { mandate_id: `mandate_unlock_deny_${id}`, device_token: OWNER_DEVICE_TOKEN };
+      },
+    });
+
+    const unlockPromise = server.inject({
+      method: "POST",
+      url: `/v1/vault/card-mutation-approvals/${id}/unlock`,
+      payload: { jws: unlockJws },
+    });
+    await verifyStarted;
+
+    const denied = await server.inject({
+      method: "POST",
+      url: `/v1/approvals/${id}/deny`,
+      headers: { cookie: webCookie },
+      payload: {},
+    });
+    expect(denied.statusCode).toBe(200);
+
+    resumeVerify();
+    const unlockRes = await unlockPromise;
+    expect(unlockRes.statusCode).toBe(409);
+    expect(unlockRes.json()).toEqual({ error: "card_mutation_approval_not_pending" });
+    expect(unlockRes.body).not.toContain("original-ct");
+  });
+
+  it("refuses to release ciphertext if the approval is denied during the final card lookup", async () => {
+    const cardId = await storeCard();
+    const created = await createMutation({ operation: "edit_card", card_id: cardId });
+    const id = (created.json() as { approval_id: string }).approval_id;
+    const ceremony = await cardCeremony(id);
+    const unlockJws = await signHash(
+      ceremony.unlock_payload_sha256!,
+      CREDENTIAL_MUTATION_VOUCH_CONTEXT,
+      `mandate_unlock_lookup_deny_${id}`,
+    );
+
+    const originalGet = deps.e2eCredentialStore.getByIdForAccount.bind(deps.e2eCredentialStore);
+    let lookupCount = 0;
+    let markFinalLookup!: () => void;
+    const finalLookupStarted = new Promise<void>((resolve) => {
+      markFinalLookup = resolve;
+    });
+    let resumeFinalLookup!: () => void;
+    const finalLookupGate = new Promise<void>((resolve) => {
+      resumeFinalLookup = resolve;
+    });
+    deps.e2eCredentialStore.getByIdForAccount = async (targetCardId, targetAccountId) => {
+      lookupCount += 1;
+      // 1st lookup is pre-verification hash binding; 2nd lookup is the final disclosure read.
+      if (lookupCount === 2) {
+        markFinalLookup();
+        await finalLookupGate;
+      }
+      return originalGet(targetCardId, targetAccountId);
+    };
+
+    const unlockPromise = server.inject({
+      method: "POST",
+      url: `/v1/vault/card-mutation-approvals/${id}/unlock`,
+      payload: { jws: unlockJws },
+    });
+    await finalLookupStarted;
+
+    const denied = await server.inject({
+      method: "POST",
+      url: `/v1/approvals/${id}/deny`,
+      headers: { cookie: webCookie },
+      payload: {},
+    });
+    expect(denied.statusCode).toBe(200);
+
+    resumeFinalLookup();
+    const unlockRes = await unlockPromise;
+    expect(unlockRes.statusCode).toBe(409);
+    expect(unlockRes.json()).toEqual({ error: "card_mutation_approval_not_pending" });
+    expect(unlockRes.body).not.toContain("original-ct");
   });
 });

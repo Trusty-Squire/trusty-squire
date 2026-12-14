@@ -5,10 +5,14 @@ import { getVouchflow } from "./vouchflow";
 const SUPPORT_ERROR =
   "This device can't set up payments — a platform passkey with PRF is required.";
 
-type ErrorWithCode = Error & { code?: string };
+type ErrorWithCode = Error & { code?: string; reason?: string };
 
 function errorCode(error: unknown): string | undefined {
   return error instanceof Error ? (error as ErrorWithCode).code : undefined;
+}
+
+function errorReason(error: unknown): string | undefined {
+  return error instanceof Error ? (error as ErrorWithCode).reason : undefined;
 }
 
 export function isPaymentPasskeyUnavailable(error: unknown): boolean {
@@ -79,6 +83,14 @@ export function isDeviceEnrollmentRequired(caught: unknown): boolean {
 export const DEVICE_ENROLLMENT_REQUIRED_MESSAGE =
   "This device isn't enrolled for your account. Enroll this device to approve.";
 
+export const DEVICE_CLAIM_FAILED_MESSAGE =
+  "Couldn't verify this device's passkey for your account. Try setting up your passkey again.";
+
+export const BIOMETRIC_CANCELLED_MESSAGE = "Passkey verification was cancelled. Try again.";
+
+export const PASSKEY_RECOVERY_CANCELLED_OR_MISSING_MESSAGE =
+  "Passkey check was cancelled or no passkey was found on this device. Try again, or sign in to set up a passkey.";
+
 /**
  * The passkey that signed was never claimed by the account whose approval it
  * answers. Recoverable: a signed-in visit claims this browser's device, so the
@@ -114,6 +126,23 @@ export function isPasskeyRecoveryRequired(error: unknown): boolean {
   return errorCode(error) === "passkey_recovery_required";
 }
 
+/**
+ * Cold-cache Vouchflow recovery maps both a dismissed biometric prompt and an
+ * absent passkey to `passkey_recovery_required` with `not_found_or_cancelled`,
+ * because WebAuthn intentionally hides credential existence behind
+ * `NotAllowedError`.
+ */
+export function isAmbiguousPasskeyRecovery(error: unknown): boolean {
+  return isPasskeyRecoveryRequired(error) && errorReason(error) === "not_found_or_cancelled";
+}
+
+export function isBiometricCancelled(error: unknown): boolean {
+  return (
+    errorCode(error) === "biometric_cancelled" ||
+    (error instanceof Error && error.name === "NotAllowedError")
+  );
+}
+
 export async function pairDevice(options: { forceNew?: boolean } = {}): Promise<void> {
   const client = getVouchflow();
   if (!options.forceNew && (await getPairingState()).enrolled) return;
@@ -129,27 +158,32 @@ export async function pairDevice(options: { forceNew?: boolean } = {}): Promise<
       prfSupported?: boolean;
     };
     const sdkPrf = prfSupport.prf ?? prfSupport.prfSupported;
-    const capabilities =
-      sdkPrf === undefined
-        ? await window.PublicKeyCredential.getClientCapabilities?.().catch(
-            (): PublicKeyCredentialClientCapabilities => ({}),
-          )
-        : undefined;
-    const prfAvailable = sdkPrf ?? capabilities?.["extension:prf"] ?? false;
-    if (!prfAvailable) {
+    if (sdkPrf === false) {
       throw new Error(SUPPORT_ERROR);
+    }
+    if (sdkPrf === undefined) {
+      const capabilities = await Promise.resolve()
+        .then(() => window.PublicKeyCredential?.getClientCapabilities?.())
+        .catch((): PublicKeyCredentialClientCapabilities => ({}));
+      // Only reject when the browser explicitly reports PRF unsupported;
+      // Android Chrome builds without getClientCapabilities() or omitting
+      // extension:prf can still recover or enroll a platform passkey.
+      if (capabilities?.["extension:prf"] === false) {
+        throw new Error(SUPPORT_ERROR);
+      }
     }
 
     // 0.3.2 recovers the existing passkey before creating. Only the explicit,
     // confirmed forceNew path may replace it.
     await client.enroll(options.forceNew ? { forceNew: true } : undefined);
   } catch (error) {
+    if (isBiometricCancelled(error)) {
+      throw new Error("Passkey setup was cancelled. Please try again.");
+    }
     switch (errorCode(error)) {
       case "platform_authenticator_unavailable":
       case "prf_unsupported":
         throw new Error(SUPPORT_ERROR);
-      case "biometric_cancelled":
-        throw new Error("Passkey setup was cancelled. Please try again.");
       default:
         throw error;
     }

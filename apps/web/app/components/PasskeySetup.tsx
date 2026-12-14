@@ -11,6 +11,7 @@ interface PasskeySetupProps {
   busy?: boolean;
   label?: string;
   cardName?: string;
+  variant?: "primary" | "secondary";
 }
 
 // Shared by every setup entry point. Recovery is always tried first. A fresh
@@ -20,6 +21,7 @@ export function PasskeySetup({
   busy = false,
   label = "Sign in and set up passkey",
   cardName,
+  variant = "primary",
 }: PasskeySetupProps) {
   const [working, setWorking] = useState(false);
   const [recoveryRequired, setRecoveryRequired] = useState(false);
@@ -63,19 +65,39 @@ export function PasskeySetup({
   };
 
   return (
-    <div>
-      {error !== null && <div className="form-err">{error}</div>}
+    <div style={{ display: "flex", flexDirection: "column", gap: "10px", width: "100%" }}>
+      {error !== null && (
+        <div className="form-err" role="alert">
+          {error}
+        </div>
+      )}
       {recoveryRequired ? (
-        <div className="approval-actions">
-          <button className="btn-primary" type="button" disabled={disabled} onClick={() => void setup(false)}>
+        <div className="approval-actions" style={{ marginTop: 0 }}>
+          <button
+            className="btn-primary"
+            type="button"
+            disabled={disabled}
+            onClick={() => void setup(false)}
+          >
             {disabled ? "Recovering…" : "Use your existing passkey"}
           </button>
-          <button className="btn-secondary" type="button" disabled={disabled} onClick={() => void setup(true)}>
+          <button
+            className="btn-secondary"
+            type="button"
+            disabled={disabled}
+            onClick={() => void setup(true)}
+          >
             Create a new passkey
           </button>
         </div>
       ) : (
-        <button className="btn-primary" type="button" disabled={disabled} onClick={() => void setup(false)}>
+        <button
+          className={variant === "secondary" ? "btn-secondary" : "btn-primary"}
+          style={{ width: "100%" }}
+          type="button"
+          disabled={disabled}
+          onClick={() => void setup(false)}
+        >
           {disabled ? "Setting up…" : label}
         </button>
       )}
