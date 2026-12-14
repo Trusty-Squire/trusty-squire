@@ -182,6 +182,8 @@ function createSandboxContext(): vm.Context {
       rpcCall("page.click", { target, ...opts }),
     type: (target: unknown, text: string, opts: Record<string, unknown> = {}) =>
       rpcCall("page.type", { target, text, ...opts }),
+    fillIdentity: (target: unknown, field: string, opts: Record<string, unknown> = {}) =>
+      rpcCall("page.fillIdentity", { target, field, ...opts }),
     select: (target: unknown, optionMatcher?: string, opts: Record<string, unknown> = {}) =>
       rpcCall("page.select", {
         target,

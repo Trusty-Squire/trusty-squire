@@ -93,7 +93,8 @@ globals (zero direct filesystem, network, env, or plaintext secret access):
 - `browser`: `pages()`, `currentPage()`, `newPage({ url? })`,
   `closePage(pageId)`, `newContext({ ephemeral?, url? })`, `identities()`
 - `page`: `handle()`, `navigate(url)`, `observe()`, `frames()`, `click(target)`,
-  `type(target, text)`, `select(target, option?)`, `press(key)`, `scroll(dir)`,
+  `type(target, text)`, `fillIdentity(target, field, { value?, account?, select? })`,
+  `select(target, option?)`, `press(key)`, `scroll(dir)`,
   `screenshot()`, `evaluate(expr)`, `frame(ref).evaluate(expr)`,
   `share({ pageId?, reason? })`, `stopShare({ pageId? })`, `dialogs()`,
   `answerDialog(action, { dialogId?, promptText? })` (`"accept"` | `"dismiss"`)
@@ -113,6 +114,15 @@ globals (zero direct filesystem, network, env, or plaintext secret access):
    `page.scroll`, `page.evaluate` (same-origin is allowed; cross-origin
    `frame.evaluate` is hard-refused), and `page.dialogs()` / `page.answerDialog()`
    for native prompts. Use `browser.identities()` to see signed-in accounts.
+   For the person's identity (first name, last name, full name, birthday,
+   country), call `await page.fillIdentity(target, field)` with field
+   `first_name`, `last_name`, `full_name`, `birthday`, or `country`. Trusty
+   Squire types the value from the signed-in Google account's profile (legal
+   name first, then display name; country only from an explicit home address;
+   pass `select: true` for a dropdown). It returns `{ status: "filled", field,
+   source }` or `{ status: "needs_value", field, reason }` and never the value.
+   A `value` you pass wins over the profile. On `needs_value`, ask the user for
+   that field; never invent identity values.
 4. **Authenticate & verify email**: use `vault.login(...)`, `vault.otp(...)`, and
    `vault.verifyEmail(...)` rather than asking the user for passwords in chat.
 5. **Hand off human gates with `page.share`**: when you hit a hard CAPTCHA, 2FA,

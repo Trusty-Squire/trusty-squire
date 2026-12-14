@@ -29,6 +29,11 @@ import {
   resolveDefaultDurableProfile,
   type ProfileSummary,
 } from "../provider-identity.js";
+import {
+  selectGoogleProfileAccount,
+  type GoogleProfileIdentity,
+  type GoogleProfileLookup,
+} from "../google-profile-identity.js";
 import { attachOperatorRequestAbort, withOperatorRequestContext } from "../request-cancellation.js";
 import type { GmailVerificationReader } from "../gmail-verification.js";
 import {
@@ -1984,6 +1989,59 @@ export class OperatorBroker implements BrokerTransportPort {
           });
         };
 
+        // Google profile values for `page.fillIdentity`, cached per account for
+        // this session. Values stay in the broker; only status reaches callers.
+        const googleProfileCache = new Map<string, GoogleProfileIdentity>();
+        const resolveSessionGoogleProfile = async (
+          request: { readonly account?: string },
+          signal: AbortSignal,
+        ): Promise<GoogleProfileLookup> => {
+          if (isEphemeral) return { status: "unavailable", reason: "ephemeral_context" };
+          // Explicit accounts and the default choice never share a cache key.
+          const requestKey =
+            request.account !== undefined
+              ? `account:${request.account.trim().toLowerCase()}`
+              : "default";
+          const cached = googleProfileCache.get(requestKey);
+          if (cached !== undefined) return { status: "ok", profile: cached, complete: true };
+          if (
+            typeof driver.readProviderIdentities !== "function" ||
+            typeof driver.readGoogleProfileIdentity !== "function"
+          ) {
+            return { status: "unavailable", reason: "profile_unreadable" };
+          }
+          const raw = await driver
+            .readProviderIdentities(signal, this.config.providerIdentityOrigins)
+            .catch(() => null);
+          if (raw === null) return { status: "unavailable", reason: "profile_unreadable" };
+          const signInRecord =
+            profileDir !== undefined ? await readProfileSignInRecord(profileDir) : null;
+          const selected = selectGoogleProfileAccount({
+            accounts: raw.google,
+            ...(request.account !== undefined ? { requested: request.account } : {}),
+            preferredEmail: signInRecord?.defaultGoogleEmail ?? null,
+            ...(signInRecord?.googleSignIns !== undefined
+              ? { signIns: signInRecord.googleSignIns }
+              : {}),
+          });
+          if (!selected.ok) return { status: "unavailable", reason: selected.reason };
+          const accountKey = `account:${selected.account.email.toLowerCase()}`;
+          const known = googleProfileCache.get(accountKey);
+          const lookup: GoogleProfileLookup =
+            known !== undefined
+              ? { status: "ok", profile: known, complete: true }
+              : await driver.readGoogleProfileIdentity(selected.account, signal, {
+                  ...(this.config.providerIdentityOrigins?.myAccountOrigin !== undefined
+                    ? { myAccountOrigin: this.config.providerIdentityOrigins.myAccountOrigin }
+                    : {}),
+                });
+          if (lookup.status === "ok" && lookup.complete) {
+            googleProfileCache.set(accountKey, lookup.profile);
+            googleProfileCache.set(requestKey, lookup.profile);
+          }
+          return lookup;
+        };
+
         const readSessionGmail: GmailVerificationReader = async (kind, origin, options, signal) => {
           let effectiveOptions = options;
           if (
@@ -2029,6 +2087,10 @@ export class OperatorBroker implements BrokerTransportPort {
           identities: {
             contextId: landed.handle.contextId,
             read: readSessionIdentities,
+          },
+          googleProfile: {
+            contextId: landed.handle.contextId,
+            resolve: resolveSessionGoogleProfile,
           },
           captureDestination: resolvedDest.destination,
           captureDestinationExplicit: resolvedDest.explicit,

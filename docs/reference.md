@@ -295,7 +295,14 @@ environment to opt into the diagnostics profile.
     profile/account when ambiguous unless explicitly specified).
   - **`page` primitives:** `page.handle()`, `page.navigate(url)`,
     `page.observe(opts?)`, `page.frames()`, `page.click(target)`,
-    `page.type(target, text)`, `page.select(target, option?)`,
+    `page.type(target, text)`,
+    `page.fillIdentity(target, field, { value?, account?, select? })` (types
+    `first_name` / `last_name` / `full_name` / `birthday` / `country` from the
+    signed-in Google account's profile inside the broker and returns only
+    `{ status: "filled", field, source }` or
+    `{ status: "needs_value", field, reason }`; a caller `value` wins, and
+    country comes only from an explicit home address),
+    `page.select(target, option?)`,
     `page.press(key)`, `page.scroll(dir)`, `page.screenshot(opts?)`,
     `page.evaluate(expr)` (same-origin only; cross-origin `frame(ref).evaluate()`
     is hard-refused), `page.share({ pageId?, reason? })`, and
