@@ -309,25 +309,37 @@ export const registerBrowserOtpRoutes: FastifyPluginAsync<{
       reply.code(400).send({ error: "invalid_public_key" });
       return;
     }
-    await opts.deps.vaultAuditStore.record({
-      account_id: accountId,
-      type: VAULT_AUDIT_TYPES.totpReleased,
-      payload: {
-        reference: selected.reference,
-        requester: "agent",
-        purpose: mode === "auto" ? "agent:browser_otp_auto" : "agent:browser_otp_vouchflow",
-        totp_mode: mode,
-        target_host: currentHost,
-        ...(service !== null ? { service } : {}),
-        label: selected.label,
-        ...(approval !== undefined ? { approval_id: approval.id } : {}),
-        ...(approval?.mandateId != null ? { mandate_id: approval.mandateId } : {}),
-        ...(approval?.signingDeviceId != null
-          ? { signing_device_id: approval.signingDeviceId }
-          : {}),
-        outcome: "success",
-      },
-    });
+    try {
+      await opts.deps.vaultAuditStore.record({
+        account_id: accountId,
+        type: VAULT_AUDIT_TYPES.totpReleased,
+        payload: {
+          reference: selected.reference,
+          requester: "agent",
+          purpose: mode === "auto" ? "agent:browser_otp_auto" : "agent:browser_otp_vouchflow",
+          totp_mode: mode,
+          target_host: currentHost,
+          ...(service !== null ? { service } : {}),
+          label: selected.label,
+          ...(approval !== undefined ? { approval_id: approval.id } : {}),
+          ...(approval?.mandateId != null ? { mandate_id: approval.mandateId } : {}),
+          ...(approval?.signingDeviceId != null
+            ? { signing_device_id: approval.signingDeviceId }
+            : {}),
+          outcome: "success",
+        },
+      });
+    } catch (err) {
+      if (approval !== undefined) {
+        await opts.deps.totpReleaseApprovalStore.markDeliveryFailed(approval.id, "audit_failed");
+      }
+      throw err;
+    }
+    // Only mark consumed + delivered_at AFTER the sealed response is ready AND
+    // the success audit has landed.
+    if (approval !== undefined) {
+      await opts.deps.totpReleaseApprovalStore.completeDelivery(approval.id);
+    }
     reply.code(200).send({
       status: "available",
       reference: selected.reference,
@@ -434,16 +446,17 @@ export const registerBrowserOtpRoutes: FastifyPluginAsync<{
         });
         return;
       }
-      if (record.status === "consumed") {
+      if (record.status === "consumed" || record.status === "claiming") {
         reply.code(409).send({
           error: "approval_already_consumed",
-          status: "consumed",
+          status: record.status,
           approval_id: record.id,
         });
         return;
       }
 
-      // Single-use atomic claim (approved → consumed), then derive a fresh code NOW.
+      // Single-use atomic reservation (approved → claiming), then derive a fresh code NOW.
+      // completeDelivery() transitions claiming → consumed only after sealing and audit succeed.
       const claim = await opts.deps.totpReleaseApprovalStore.claim(record.id, auth.account_id);
       if (claim.kind === "not_found") {
         reply.code(404).send({ error: "approval_not_found" });
@@ -452,7 +465,7 @@ export const registerBrowserOtpRoutes: FastifyPluginAsync<{
       if (claim.kind === "already_consumed") {
         reply.code(409).send({
           error: "approval_already_consumed",
-          status: "consumed",
+          status: claim.record.status,
           approval_id: record.id,
         });
         return;
@@ -606,7 +619,9 @@ export const registerBrowserOtpRoutes: FastifyPluginAsync<{
       const effectiveStatus =
         record.status === "failed" && record.failureCode === "expired"
           ? "expired"
-          : record.status;
+          : record.status === "claiming"
+            ? "approved"
+            : record.status;
       reply.header("cache-control", "no-store, private");
       return reply.code(200).send({
         approval_id: record.id,
@@ -635,7 +650,9 @@ export const registerBrowserOtpRoutes: FastifyPluginAsync<{
       const effectiveStatus =
         current.status === "failed" && current.failureCode === "expired"
           ? "expired"
-          : current.status;
+          : current.status === "claiming"
+            ? "approved"
+            : current.status;
       const payload = totpReleasePayload(current);
       const payloadSha256 = hashVouchPayload(payload).toString("base64url");
       reply.header("cache-control", "no-store, private");
@@ -677,8 +694,15 @@ export const registerBrowserOtpRoutes: FastifyPluginAsync<{
         reply.code(410).send({ error: "approval_expired" });
         return;
       }
-      if (record.status === "approved" || record.status === "consumed") {
-        reply.code(200).send({ approval_id: record.id, status: record.status });
+      if (
+        record.status === "approved" ||
+        record.status === "claiming" ||
+        record.status === "consumed"
+      ) {
+        reply.code(200).send({
+          approval_id: record.id,
+          status: record.status === "claiming" ? "approved" : record.status,
+        });
         return;
       }
       if (record.status !== "pending") {
@@ -767,7 +791,10 @@ export const registerBrowserOtpRoutes: FastifyPluginAsync<{
         return;
       }
       if (result === "not_pending") {
-        reply.code(409).send({ error: "approval_not_pending", status: record.status });
+        reply.code(409).send({
+          error: "approval_not_pending",
+          status: record.status === "claiming" ? "approved" : record.status,
+        });
         return;
       }
       if (result === "denied") {

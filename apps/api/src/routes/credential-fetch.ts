@@ -316,12 +316,6 @@ export const registerCredentialFetchRoutes: FastifyPluginAsync<{
     let fieldNames: string[];
     const field = parsed.data.field ?? null;
 
-    // Long-lived TOTP seeds never leave the vault to an agent, even via fetch_credential.
-    if (auth.kind === "agent" && field !== null && isTotpFieldName(field)) {
-      reply.code(400).send({ error: "totp_must_use_browser_otp" });
-      return;
-    }
-
     if (parsed.data.external_provider !== undefined) {
       const expectedScheme = EXTERNAL_REVEAL_SCHEMES[parsed.data.external_provider];
       const ref = parsed.data.reference?.trim() ?? "";
@@ -353,6 +347,12 @@ export const registerCredentialFetchRoutes: FastifyPluginAsync<{
           error: "invalid_request",
           message: "external_account requires external_provider",
         });
+        return;
+      }
+      // Long-lived TOTP seeds stored in Squire Vault never leave to an agent,
+      // even via fetch_credential (3rd-party external reveals are unaffected).
+      if (auth.kind === "agent" && field !== null && isTotpFieldName(field)) {
+        reply.code(400).send({ error: "totp_must_use_browser_otp" });
         return;
       }
       const resolution = await resolveCredentialForAccount(
@@ -475,6 +475,7 @@ export const registerCredentialFetchRoutes: FastifyPluginAsync<{
   const claimAndReveal = async (
     id: string,
     accountId: string,
+    claimantKind: "web" | "agent",
     reply: FastifyReply,
     now: Date,
   ): Promise<{ record: CredentialFetchApprovalRecord; fields: Record<string, string> } | null> => {
@@ -526,14 +527,6 @@ export const registerCredentialFetchRoutes: FastifyPluginAsync<{
     }
 
     const record = claim.record;
-    // Never disclose TOTP seed aliases to an agent — even for approvals already
-    // in flight before this policy took effect.
-    if (record.requesterKind === "agent" && record.field !== null && isTotpFieldName(record.field)) {
-      await recordOutcome(opts.deps, record, "denied");
-      opts.deps.approvalWebhooks.notify(record.id);
-      reply.code(400).send({ ...approvalResponse(record, now), error: "totp_must_use_browser_otp" });
-      return null;
-    }
     // External 3rd-party vault providers (1Password, Bitwarden) hold
     // their secret material locally in the broker; the API authorizes and
     // single-use-consumes the passkey approval without touching Squire's cloud vault.
@@ -541,6 +534,10 @@ export const registerCredentialFetchRoutes: FastifyPluginAsync<{
       opts.deps.approvalWebhooks.notify(record.id);
       return { record, fields: {} };
     }
+    // Exclude TOTP seed aliases whenever EITHER the approval requester OR the
+    // authenticated claimant is an agent — including web-created approvals
+    // claimed by an agent and approvals already in flight.
+    const excludeTotpForAgent = record.requesterKind === "agent" || claimantKind === "agent";
     // Disclose EXACTLY what the human approved, never what the credential
     // happens to hold now. A field added (web "add a field") or renamed
     // (rotation) between the ceremony and the claim would otherwise widen or
@@ -548,11 +545,10 @@ export const registerCredentialFetchRoutes: FastifyPluginAsync<{
     // vault applies the filter and audits the result of THAT, so the ledger
     // cannot say `success` for a disclosure that turned out empty.
     const rawApprovedNames = record.field === null ? record.fieldNames : [record.field];
-    const approvedNames =
-      record.requesterKind === "agent"
-        ? rawApprovedNames.filter((name) => !isTotpFieldName(name))
-        : rawApprovedNames;
-    if (record.requesterKind === "agent" && approvedNames.length === 0) {
+    const approvedNames = excludeTotpForAgent
+      ? rawApprovedNames.filter((name) => !isTotpFieldName(name))
+      : rawApprovedNames;
+    if (excludeTotpForAgent && approvedNames.length === 0) {
       await recordOutcome(opts.deps, record, "denied");
       opts.deps.approvalWebhooks.notify(record.id);
       reply.code(400).send({ ...approvalResponse(record, now), error: "totp_must_use_browser_otp" });
@@ -627,7 +623,7 @@ export const registerCredentialFetchRoutes: FastifyPluginAsync<{
           return;
         }
       }
-      const revealed = await claimAndReveal(req.params.id, auth.account_id, reply, now);
+      const revealed = await claimAndReveal(req.params.id, auth.account_id, auth.kind, reply, now);
       if (revealed === null) return;
       return reply.code(200).send({
         ...approvalResponse(revealed.record, now),
@@ -664,7 +660,7 @@ export const registerCredentialFetchRoutes: FastifyPluginAsync<{
         reply.code(403).send({ error: "sealed_claim_forbidden" });
         return;
       }
-      const revealed = await claimAndReveal(req.params.id, auth.account_id, reply, now);
+      const revealed = await claimAndReveal(req.params.id, auth.account_id, auth.kind, reply, now);
       if (revealed === null) return;
       await opts.deps.sealedClaimStore.markClaimed(sealed.approvalId, auth.agent_session_id, now);
       const sealedValue = await sealToRecipient(

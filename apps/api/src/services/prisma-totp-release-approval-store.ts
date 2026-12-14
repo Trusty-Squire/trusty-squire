@@ -123,21 +123,34 @@ export class PrismaTotpReleaseApprovalStore implements TotpReleaseApprovalStore 
 
   async claim(id: string, accountId: string): Promise<TotpReleaseClaimResult> {
     const now = this.now();
+    // Atomically reserve approved → claiming without setting delivered_at;
+    // delivered_at and status="consumed" are written only in completeDelivery()
+    // once the sealed code is ready and the success audit has succeeded.
     const claimed = await this.prisma.totpReleaseApproval.updateMany({
       where: { id, account_id: accountId, status: "approved", expires_at: { gt: now } },
-      data: { status: "consumed", delivered_at: now },
+      data: { status: "claiming" },
     });
     const current = await this.getByIdForAccount(id, accountId);
     if (current === null) return { kind: "not_found" };
     if (claimed.count === 1) return { kind: "claimed", record: current };
-    if (current.status === "consumed") return { kind: "already_consumed", record: current };
+    if (current.status === "consumed" || current.status === "claiming") {
+      return { kind: "already_consumed", record: current };
+    }
     if (current.status === "approved") return { kind: "expired", record: current };
     return { kind: "not_approved", record: current };
   }
 
+  async completeDelivery(id: string): Promise<void> {
+    const now = this.now();
+    await this.prisma.totpReleaseApproval.updateMany({
+      where: { id, status: "claiming" },
+      data: { status: "consumed", delivered_at: now },
+    });
+  }
+
   async markDeliveryFailed(id: string, failureCode: string): Promise<void> {
     await this.prisma.totpReleaseApproval.updateMany({
-      where: { id, status: { in: ["consumed", "approved"] } },
+      where: { id, status: { in: ["claiming", "approved"] } },
       data: { status: "failed", failure_code: failureCode },
     });
   }

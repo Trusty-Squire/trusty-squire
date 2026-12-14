@@ -630,6 +630,333 @@ describe("server-derived browser-otp & TOTP vault lifecycle", () => {
     expect(errEvent?.payload.signing_device_id).toBe("sdev_owner_1");
   });
 
+  it("withholds TOTP seed when an agent claims a web-created fetch approval while preserving ordinary login fields", async () => {
+    const created = await server.inject({
+      method: "POST",
+      url: "/v1/vault/credentials/manual",
+      headers: { cookie: webCookie },
+      payload: {
+        service: "bitbucket.org",
+        auth_strategy: "username_password",
+        login_hosts: ["bitbucket.org"],
+        fields: { login: "alice@bb.test", password: "bb-password", totp_secret: TOTP_SEED },
+      },
+    });
+    expect(created.statusCode).toBe(201);
+    const reference = created.json().reference as string;
+
+    // 1. Web user creates a whole-credential approval (which includes totp_secret for the web owner)
+    const webWholeStart = await server.inject({
+      method: "POST",
+      url: "/v1/vault/fetch-approvals",
+      headers: { cookie: webCookie },
+      payload: { reference },
+    });
+    expect(webWholeStart.statusCode).toBe(201);
+    const webWholeId = webWholeStart.json().approval_id as string;
+    const webWholeCeremony = (
+      await server.inject({
+        method: "GET",
+        url: `/v1/vault/fetch-approvals/${webWholeId}/ceremony`,
+      })
+    ).json();
+    const webWholeJws = await signMandate(webWholeCeremony.payload, CREDENTIAL_FETCH_VOUCH_CONTEXT);
+    expect(
+      (
+        await server.inject({
+          method: "POST",
+          url: `/v1/vault/fetch-approvals/${webWholeId}/approve`,
+          payload: { jws: webWholeJws },
+        })
+      ).statusCode,
+    ).toBe(200);
+
+    // Agent claims that web-created approval: seed MUST be withheld, login+password preserved!
+    const agentClaimWhole = await server.inject({
+      method: "GET",
+      url: `/v1/vault/fetch-approvals/${webWholeId}`,
+      headers: { authorization: `Bearer ${agentToken}` },
+    });
+    expect(agentClaimWhole.statusCode).toBe(200);
+    expect(agentClaimWhole.json().fields).toEqual({
+      login: "alice@bb.test",
+      password: "bb-password",
+    });
+    expect(JSON.stringify(agentClaimWhole.json())).not.toContain(TOTP_SEED);
+
+    // 2. Web user creates a named totp_secret approval; agent trying to claim it is refused!
+    const webNamedStart = await server.inject({
+      method: "POST",
+      url: "/v1/vault/fetch-approvals",
+      headers: { cookie: webCookie },
+      payload: { reference, field: "totp_secret" },
+    });
+    expect(webNamedStart.statusCode).toBe(201);
+    const webNamedId = webNamedStart.json().approval_id as string;
+    const webNamedCeremony = (
+      await server.inject({
+        method: "GET",
+        url: `/v1/vault/fetch-approvals/${webNamedId}/ceremony`,
+      })
+    ).json();
+    const webNamedJws = await signMandate(webNamedCeremony.payload, CREDENTIAL_FETCH_VOUCH_CONTEXT);
+    expect(
+      (
+        await server.inject({
+          method: "POST",
+          url: `/v1/vault/fetch-approvals/${webNamedId}/approve`,
+          payload: { jws: webNamedJws },
+        })
+      ).statusCode,
+    ).toBe(200);
+
+    const agentClaimNamed = await server.inject({
+      method: "GET",
+      url: `/v1/vault/fetch-approvals/${webNamedId}`,
+      headers: { authorization: `Bearer ${agentToken}` },
+    });
+    expect(agentClaimNamed.statusCode).toBe(400);
+    expect(agentClaimNamed.json().error).toBe("totp_must_use_browser_otp");
+    expect(JSON.stringify(agentClaimNamed.json())).not.toContain(TOTP_SEED);
+  });
+
+  it("does not report consumed while release is paused in flight or when success audit fails", async () => {
+    const created = await server.inject({
+      method: "POST",
+      url: "/v1/vault/credentials/manual",
+      headers: { cookie: webCookie },
+      payload: {
+        service: "pause.example.com",
+        auth_strategy: "username_password",
+        login_hosts: ["pause.example.com"],
+        fields: { login: "alice", password: "pw", totp_secret: TOTP_SEED },
+      },
+    });
+    const reference = created.json().reference as string;
+
+    // --- Part A: Poll during a paused release ---
+    const start1 = await server.inject({
+      method: "POST",
+      url: "/v1/vault/browser-otp",
+      headers: { authorization: `Bearer ${agentToken}` },
+      payload: {
+        reference,
+        current_host: "https://pause.example.com/2fa",
+        encrypted_response_public_key: brokerPublicKey,
+      },
+    });
+    const approvalId1 = start1.json().approval_id as string;
+    const ceremony1 = (
+      await server.inject({
+        method: "GET",
+        url: `/v1/vault/otp-approvals/${approvalId1}/ceremony`,
+      })
+    ).json();
+    expect(
+      (
+        await server.inject({
+          method: "POST",
+          url: `/v1/vault/otp-approvals/${approvalId1}/approve`,
+          payload: { jws: await signMandate(ceremony1.payload, TOTP_RELEASE_VOUCH_CONTEXT) },
+        })
+      ).statusCode,
+    ).toBe(200);
+
+    let releaseDecrypt!: () => void;
+    let decryptEntered!: () => void;
+    const enteredPromise = new Promise<void>((resolve) => {
+      decryptEntered = resolve;
+    });
+    const origRetrieve = deps.vault.retrieveForAgentBrowserFill.bind(deps.vault);
+    const retrieveSpy = vi
+      .spyOn(deps.vault, "retrieveForAgentBrowserFill")
+      .mockImplementationOnce(async (...args) => {
+        decryptEntered();
+        await new Promise<void>((resolve) => {
+          releaseDecrypt = resolve;
+        });
+        return origRetrieve(...args);
+      });
+
+    const inFlightResume = server.inject({
+      method: "POST",
+      url: "/v1/vault/browser-otp",
+      headers: { authorization: `Bearer ${agentToken}` },
+      payload: {
+        reference,
+        current_host: "https://pause.example.com/2fa",
+        encrypted_response_public_key: brokerPublicKey,
+        approval_id: approvalId1,
+      },
+    });
+    await enteredPromise;
+
+    // While paused mid-release, polling MUST NOT report consumed and deliveredAt MUST be null!
+    const pollDuring = (
+      await server.inject({
+        method: "GET",
+        url: `/v1/vault/otp-approvals/${approvalId1}`,
+        headers: { authorization: `Bearer ${agentToken}` },
+      })
+    ).json();
+    const ceremonyDuring = (
+      await server.inject({
+        method: "GET",
+        url: `/v1/vault/otp-approvals/${approvalId1}/ceremony`,
+      })
+    ).json();
+    expect(pollDuring.status).toBe("approved");
+    expect(ceremonyDuring.status).toBe("approved");
+    expect((await deps.totpReleaseApprovalStore.getById(approvalId1))?.deliveredAt).toBeNull();
+
+    // A concurrent duplicate resume while claiming is still rejected 409!
+    const dupResume = await server.inject({
+      method: "POST",
+      url: "/v1/vault/browser-otp",
+      headers: { authorization: `Bearer ${agentToken}` },
+      payload: {
+        reference,
+        current_host: "https://pause.example.com/2fa",
+        encrypted_response_public_key: brokerPublicKey,
+        approval_id: approvalId1,
+      },
+    });
+    expect(dupResume.statusCode).toBe(409);
+
+    // Unblock release -> now completes and reports consumed!
+    releaseDecrypt();
+    const completed = await inFlightResume;
+    expect(completed.statusCode).toBe(200);
+    expect(completed.json().status).toBe("available");
+    expect(
+      (
+        await server.inject({
+          method: "GET",
+          url: `/v1/vault/otp-approvals/${approvalId1}/ceremony`,
+        })
+      ).json().status,
+    ).toBe("consumed");
+    expect((await deps.totpReleaseApprovalStore.getById(approvalId1))?.deliveredAt).not.toBeNull();
+    retrieveSpy.mockRestore();
+
+    // --- Part B: Audit failure during release marks approval failed, NOT consumed ---
+    const start2 = await server.inject({
+      method: "POST",
+      url: "/v1/vault/browser-otp",
+      headers: { authorization: `Bearer ${agentToken}` },
+      payload: {
+        reference,
+        current_host: "https://pause.example.com/2fa",
+        encrypted_response_public_key: brokerPublicKey,
+      },
+    });
+    const approvalId2 = start2.json().approval_id as string;
+    const ceremony2 = (
+      await server.inject({
+        method: "GET",
+        url: `/v1/vault/otp-approvals/${approvalId2}/ceremony`,
+      })
+    ).json();
+    expect(
+      (
+        await server.inject({
+          method: "POST",
+          url: `/v1/vault/otp-approvals/${approvalId2}/approve`,
+          payload: { jws: await signMandate(ceremony2.payload, TOTP_RELEASE_VOUCH_CONTEXT) },
+        })
+      ).statusCode,
+    ).toBe(200);
+
+    const origRecord = deps.vaultAuditStore.record.bind(deps.vaultAuditStore);
+    const auditSpy = vi
+      .spyOn(deps.vaultAuditStore, "record")
+      .mockImplementation(async (event) => {
+        if (event.type === VAULT_AUDIT_TYPES.totpReleased && event.payload.outcome === "success") {
+          throw new Error("simulated audit store outage");
+        }
+        return origRecord(event);
+      });
+
+    const auditFailRes = await server.inject({
+      method: "POST",
+      url: "/v1/vault/browser-otp",
+      headers: { authorization: `Bearer ${agentToken}` },
+      payload: {
+        reference,
+        current_host: "https://pause.example.com/2fa",
+        encrypted_response_public_key: brokerPublicKey,
+        approval_id: approvalId2,
+      },
+    });
+    expect(auditFailRes.statusCode).toBe(500);
+    auditSpy.mockRestore();
+
+    const pollAfterAuditFail = (
+      await server.inject({
+        method: "GET",
+        url: `/v1/vault/otp-approvals/${approvalId2}`,
+        headers: { authorization: `Bearer ${agentToken}` },
+      })
+    ).json();
+    const ceremonyAfterAuditFail = (
+      await server.inject({
+        method: "GET",
+        url: `/v1/vault/otp-approvals/${approvalId2}/ceremony`,
+      })
+    ).json();
+    expect(pollAfterAuditFail.status).toBe("failed");
+    expect(ceremonyAfterAuditFail.status).toBe("failed");
+    const rec2 = await deps.totpReleaseApprovalStore.getById(approvalId2);
+    expect(rec2?.deliveredAt).toBeNull();
+    expect(rec2?.failureCode).toBe("audit_failed");
+  });
+
+  it("does not block third-party external vault reveals for fields named otp_secret or totp", async () => {
+    const extServer = await buildServer({
+      deps,
+      vouchVerifier,
+      enableThirdPartyVaults: true,
+    });
+    try {
+      const start = await extServer.inject({
+        method: "POST",
+        url: "/v1/vault/fetch-approvals",
+        headers: { authorization: `Bearer ${agentToken}` },
+        payload: {
+          external_provider: "1password",
+          reference: "op://Private/GitHub/otp_secret",
+          field: "otp_secret",
+        },
+      });
+      expect(start.statusCode).toBe(201);
+      const id = start.json().approval_id as string;
+      const ceremony = (
+        await extServer.inject({
+          method: "GET",
+          url: `/v1/vault/fetch-approvals/${id}/ceremony`,
+        })
+      ).json();
+      expect(
+        (
+          await extServer.inject({
+            method: "POST",
+            url: `/v1/vault/fetch-approvals/${id}/approve`,
+            payload: { jws: await signMandate(ceremony.payload, CREDENTIAL_FETCH_VOUCH_CONTEXT) },
+          })
+        ).statusCode,
+      ).toBe(200);
+      const claimed = await extServer.inject({
+        method: "GET",
+        url: `/v1/vault/fetch-approvals/${id}`,
+        headers: { authorization: `Bearer ${agentToken}` },
+      });
+      expect(claimed.statusCode).toBe(200);
+      expect(claimed.json().status).toBe("consumed");
+    } finally {
+      await extServer.close();
+    }
+  });
+
   it("adds, replaces, toggles Vouchflow policy via signed mutation, and removes TOTP without wiping password", async () => {
     const created = await server.inject({
       method: "POST",

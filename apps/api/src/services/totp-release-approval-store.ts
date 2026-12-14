@@ -10,6 +10,7 @@ import { ulid } from "ulid";
 export type TotpReleaseApprovalStatus =
   | "pending"
   | "approved"
+  | "claiming"
   | "consumed"
   | "denied"
   | "failed";
@@ -71,9 +72,11 @@ export interface TotpReleaseApprovalStore {
     signingDeviceId?: string | null,
   ): Promise<TotpReleaseApproveResult>;
   deny(id: string, now: Date): Promise<TotpReleaseDenyResult>;
-  /** approved → consumed, exactly once. */
+  /** Atomically reserve approved → claiming, exactly once (does not set deliveredAt). */
   claim(id: string, accountId: string): Promise<TotpReleaseClaimResult>;
-  /** Record a post-claim delivery failure so the approval does not appear consumed. */
+  /** Finalize claiming → consumed after sealed code is ready and success audit has landed. */
+  completeDelivery(id: string): Promise<void>;
+  /** Record a post-claim delivery failure so the approval never appears consumed. */
   markDeliveryFailed(id: string, failureCode: string): Promise<void>;
   expire(id: string, now: Date): Promise<TotpReleaseExpireResult>;
 }
@@ -179,7 +182,7 @@ export class InMemoryTotpReleaseApprovalStore implements TotpReleaseApprovalStor
     if (record === undefined || record.accountId !== accountId) {
       return { kind: "not_found" };
     }
-    if (record.status === "consumed") {
+    if (record.status === "consumed" || record.status === "claiming") {
       return { kind: "already_consumed", record: cloneRecord(record) };
     }
     if (record.status !== "approved") {
@@ -189,15 +192,21 @@ export class InMemoryTotpReleaseApprovalStore implements TotpReleaseApprovalStor
     if (record.expiresAt <= now) {
       return { kind: "expired", record: cloneRecord(record) };
     }
-    record.status = "consumed";
-    record.deliveredAt = now;
+    record.status = "claiming";
     return { kind: "claimed", record: cloneRecord(record) };
+  }
+
+  async completeDelivery(id: string): Promise<void> {
+    const record = this.records.get(id);
+    if (record === undefined || record.status !== "claiming") return;
+    record.status = "consumed";
+    record.deliveredAt = this.now();
   }
 
   async markDeliveryFailed(id: string, failureCode: string): Promise<void> {
     const record = this.records.get(id);
     if (record === undefined) return;
-    if (record.status !== "consumed" && record.status !== "approved") return;
+    if (record.status !== "claiming" && record.status !== "approved") return;
     record.status = "failed";
     record.failureCode = failureCode;
   }
