@@ -130,6 +130,11 @@ function createFakeDriver(
         fn({ data, sessionId, metadata: { deviceWidth: 1280, deviceHeight: 720, timestamp } }, sid);
       }
     },
+    emitCdpEvent: (name: string, params: Record<string, unknown>, sid?: string) => {
+      for (const fn of cdpEvents.get(name) ?? []) {
+        fn(params, sid);
+      }
+    },
     emitLifecycle: (event: SquirewrightPageLifecycleEvent) => {
       if (event.kind === "created" || event.kind === "navigated") {
         pageUrls.set(event.pageId, { url: event.url, origin: event.origin });
@@ -2690,6 +2695,16 @@ describe("Model B Phase 1 — Live share security, popup adoption, cookie journa
     expect(keyDowns[255]).toBe("Z");
     expect(keyDowns).not.toContain("!");
 
+    // Sender is explicitly notified when excess text is rejected due to queue saturation.
+    expect(viewer.messages).toContainEqual(
+      expect.objectContaining({
+        type: "input_rejected",
+        reason: "queue_full",
+        inputType: "text",
+        message: expect.any(String),
+      }),
+    );
+
     // Touch release executes after the queued text chunks and before handback clears control.
     const touchTypes = fake.sentCdp
       .filter((c) => c.method === "Input.dispatchTouchEvent")
@@ -2712,9 +2727,14 @@ describe("Model B Phase 1 — Live share security, popup adoption, cookie journa
     expect(touchEndIdx).toBeGreaterThan(lastKeyIdx);
     expect(clearViewportIdx).toBeGreaterThan(touchEndIdx);
 
-    // Re-claim human control and verify rapid superseded viewport requests coalesce to the latest height.
+    // Re-claim human control, verify rapid superseded viewport requests coalesce to the latest
+    // height, and verify documentId validation rejects stale-document text after same-URL reload.
     const viewer2 = await connectViewer(viewer.streamUrl, viewer.cookieHeader, viewer.origin);
     cleanups.push(() => viewer2.ws.close());
+    const v2Nav1 = await viewer2.waitFor(
+      (m) => m.type === "navigation" && typeof m.documentId === "string",
+    );
+    const oldDocId = String(v2Nav1.documentId);
     const v2Frame = await viewer2.waitFor((m) => m.type === "frame");
     const v2Rev = v2Frame.frameRevision as number;
     viewer2.ws.send(
@@ -2741,5 +2761,26 @@ describe("Model B Phase 1 — Live share security, popup adoption, cookie journa
     }
     await viewer2.waitFor((m) => m.type === "frame" && m.viewportId === 611);
     expect(setMetricsCalls).toBeLessThanOrEqual(2);
+
+    // Simulate a same-URL reload (`Page.frameNavigated` on the same URL): documentId advances.
+    fake.emitCdpEvent(
+      "Page.frameNavigated",
+      { frame: { id: "main-frame", url: "https://app.example/login" }, type: "Navigation" },
+      "cdp-main",
+    );
+    const v2Nav2 = await viewer2.waitFor(
+      (m) => m.type === "navigation" && typeof m.documentId === "string" && m.documentId !== oldDocId,
+    );
+    const newDocId = String(v2Nav2.documentId);
+
+    fake.sentCdp.length = 0;
+    viewer2.ws.send(JSON.stringify({ type: "text", text: "STALE", documentId: oldDocId }));
+    viewer2.ws.send(JSON.stringify({ type: "text", text: "OK", documentId: newDocId }));
+    await vi.waitFor(() => {
+      const dispatched = fake.sentCdp
+        .filter((c) => c.method === "Input.dispatchKeyEvent" && c.params?.type === "keyDown")
+        .map((c) => String(c.params?.key ?? ""));
+      expect(dispatched).toEqual(["O", "K"]);
+    });
   });
 });

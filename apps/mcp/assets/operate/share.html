@@ -1082,6 +1082,7 @@
       let viewportId = 0;
       let historyState = {};
       let lastVerifiedUrl = "";
+      let currentDocumentId = "";
       let navigationEpoch = 0;
       let statusNoticeTimer = null;
       function clearStatusNotice() {
@@ -1203,9 +1204,13 @@
       viewport?.addEventListener("scroll", resizeStage);
       window.addEventListener("resize", resizeStage);
       resizeStage();
-      function sendText(value) {
+      function sendText(value, documentId) {
         for (let offset = 0; offset < value.length; offset += 500)
-          send({ type: "text", text: value.slice(offset, offset + 500) });
+          send({
+            type: "text",
+            text: value.slice(offset, offset + 500),
+            ...(documentId ? { documentId } : {}),
+          });
       }
       function paint(frame) {
         if (human && frame.viewportId !== viewportId) return;
@@ -1503,13 +1508,27 @@
             const verifiedOrigin =
               typeof message.origin === "string" && message.origin ? message.origin : "";
             const verifiedUrl = typeof message.url === "string" ? message.url : "";
+            const docId = typeof message.documentId === "string" ? message.documentId : "";
             originBar.textContent = verifiedOrigin || verifiedUrl || "about:blank";
             originBar.title = verifiedUrl || verifiedOrigin;
-            if (verifiedUrl && lastVerifiedUrl && verifiedUrl !== lastVerifiedUrl) {
+            const urlChanged = Boolean(verifiedUrl && lastVerifiedUrl && verifiedUrl !== lastVerifiedUrl);
+            const docChanged = Boolean(docId && currentDocumentId && docId !== currentDocumentId);
+            if (urlChanged || docChanged) {
               navigationEpoch++;
               if (document.activeElement === keyboard) keyboard.blur();
             }
             if (verifiedUrl) lastVerifiedUrl = verifiedUrl;
+            if (docId) currentDocumentId = docId;
+          }
+          if (message.type === "input_rejected") {
+            if (message.inputType === "touch" || message.inputType === "pointer") {
+              clearCanvasGesture();
+            }
+            showStatusNotice(
+              typeof message.message === "string" && message.message
+                ? message.message
+                : "Input busy — please try again.",
+            );
           }
           if (message.type === "control") {
             clearStatusNotice();
@@ -1776,6 +1795,7 @@
         }
         const startSocket = socket;
         const startUrl = lastVerifiedUrl;
+        const startDocumentId = currentDocumentId;
         const startEpoch = navigationEpoch;
         if (!startSocket || startSocket.readyState !== WebSocket.OPEN) return;
         try {
@@ -1787,16 +1807,18 @@
             socket !== startSocket ||
             socket.readyState !== WebSocket.OPEN ||
             navigationEpoch !== startEpoch ||
-            lastVerifiedUrl !== startUrl
+            lastVerifiedUrl !== startUrl ||
+            currentDocumentId !== startDocumentId
           ) {
             return;
           }
-          sendText(text);
+          sendText(text, startDocumentId);
         } catch {
           if (
             socket === startSocket &&
             navigationEpoch === startEpoch &&
             lastVerifiedUrl === startUrl &&
+            currentDocumentId === startDocumentId &&
             document.body.dataset.wsState === "live"
           ) {
             showStatusNotice("Clipboard unavailable — use your keyboard paste");

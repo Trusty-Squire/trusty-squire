@@ -712,6 +712,8 @@ export function createSquirewrightLiveShareProvider(
           }>("Page.getNavigationHistory", undefined, { sessionId, timeoutMs: 2_000 })
           .catch(() => null);
 
+      const currentDocumentId = (): string => `${streamGeneration}:${documentGeneration}`;
+
       const buildNavigationPayload = (
         history?: Awaited<ReturnType<typeof getHistory>>,
       ): Record<string, unknown> => {
@@ -724,6 +726,7 @@ export function createSquirewrightLiveShareProvider(
           canGoForward: !!history?.entries && history.currentIndex + 1 < history.entries.length,
           url: driver.maskOutput(url),
           origin: driver.maskOutput(origin),
+          documentId: currentDocumentId(),
         };
       };
 
@@ -1083,9 +1086,8 @@ export function createSquirewrightLiveShareProvider(
           viewportRevision === viewportGeneration &&
           documentRevision === documentGeneration &&
           sessionId === getActiveCdpSessionId();
-        const buildExpression = (
-          ancestorBounds: { left: number; top: number; right: number; bottom: number } | null,
-        ) => {
+        type VisibleBounds = { left: number; top: number; right: number; bottom: number };
+        const buildExpression = (ancestorBounds: VisibleBounds | null) => {
           const forceRecenter = mode === "force";
           const recheckVisibility = mode === "recheck";
           const boundsLiteral = ancestorBounds === null ? "null" : JSON.stringify(ancestorBounds);
@@ -1107,6 +1109,17 @@ export function createSquirewrightLiveShareProvider(
           const changed = field !== watch.field || watch.dirty;
           watch.field = field;
           watch.dirty = false;
+          const ancestorBounds = ${boundsLiteral};
+          const effLeft = Math.max(0, ancestorBounds ? ancestorBounds.left : 0);
+          const effTop = Math.max(0, ancestorBounds ? ancestorBounds.top : 0);
+          const effRight = Math.min(
+            window.innerWidth,
+            ancestorBounds ? ancestorBounds.right : window.innerWidth,
+          );
+          const effBottom = Math.min(
+            window.innerHeight,
+            ancestorBounds ? ancestorBounds.bottom : window.innerHeight,
+          );
           if (field?.matches("iframe,frame")) {
             const r = field.getBoundingClientRect();
             const cs = getComputedStyle(field);
@@ -1116,68 +1129,23 @@ export function createSquirewrightLiveShareProvider(
             const contentBottom = r.bottom - (parseFloat(cs.borderBottomWidth) || 0) - (parseFloat(cs.paddingBottom) || 0);
             return {
               frame: true,
-              left: Math.max(0, -contentLeft),
-              top: Math.max(0, -contentTop),
-              right: Math.min(contentRight - contentLeft, window.innerWidth - contentLeft),
-              bottom: Math.min(contentBottom - contentTop, window.innerHeight - contentTop),
+              left: Math.max(contentLeft, effLeft) - contentLeft,
+              top: Math.max(contentTop, effTop) - contentTop,
+              right: Math.min(contentRight, effRight) - contentLeft,
+              bottom: Math.min(contentBottom, effBottom) - contentTop,
             };
           }
           if ((${forceRecenter} || ${recheckVisibility} || changed) &&
               (field?.matches("input,textarea,[role=textbox]") || field?.isContentEditable)) {
             const before = field.getBoundingClientRect();
-            const ancestorBounds = ${boundsLiteral};
-            const isClipped = (rect) => {
-              if (
-                rect.top < 0 ||
-                rect.bottom > window.innerHeight ||
-                rect.left < 0 ||
-                rect.right > window.innerWidth
-              ) {
-                return true;
-              }
-              if (window === window.top) return false;
-              try {
-                let cur = { left: rect.left, top: rect.top, right: rect.right, bottom: rect.bottom };
-                let w = window;
-                while (w !== w.top) {
-                  const fe = w.frameElement;
-                  if (!fe) break;
-                  const fr = fe.getBoundingClientRect();
-                  const cs = w.parent.getComputedStyle(fe);
-                  const ox = fr.left + (parseFloat(cs.borderLeftWidth) || 0) + (parseFloat(cs.paddingLeft) || 0);
-                  const oy = fr.top + (parseFloat(cs.borderTopWidth) || 0) + (parseFloat(cs.paddingTop) || 0);
-                  const cr = fr.right - (parseFloat(cs.borderRightWidth) || 0) - (parseFloat(cs.paddingRight) || 0);
-                  const cb = fr.bottom - (parseFloat(cs.borderBottomWidth) || 0) - (parseFloat(cs.paddingBottom) || 0);
-                  cur = { left: ox + cur.left, top: oy + cur.top, right: ox + cur.right, bottom: oy + cur.bottom };
-                  if (
-                    cur.left < ox ||
-                    cur.top < oy ||
-                    cur.right > cr ||
-                    cur.bottom > cb ||
-                    cur.left < 0 ||
-                    cur.top < 0 ||
-                    cur.right > w.parent.innerWidth ||
-                    cur.bottom > w.parent.innerHeight
-                  ) {
-                    return true;
-                  }
-                  w = w.parent;
-                }
-                if (w === w.top) return false;
-              } catch {
-                // Cross-origin ancestor: fall back to top-frame iframe bounds passed by caller.
-              }
-              if (ancestorBounds) {
-                return (
-                  rect.left < ancestorBounds.left ||
-                  rect.top < ancestorBounds.top ||
-                  rect.right > ancestorBounds.right ||
-                  rect.bottom > ancestorBounds.bottom
-                );
-              }
-              return true;
-            };
-            if (!${forceRecenter} && !isClipped(before)) return false;
+            const clipped =
+              effRight <= effLeft ||
+              effBottom <= effTop ||
+              before.top < effTop ||
+              before.bottom > effBottom ||
+              before.left < effLeft ||
+              before.right > effRight;
+            if (!${forceRecenter} && !clipped) return "visible";
             field.scrollIntoView({block:"center", inline:"nearest", behavior:"instant"});
             const after = field.getBoundingClientRect();
             // A child field can also scroll an ancestor outside its own viewport.
@@ -1186,6 +1154,15 @@ export function createSquirewrightLiveShareProvider(
           return false;
         })()`;
         };
+        const parseFrameBounds = (value: unknown): VisibleBounds | null =>
+          isRecord(value) &&
+          value.frame === true &&
+          typeof value.left === "number" &&
+          typeof value.top === "number" &&
+          typeof value.right === "number" &&
+          typeof value.bottom === "number"
+            ? { left: value.left, top: value.top, right: value.right, bottom: value.bottom }
+            : null;
         if (!valid()) return false;
         try {
           const page = (await driver.listPages()).find((p) => p.handle.pageId === pageId);
@@ -1193,32 +1170,72 @@ export function createSquirewrightLiveShareProvider(
           const frames = await driver.listFrames(page.handle);
           const main = frames.find((frame) => frame.isMainFrame);
           if (!main || !valid()) return false;
-          const focus = await driver.probeFrameIsolatedWorld(
+          const mainFocus = await driver.probeFrameIsolatedWorld(
             page.handle,
             main.frameId,
             buildExpression(null),
           );
-          if (!isRecord(focus) || focus.frame !== true) return valid() && focus === true;
-          const ancestorBounds =
-            typeof focus.left === "number" &&
-            typeof focus.top === "number" &&
-            typeof focus.right === "number" &&
-            typeof focus.bottom === "number"
-              ? { left: focus.left, top: focus.top, right: focus.right, bottom: focus.bottom }
-              : null;
-          const childExpression = buildExpression(ancestorBounds);
-          // Resolve each child through the driver so cross-process frames use their own CDP session.
-          for (const frame of frames) {
-            if (!valid()) return false;
-            if (frame.isMainFrame) continue;
-            const result = await driver
-              .probeFrameIsolatedWorld(
-                page.handle,
-                frame.frameId,
-                `document.hasFocus() && ${childExpression}`,
-              )
-              .catch(() => null);
-            if (result === true) return valid();
+          let nextBounds = parseFrameBounds(mainFocus);
+          if (nextBounds === null) return valid() && mainFocus === true;
+
+          // Walk the focused iframe chain level by level so visibility bounds are
+          // translated and intersected at each frame boundary (including nested OOPIFs).
+          const visited = new Set<string>([main.frameId]);
+          let parentPath: string | undefined =
+            typeof main.framePath === "string" ? main.framePath : "main";
+          const directChildrenOf = (path: string | undefined) => {
+            if (path === undefined) {
+              return frames.filter((f) => !f.isMainFrame && !visited.has(f.frameId));
+            }
+            if (path === "main") {
+              const direct = frames.filter(
+                (f) =>
+                  !f.isMainFrame &&
+                  !visited.has(f.frameId) &&
+                  typeof f.framePath === "string" &&
+                  !f.framePath.includes("/"),
+              );
+              return direct.length > 0
+                ? direct
+                : frames.filter((f) => !f.isMainFrame && !visited.has(f.frameId));
+            }
+            const prefix = `${path}/`;
+            return frames.filter(
+              (f) =>
+                !f.isMainFrame &&
+                !visited.has(f.frameId) &&
+                typeof f.framePath === "string" &&
+                f.framePath.startsWith(prefix) &&
+                !f.framePath.slice(prefix.length).includes("/"),
+            );
+          };
+
+          while (nextBounds !== null && valid()) {
+            const candidates = directChildrenOf(parentPath);
+            if (candidates.length === 0) break;
+            const childExpression = buildExpression(nextBounds);
+            let descended = false;
+            for (const frame of candidates) {
+              if (!valid()) return false;
+              const result = await driver
+                .probeFrameIsolatedWorld(
+                  page.handle,
+                  frame.frameId,
+                  `document.hasFocus() && ${childExpression}`,
+                )
+                .catch(() => null);
+              if (result === true) return valid();
+              if (result === "visible") return false;
+              const childBounds = parseFrameBounds(result);
+              if (childBounds !== null) {
+                visited.add(frame.frameId);
+                nextBounds = childBounds;
+                parentPath = typeof frame.framePath === "string" ? frame.framePath : undefined;
+                descended = true;
+                break;
+              }
+            }
+            if (!descended) break;
           }
         } catch {
           // The focused document can disappear during navigation.
@@ -1727,10 +1744,14 @@ export function createSquirewrightLiveShareProvider(
         }
 
         if (msg.type === "text" && typeof msg.text === "string" && msg.text.length <= 500) {
+          const expectedDocId = typeof msg.documentId === "string" ? msg.documentId : undefined;
+          if (expectedDocId !== undefined && expectedDocId !== currentDocumentId()) return;
           await claimHumanControl();
           if (!isTargetStillValid(boundCdpSid)) return;
+          if (expectedDocId !== undefined && expectedDocId !== currentDocumentId()) return;
           for (const character of msg.text.replace(/\r\n/g, "\n")) {
             if (!isTargetStillValid(boundCdpSid)) return;
+            if (expectedDocId !== undefined && expectedDocId !== currentDocumentId()) return;
             const enter = character === "\n" || character === "\r";
             const key = enter ? "Enter" : character;
             const text = enter ? "\r" : character;
@@ -1910,6 +1931,29 @@ export function createSquirewrightLiveShareProvider(
 
       const pendingInputQueue: QueuedInputTask[] = [];
       let drainingInputQueue = false;
+      const rejectedTypesWhileSaturated = new Set<string>();
+
+      const notifyQueueOverflow = (ws: WebSocket, parsedInput: unknown): void => {
+        if (ws.readyState !== WebSocket.OPEN) return;
+        const inputType =
+          isRecord(parsedInput) && typeof parsedInput.type === "string"
+            ? parsedInput.type
+            : "input";
+        const key = `${inputType}`;
+        if (rejectedTypesWhileSaturated.has(key)) return;
+        rejectedTypesWhileSaturated.add(key);
+        ws.send(
+          JSON.stringify({
+            type: "input_rejected",
+            reason: "queue_full",
+            inputType,
+            message:
+              inputType === "text"
+                ? "Input busy — some pasted text was not sent; try again."
+                : "Input busy — please wait a moment and try again.",
+          }),
+        );
+      };
 
       const classifyInput = (parsedInput: unknown): InputQueueClass => {
         if (!isRecord(parsedInput)) return "other";
@@ -1934,6 +1978,9 @@ export function createSquirewrightLiveShareProvider(
           try {
             while (pendingInputQueue.length > 0) {
               const task = pendingInputQueue.shift()!;
+              if (pendingInputQueue.length < MAX_PENDING_INPUT_QUEUE) {
+                rejectedTypesWhileSaturated.clear();
+              }
               if (task.kind === "viewport") {
                 await task.run().catch(() => undefined);
                 continue;
@@ -2046,8 +2093,9 @@ export function createSquirewrightLiveShareProvider(
           } else if (inputClass === "pointer_release") {
             if (hasPendingReleaseAfterLastStart(ws, "pointer_down", "pointer_release")) return;
           } else {
-            // Queue is saturated with ordered discrete inputs: drop incoming excess
-            // input at ingress rather than silently evicting queued releases/text/handback.
+            // Queue is saturated with ordered discrete inputs: report overflow explicitly
+            // to the sender rather than silently dropping or evicting queued inputs.
+            notifyQueueOverflow(ws, parsedInput);
             return;
           }
         }
@@ -2166,6 +2214,7 @@ export function createSquirewrightLiveShareProvider(
               return;
             }
             cancelCanvasGestures();
+            rejectedTypesWhileSaturated.clear();
             current.controllingSocket = ws;
             // Older stream clients can still send coordinate input without negotiating frames.
             const query = new URLSearchParams(req.url?.split("?", 2)[1]);
@@ -2825,6 +2874,7 @@ export function createSquirewrightLiveShareProvider(
         if (sid !== current.activeCdpSessionId) return;
         ++documentGeneration;
         castStartedAt = Date.now() / 1_000;
+        broadcast(buildNavigationPayload());
         const viewport = pendingViewport ?? current.viewport;
         if (!viewport || !queueViewport(current, viewport, true)) invalidateCanvasInput();
       });

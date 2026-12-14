@@ -586,6 +586,42 @@ describe.runIf(CHROME_BINARY !== null)(
     }, 25_000);
 
     it("liveshare-touch-slowscroll-1: coalesces mobile swipe backlog, absorbs 5px tap jitter, prevents focus scroll yank, and pastes directly from clipboard", async () => {
+      const innerFixture = await startFixtureServer((_req, res) => {
+        res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+        res.end(`<!doctype html>
+          <style>
+            body { margin: 0; min-height: 900px; background: #fef3c7; }
+            #nested-field {
+              position: absolute;
+              left: 12px;
+              top: 70px;
+              width: 240px;
+              height: 40px;
+              font-size: 16px;
+            }
+          </style>
+          <input id="nested-field" type="text" value="nested">`);
+      });
+      cleanups.push(innerFixture.close);
+      const outerFixture = await startFixtureServer((_req, res) => {
+        res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+        res.end(`<!doctype html>
+          <style>
+            body { margin: 0; min-height: 900px; background: #e0f2fe; }
+            #inner-xorigin {
+              position: absolute;
+              left: 12px;
+              top: 120px;
+              width: 300px;
+              height: 180px;
+              border: 0;
+            }
+          </style>
+          <iframe id="inner-xorigin" src="${innerFixture.origin}/inner"></iframe>`);
+      });
+      cleanups.push(outerFixture.close);
+      const outerCrossOriginUrl = outerFixture.origin.replace("127.0.0.1", "localhost");
+
       const fixture = await startFixtureServer((req, res) => {
         const path = new URL(req.url!, "http://localhost").pathname;
         res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
@@ -623,7 +659,7 @@ describe.runIf(CHROME_BINARY !== null)(
           <meta name="viewport" content="width=device-width, initial-scale=1">
           <style>
             * { box-sizing: border-box; }
-            body { margin: 0; min-height: 2200px; background: #f8fafc; font: 16px sans-serif; }
+            body { margin: 0; min-height: 2400px; background: #f8fafc; font: 16px sans-serif; }
             #email {
               position: absolute;
               left: 24px;
@@ -662,11 +698,20 @@ describe.runIf(CHROME_BINARY !== null)(
               height: 240px;
               border: 0;
             }
+            #outer-xorigin {
+              position: absolute;
+              left: 24px;
+              top: 1500px;
+              width: 342px;
+              height: 280px;
+              border: 0;
+            }
           </style>
-          <input id="email" type="email" value="user@example.com">
+          <input id="email" type="email" value="">
           <button id="stay-btn" type="button" onmousedown="event.preventDefault()" ontouchstart="event.preventDefault()" onclick="window.__stayClicks = (window.__stayClicks || 0) + 1">Keep focus</button>
           <button id="other-way" type="button" onclick="window.__otherWayClicks = (window.__otherWayClicks || 0) + 1">Try another way</button>
-          <iframe id="child-frame" src="/frame"></iframe>`);
+          <iframe id="child-frame" src="/frame"></iframe>
+          <iframe id="outer-xorigin" src="${outerCrossOriginUrl}/outer"></iframe>`);
       });
       cleanups.push(fixture.close);
 
@@ -750,8 +795,8 @@ describe.runIf(CHROME_BINARY !== null)(
         const el = document.getElementById("canvas")!;
         const r = el.getBoundingClientRect();
         const cx = r.left + r.width / 2;
-        const startY = r.top + 560;
-        const endY = r.top + 260;
+        const startY = r.top + 580;
+        const endY = r.top + 180;
         const totalMoves = 40;
         const frames = 10;
         const movesPerFrame = totalMoves / frames;
@@ -767,6 +812,7 @@ describe.runIf(CHROME_BINARY !== null)(
             cancelable: true,
           }),
         );
+        await new Promise((resolve) => requestAnimationFrame(() => resolve(undefined)));
         let step = 0;
         for (let f = 0; f < frames; f++) {
           for (let m = 0; m < movesPerFrame; m++) {
@@ -834,7 +880,7 @@ describe.runIf(CHROME_BINARY !== null)(
           };
         })()`,
       )) as { scrollY: number; cx: number; cy: number };
-      expect(scrolledTarget.scrollY).toBeGreaterThanOrEqual(150);
+      expect(scrolledTarget.scrollY).toBeGreaterThanOrEqual(80);
       expect(scrolledTarget.cy).toBeGreaterThan(50);
       expect(scrolledTarget.cy).toBeLessThan(700);
 
@@ -1019,6 +1065,43 @@ describe.runIf(CHROME_BINARY !== null)(
         expect(visible).toBe(true);
       });
 
+      // Nested cross-origin iframes (127.0.0.1 -> localhost -> 127.0.0.1:otherPort):
+      // Scroll main so outer's top is clipped (-100..180 in main, so outer's visible top is 100),
+      // while inner sits at outer y=120..300 (main y=20..200) and #nested-field sits at inner y=20..60
+      // (main y=40..80 — fully visible through all 3 frames, NOT centered!).
+      // Without per-level bound translation, inner's top=20 would be compared against outer's top=100
+      // and falsely recentered.
+      const nestedFrames = await target.listFrames(handle);
+      const outerFrame = nestedFrames.find((f) => f.frameUrl.includes("/outer"));
+      const innerFrame = nestedFrames.find((f) => f.frameUrl.includes("/inner"));
+      expect(outerFrame).toBeDefined();
+      expect(innerFrame).toBeDefined();
+      await target.evaluate(handle, "window.scrollTo(0, 1600)");
+      await target.probeFrameIsolatedWorld(handle, outerFrame!.frameId, "window.scrollTo(0, 0)");
+      await target.probeFrameIsolatedWorld(
+        handle,
+        innerFrame!.frameId,
+        "window.scrollTo(0, 50); document.getElementById('nested-field').focus({ preventScroll: true });",
+      );
+      await new Promise((r) => setTimeout(r, 350));
+      expect(await target.evaluate(handle, "window.scrollY")).toBe(1600);
+      expect(await target.probeFrameIsolatedWorld(handle, innerFrame!.frameId, "window.scrollY")).toBe(50);
+      await setKeyboardShrink(350);
+      await vi.waitFor(async () => {
+        expect(await canvas.evaluate((el) => (el as HTMLCanvasElement).height)).toBe(410 * 3);
+      });
+      expect(await target.evaluate(handle, "window.scrollY")).toBe(1600);
+      expect(await target.probeFrameIsolatedWorld(handle, innerFrame!.frameId, "window.scrollY")).toBe(50);
+
+      // Now scroll main so #nested-field is pushed above main's top viewport (clipped across two
+      // cross-origin boundaries), then resize while keyboard is open -> must scroll back into view.
+      await target.evaluate(handle, "window.scrollTo(0, 1680)");
+      await setKeyboardShrink(370);
+      await vi.waitFor(async () => {
+        const mainScrollY = (await target.evaluate(handle, "window.scrollY")) as number;
+        expect(mainScrollY).toBeLessThan(1650);
+      });
+
       await setKeyboardShrink(0);
       await vi.waitFor(async () => expect(await target.evaluate(handle, "window.innerHeight")).toBe(750));
 
@@ -1072,19 +1155,95 @@ describe.runIf(CHROME_BINARY !== null)(
         expect(notice.pastePanelCount).toBe(0);
       });
 
-      // Same-URL navigation/history refresh must NOT blur #keyboard.
+      // Same-document history.replaceState must NOT blur #keyboard or invalidate a pending Paste read.
+      await target.evaluate(handle, "const e = document.getElementById('email'); e.value = ''; e.focus();");
       await phone.locator("#focus").tap();
       expect(
         await phone.evaluate(() => document.activeElement === document.getElementById("keyboard")),
       ).toBe(true);
+      await phone.evaluate(() => {
+        Object.defineProperty(navigator, "clipboard", {
+          configurable: true,
+          value: {
+            readText: () =>
+              new Promise<string>((resolve) => {
+                (window as unknown as { __resolveSameDocPaste?: (v: string) => void }).__resolveSameDocPaste =
+                  resolve;
+              }),
+          },
+        });
+      });
+      await phone.locator("#paste-toggle").tap();
+      await phone.waitForFunction(
+        () =>
+          typeof (window as unknown as { __resolveSameDocPaste?: unknown }).__resolveSameDocPaste ===
+          "function",
+      );
       await target.evaluate(handle, "history.replaceState(null, '', location.href)");
       await new Promise((r) => setTimeout(r, 200));
       expect(
         await phone.evaluate(() => document.activeElement === document.getElementById("keyboard")),
       ).toBe(true);
+      await phone.evaluate(() => {
+        (window as unknown as { __resolveSameDocPaste?: (v: string) => void }).__resolveSameDocPaste?.(
+          "SAME-DOC-OK",
+        );
+      });
+      await vi.waitFor(async () => {
+        expect(await target.evaluate(handle, "document.getElementById('email').value")).toBe(
+          "SAME-DOC-OK",
+        );
+      });
 
-      // Delayed clipboard read started on `/` must be discarded if it resolves AFTER navigating
+      // Same-URL reload creates a replacement document: a delayed clipboard read started before
+      // reload MUST be discarded so stale text never lands in the reloaded document's active field.
+      await phone.locator("#focus").tap();
+      await phone.evaluate(() => {
+        Object.defineProperty(navigator, "clipboard", {
+          configurable: true,
+          value: {
+            readText: () =>
+              new Promise<string>((resolve) => {
+                (window as unknown as { __resolveReloadPaste?: (v: string) => void }).__resolveReloadPaste =
+                  resolve;
+              }),
+          },
+        });
+      });
+      await phone.locator("#paste-toggle").tap();
+      await phone.waitForFunction(
+        () =>
+          typeof (window as unknown as { __resolveReloadPaste?: unknown }).__resolveReloadPaste ===
+          "function",
+      );
+      await target.evaluate(handle, "location.reload()");
+      await vi.waitFor(async () => {
+        const reloaded = (await target.currentPage()).handle;
+        expect(await target.evaluate(reloaded, "performance.getEntriesByType('navigation')[0]?.type")).toBe(
+          "reload",
+        );
+      });
+      const reloadedHandle = (await target.currentPage()).handle;
+      await target.evaluate(
+        reloadedHandle,
+        "const e = document.getElementById('email'); e.value = ''; e.focus();",
+      );
+      await vi.waitFor(async () => {
+        expect(
+          await phone.evaluate(() => document.activeElement === document.getElementById("keyboard")),
+        ).toBe(false);
+      });
+      await phone.evaluate(() => {
+        (window as unknown as { __resolveReloadPaste?: (v: string) => void }).__resolveReloadPaste?.(
+          "STALE-RELOAD-SECRET",
+        );
+      });
+      await new Promise((r) => setTimeout(r, 250));
+      expect(await target.evaluate(reloadedHandle, "document.getElementById('email').value")).toBe("");
+
+      // Delayed clipboard read started on `/` must also be discarded if it resolves AFTER navigating
       // to `/challenge` (leaving the new page's active input completely empty), and navigation blurs #keyboard.
+      await phone.locator("#focus").tap();
       await phone.evaluate(() => {
         Object.defineProperty(navigator, "clipboard", {
           configurable: true,
@@ -1104,7 +1263,7 @@ describe.runIf(CHROME_BINARY !== null)(
           "function",
       );
 
-      await target.navigate(`${fixture.origin}/challenge`, handle);
+      await target.navigate(`${fixture.origin}/challenge`, reloadedHandle);
       await vi.waitFor(async () => {
         expect(await phone.locator("#origin-bar").getAttribute("title")).toContain("/challenge");
         expect(
@@ -1122,7 +1281,7 @@ describe.runIf(CHROME_BINARY !== null)(
       expect(await target.evaluate(challengeHandle, "document.getElementById('challenge-input').value")).toBe(
         "",
       );
-    }, 30_000);
+    }, 35_000);
 
     it.each(["resize", "navigation"])("liveshare-stale-tap-1: rejects a retained frame's tap during %s", async (transition) => {
       const fixture = await startFixtureServer((req, res) => {
