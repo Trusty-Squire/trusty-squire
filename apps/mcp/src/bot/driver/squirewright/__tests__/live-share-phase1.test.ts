@@ -125,9 +125,9 @@ function createFakeDriver(
       pageSessions.set(pageId, cdpSessionId);
       pageUrls.set(pageId, { url, origin });
     },
-    emitScreencastFrame: (sid: string, data: string, sessionId = 1) => {
+    emitScreencastFrame: (sid: string, data: string, sessionId = 1, timestamp?: number) => {
       for (const fn of cdpEvents.get("Page.screencastFrame") ?? []) {
-        fn({ data, sessionId, metadata: { deviceWidth: 1280, deviceHeight: 720 } }, sid);
+        fn({ data, sessionId, metadata: { deviceWidth: 1280, deviceHeight: 720, timestamp } }, sid);
       }
     },
     emitLifecycle: (event: SquirewrightPageLifecycleEvent) => {
@@ -139,13 +139,14 @@ function createFakeDriver(
   };
 }
 
-async function openViewer(shareUrl: string) {
+async function openViewer(shareUrl: string, viewportQuery = "") {
   const res = await fetch(shareUrl);
   expect(res.status).toBe(200);
   const html = await res.text();
   const cookieHeader = (res.headers.get("set-cookie") ?? "").split(";")[0]!;
   const streamUrl = new URL("stream", shareUrl);
   streamUrl.protocol = "ws:";
+  streamUrl.search = viewportQuery;
   const origin = new URL(shareUrl).origin;
   const ws = new WebSocket(streamUrl.toString(), {
     headers: { cookie: cookieHeader, origin },
@@ -318,6 +319,18 @@ describe("Model B Phase 1 — Live share security, popup adoption, cookie journa
     });
     expect(badOriginStatus).toBe(403);
 
+    // An ordinary share keeps streaming even when the viewer browses to the install path.
+    fake.emitLifecycle({
+      kind: "navigated",
+      pageId,
+      cdpSessionId: "cdp-main",
+      url: "https://trustysquire.ai/install/channels",
+      origin: "https://trustysquire.ai",
+    });
+    fake.emitScreencastFrame("cdp-main", "CHANNELS_FRAME");
+    await viewer.waitFor((m) => m.type === "frame" && m.data === "CHANNELS_FRAME");
+    expect(viewer.messages.some((m) => m.type === "handoff_pending")).toBe(false);
+
     // Zero-URL handoff message carries no URL field.
     viewer.messages.length = 0;
     expect(provider.sendHandoff()).toBe(true);
@@ -432,8 +445,10 @@ describe("Model B Phase 1 — Live share security, popup adoption, cookie journa
     expect(started.control).toBe("agent");
     expect(provider.getControlState()).toBe("agent");
 
-    const viewer = await openViewer(started.url);
+    const viewer = await openViewer(started.url, "w=390&h=844&dpr=3&m=1");
     cleanups.push(() => viewer.ws.close());
+    await viewer.waitFor((m) => m.type === "frame");
+    expect(fake.sentCdp.some((c) => c.method === "Emulation.setDeviceMetricsOverride")).toBe(false);
 
     const send = (message: Record<string, unknown>) => viewer.ws.send(JSON.stringify(message));
     send({ type: "nav", action: "forward" });
@@ -481,6 +496,8 @@ describe("Model B Phase 1 — Live share security, popup adoption, cookie journa
       viewer.ws.once("pong", () => resolve());
       viewer.ws.ping();
     });
+    const preResizeAt = Date.now() / 1_000 - 1;
+    fake.emitScreencastFrame("cdp-opener", "PRE_RESIZE_FRAME", 2, preResizeAt);
     resumeResize();
     await vi.waitFor(() =>
       expect(fake.sentCdp).toContainEqual(
@@ -491,6 +508,15 @@ describe("Model B Phase 1 — Live share security, popup adoption, cookie journa
       ),
     );
     expect(sizes()).toHaveLength(2);
+    const captures = () => fake.sentCdp.filter((c) => c.method === "Page.captureScreenshot").length;
+    const beforeFreshFrame = captures();
+    fake.emitScreencastFrame("cdp-opener", "LATE_PRE_RESIZE_FRAME", 3, preResizeAt);
+    expect(captures()).toBe(beforeFreshFrame);
+    fake.emitScreencastFrame("cdp-opener", "FRESH_FRAME", 4, Date.now() / 1_000);
+    expect(captures()).toBe(beforeFreshFrame + 1);
+    await viewer.waitFor((m) => m.type === "frame");
+    expect(viewer.messages.some((m) => m.data === "FRESH_FRAME")).toBe(false);
+    expect(viewer.messages.some((m) => String(m.data).includes("PRE_RESIZE_FRAME"))).toBe(false);
     expect(fake.sentCdp).toContainEqual(
       expect.objectContaining({
         method: "Page.startScreencast",

@@ -20,6 +20,7 @@ import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { launchMobileShareViewer } from "../../../../../scripts/mobile-share-viewer.mjs";
 import {
   createSquirewrightLiveShareProvider,
   resolveSquirewrightChromeBinary,
@@ -61,6 +62,124 @@ describe.runIf(CHROME_BINARY !== null)(
         await cleanups.pop()?.();
       }
     });
+
+    it("liveshare-mobile-settle: paints the phone viewport at full DPR and keeps channels off the canvas", async () => {
+      const fixture = await startFixtureServer((req, res) => {
+        const channels = new URL(req.url!, "http://localhost").pathname === "/install/channels";
+        res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+        res.end(`<!doctype html><meta name="viewport" content="width=device-width, initial-scale=1">
+            <style>
+              body { margin: 0; background: ${channels ? "#ff00ff" : "#ff0000"}; }
+              @media (max-width: 500px) { body.install { background: #00ff00; } }
+              a { display: grid; place-items: center; width: 100vw; height: 100vh; }
+            </style>
+            ${channels ? "<h1>Approvals &amp; Alerts</h1>" : '<body class="install"><a href="/install/channels">Finish</a>'}`);
+      });
+      cleanups.push(fixture.close);
+      const target = await SquirewrightDriver.launch({
+        executablePath: CHROME_BINARY!,
+        headless: true,
+      });
+      cleanups.push(() => target.close());
+      await target.navigate(`${fixture.origin}/install`, (await target.currentPage()).handle);
+      const gateway = new ShareGateway({ env: { TRUSTY_SQUIRE_SHARE_LOCAL_ONLY: "1" } });
+      cleanups.push(() => gateway.close());
+      const reachedChannels = vi.fn();
+      const shareOptions = {
+        gateway,
+        handoffBaseUrl: fixture.origin,
+        onHandoffPageReached: reachedChannels,
+      };
+      const provider = createSquirewrightLiveShareProvider(target, shareOptions);
+      cleanups.push(async () => {
+        await provider.stopShare();
+      });
+      const share = await provider.startShare({
+        handle: (await target.currentPage()).handle,
+        mode: "takeover",
+      });
+      const commands = vi.spyOn(target.client, "send");
+      const { browser, page: phone } = await launchMobileShareViewer(CHROME_BINARY!);
+      cleanups.push(() => browser.close());
+      await phone.addInitScript(() => {
+        const paints: Array<{ width: number; height: number; color: number[] }> = [];
+        Object.assign(window, { paints });
+        const draw = CanvasRenderingContext2D.prototype.drawImage;
+        CanvasRenderingContext2D.prototype.drawImage = function (...args: unknown[]) {
+          Reflect.apply(draw, this, args);
+          const { width, height, id } = this.canvas;
+          if (id === "canvas") {
+            paints.push({ width, height, color: Array.from(this.getImageData(10, 10, 1, 1).data) });
+          }
+        };
+      });
+      const paints = () =>
+        phone.evaluate(
+          () =>
+            (
+              window as unknown as {
+                paints: Array<{ width: number; height: number; color: number[] }>;
+              }
+            ).paints,
+        );
+      await phone.goto(share.url);
+      const canvas = phone.locator("#canvas");
+      await vi.waitFor(async () => expect(await paints()).not.toHaveLength(0));
+      const stage = (await canvas.boundingBox())!;
+      const expectedSize = { width: stage.width * 3, height: stage.height * 3 };
+      const first = (await paints())[0]!;
+      expect.soft(first).toMatchObject(expectedSize);
+      expect.soft(first.color[1]).toBeGreaterThan(245);
+      expect
+        .soft(commands.mock.calls)
+        .toContainEqual([
+          "Page.captureScreenshot",
+          { format: "jpeg", quality: 85, captureBeyondViewport: false, fromSurface: true },
+          expect.objectContaining({ sessionId: expect.any(String) }),
+        ]);
+      const paintCount = (await paints()).length;
+      await phone.setViewportSize({ width: 375, height: 700 });
+      await phone.waitForFunction(() => document.body.clientHeight === 700);
+      const resized = (await canvas.boundingBox())!;
+      const resizedSize = { width: resized.width * 3, height: resized.height * 3 };
+      await vi.waitFor(async () => {
+        expect((await paints()).slice(paintCount)).toContainEqual(
+          expect.objectContaining(resizedSize),
+        );
+      });
+      await target.evaluate(
+        (await target.currentPage()).handle,
+        'document.body.style.backgroundColor = "#0000ff"',
+      );
+      await vi.waitFor(async () => {
+        const updated = (await paints()).find(({ color }) => color[0]! < 10 && color[2]! > 245);
+        expect(updated).toMatchObject(resizedSize);
+      });
+      await canvas.click();
+      await vi.waitFor(
+        async () => {
+          const remoteChannels = (await paints()).some(
+            ({ color }) => color[0]! > 245 && color[2]! > 245,
+          );
+          expect(
+            remoteChannels || (await phone.getByText("Opening Approvals & Alerts…").isVisible()),
+          ).toBe(true);
+        },
+        { timeout: 5_000 },
+      );
+      expect.soft(await canvas.isVisible()).toBe(false);
+      expect.soft(reachedChannels).toHaveBeenCalledTimes(1);
+      // Leave handoff pending beyond a fallback tick, as with a slow broker request.
+      await new Promise((resolve) => setTimeout(resolve, 1_000));
+      expect
+        .soft((await paints()).filter(({ color }) => color[0]! > 245 && color[2]! > 245))
+        .toEqual([]);
+      const screenshotPath = process.env.TRUSTY_SQUIRE_HANDOFF_PROOF_PATH;
+      if (screenshotPath) await phone.screenshot({ path: screenshotPath });
+      provider.sendHandoff();
+      await phone.waitForURL(`${fixture.origin}/install/channels`);
+      expect(await phone.getByRole("heading", { name: "Approvals & Alerts" }).isVisible()).toBe(true);
+    }, 25_000);
 
     it("real Chrome viewer: supports clipboard, reconnect, phone keyboard, history, handback and zero-URL handoff", async () => {
       const fixture = await startFixtureServer((req, res) => {

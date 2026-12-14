@@ -45,7 +45,7 @@ export interface ShareGatewayRoute {
   readonly html: string;
   /** Server-baked install origin for fixed `/install/channels` handoff validation. */
   readonly handoffBaseUrl?: string;
-  onViewerConnected(ws: WebSocket): void;
+  onViewerConnected(ws: WebSocket, req: IncomingMessage): void;
   /** Invoked when a dead quick tunnel was replaced with a fresh upstream ticket URL. */
   onTunnelRecovered?(newUrl: string): void;
   /** Invoked only when tunnel recovery fails and the share can no longer be reached. */
@@ -129,7 +129,7 @@ function isAllowedWebSocketOrigin(
   return allowedOrigins.has(normalizedOrigin);
 }
 
-function validateFixedChannelsHandoffUrl(
+export function validateFixedChannelsHandoffUrl(
   candidate: string,
   handoffBaseUrl: string | undefined,
 ): string | null {
@@ -571,7 +571,7 @@ export class ShareGateway {
           entry.controllingSocket = null;
         }
       });
-      entry.route.onViewerConnected(ws);
+      entry.route.onViewerConnected(ws, req);
     });
   }
 

@@ -1051,6 +1051,7 @@ export class OperatorBroker implements BrokerTransportPort {
     sessionId: string,
     options: {
       handoffBaseUrl?: string;
+      onHandoffPageReached?: () => void;
       namedTunnel?: { hostname: string; port: number };
       ttlMs?: number;
       onExpired?: () => void;
@@ -1111,6 +1112,9 @@ export class OperatorBroker implements BrokerTransportPort {
     const provider = createSquirewrightLiveShareProvider(driver, {
       gateway,
       handoffBaseUrl: resolvedHandoffBaseUrl,
+      ...(options.onHandoffPageReached !== undefined
+        ? { onHandoffPageReached: options.onHandoffPageReached }
+        : {}),
       ...(options.ttlMs !== undefined ? { lifetimeMs: options.ttlMs } : {}),
       ...(options.onTunnelRecovered !== undefined
         ? {

@@ -16,6 +16,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { parse as parseToml } from "smol-toml";
+import { launchMobileShareViewer } from "../../../scripts/mobile-share-viewer.mjs";
 import { openSessionStorage } from "../../session.js";
 import { finalizeCeremonyClaim } from "../../install/ceremony-finalize.js";
 import type { CeremonyView } from "../broker/ceremony.js";
@@ -86,7 +87,7 @@ let apiProxy: HttpServer | undefined;
 let webProxy: HttpServer | undefined;
 let outerVncProxy: HttpServer | undefined;
 const trackedUpgradeSockets = new Set<Duplex>();
-let outerChrome: ChildProcess | undefined;
+let outerChrome: Awaited<ReturnType<typeof launchMobileShareViewer>>["browser"] | undefined;
 let daemon: ChildProcess | undefined;
 let connect: ChildProcess | undefined;
 let client: BrokerClient | undefined;
@@ -131,7 +132,7 @@ afterEach(async () => {
 
   await activeClient?.release().catch(() => undefined);
   await Promise.all([
-    stopChild(activeOuterChrome, "SIGTERM", 2_000),
+    activeOuterChrome?.close(),
     stopChild(activeConnect, "SIGTERM", 2_000),
     stopChild(activeDaemon, "SIGINT", 5_000),
     stopChild(activeWeb, "SIGTERM", 3_000),
@@ -352,7 +353,7 @@ function buildOuterChannelsObserverJs(): string {
 }
 
 describe.runIf(process.platform === "linux" && resolveSquirewrightChromeBinary() !== null)(
-  "production install Finish in real Chrome (Squirewright, zero Playwright)",
+  "production install Finish in real Chrome",
   () => {
     it(
       "enrolls via CLI connect against the production broker daemon, retries 3x 503 Finish and a stalled first /handoff, redirects the outer ShareGateway viewer tab to /install/channels, and cleans up Chrome/Xvfb with zero noVNC helpers",
@@ -874,7 +875,7 @@ describe.runIf(process.platform === "linux" && resolveSquirewrightChromeBinary()
         });
         outerVncProxy.on("upgrade", (req, socket, head) => {
           trackUpgradeSocket(socket);
-          if ((req.url ?? "").endsWith("/stream")) {
+          if ((req.url ?? "").split("?")[0]?.endsWith("/stream")) {
             outerWsConnected = true;
           }
           const upstream = netConnect(sharePort, "127.0.0.1", () => {
@@ -905,20 +906,31 @@ describe.runIf(process.platform === "linux" && resolveSquirewrightChromeBinary()
           throw new Error("missing outerVncProxy address");
         }
         const outerShareUrl = `http://127.0.0.1:${outerShareAddr.port}${sharePath}`;
-        const outerProfileDir = join(home, "outer-share-viewer-profile");
-        await mkdir(outerProfileDir, { recursive: true, mode: 0o700 });
-        outerChrome = spawn(
-          resolveSquirewrightChromeBinary()!,
-          [
-            "--headless=new",
-            "--no-sandbox",
-            "--disable-gpu",
-            `--user-data-dir=${outerProfileDir}`,
-            outerShareUrl,
-          ],
-          { stdio: ["ignore", "ignore", "ignore"] },
-        );
+        const { browser, page: phone } = await launchMobileShareViewer(resolveSquirewrightChromeBinary()!);
+        outerChrome = browser;
+        let remoteChannelsPaints = 0;
+        await phone.exposeBinding("recordRemoteChannelsPaint", () => {
+          remoteChannelsPaints++;
+        });
+        await phone.addInitScript(() => {
+          const draw = CanvasRenderingContext2D.prototype.drawImage;
+          CanvasRenderingContext2D.prototype.drawImage = function (...args: unknown[]) {
+            Reflect.apply(draw, this, args);
+            const remoteUrl = document.getElementById("origin-bar")?.title;
+            if (
+              this.canvas.id === "canvas" &&
+              remoteUrl?.startsWith("http") &&
+              new URL(remoteUrl).pathname === "/install/channels"
+            ) {
+              void (
+                window as unknown as { recordRemoteChannelsPaint: () => Promise<void> }
+              ).recordRemoteChannelsPaint();
+            }
+          };
+        });
+        await phone.goto(outerShareUrl);
         await waitFor(() => outerWsConnected, 20_000);
+        await phone.locator("#canvas.has-frame").waitFor({ state: "visible" });
 
         // Wait for the real wizard in Chrome to claim the install and the production
         // daemon to persist the claimed session, while keeping the ceremony open until Finish.
@@ -981,6 +993,9 @@ describe.runIf(process.platform === "linux" && resolveSquirewrightChromeBinary()
           }
         }, 30_000);
 
+        await phone.getByText("Opening Approvals & Alerts…").waitFor({ state: "visible" });
+        expect(await phone.locator("#canvas").isVisible()).toBe(false);
+
         // Verify the broker aborted the stalled first /handoff request, retried
         // inside the owning bot Chrome session, published the one-time handoff
         // server-side on ShareGateway, broadcast zero-URL { type: "handoff" } over WS,
@@ -992,6 +1007,10 @@ describe.runIf(process.platform === "linux" && resolveSquirewrightChromeBinary()
         );
         expect(handoffAttempts).toBe(2);
         expect(stalledFirstHandoffAborted).toBe(true);
+        await phone.waitForURL(
+          (url) => url.origin === webProxyOrigin && url.pathname === "/install/channels",
+        );
+        expect(remoteChannelsPaints).toBe(0);
         await waitFor(
           () =>
             outerChannelsGetSeen &&

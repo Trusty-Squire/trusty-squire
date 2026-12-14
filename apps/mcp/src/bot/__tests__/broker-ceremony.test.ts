@@ -1247,18 +1247,27 @@ describe("Model B Phase 3 — ceremony.ts exclusive ShareGateway exposure (legac
       events.push("stopExposure");
     });
 
-    const h = harness({
-      handoffGraceMs: 25,
-      fetchHandoff,
-      expose: async () => ({
-        kind: "exposed",
-        url: "https://share.test/s/zero-url-handoff/",
-        stop: stopExposure,
-        sendHandoff,
-        transport: "live_share",
-      }),
+    let reachedChannels: (() => void) | undefined;
+    let releasePoll!: () => void;
+    const pollSleep = new Promise<void>((resolve) => {
+      releasePoll = resolve;
     });
-    h.setStatus({ ...CLAIMED, finished: true });
+    const sleep = vi.fn(() => pollSleep);
+    const h = harness({
+      handoffGraceMs: 0,
+      fetchHandoff,
+      sleep,
+      expose: async ({ onHandoffPageReached }) => {
+        reachedChannels = onHandoffPageReached;
+        return {
+          kind: "exposed",
+          url: "https://share.test/s/zero-url-handoff/",
+          stop: stopExposure,
+          sendHandoff,
+          transport: "live_share",
+        };
+      },
+    });
 
     const view = await h.host.start(startRequest({ handoffCapability: "cap-1" }));
     expect(view).toMatchObject({
@@ -1266,7 +1275,16 @@ describe("Model B Phase 3 — ceremony.ts exclusive ShareGateway exposure (legac
       browser_location: { kind: "virtual", url: "https://share.test/s/zero-url-handoff/" },
     });
 
-    await vi.waitFor(() => expect(stopExposure).toHaveBeenCalledTimes(1));
+    try {
+      await vi.waitFor(() => expect(sleep).toHaveBeenCalledTimes(1));
+      h.setStatus({ ...CLAIMED, finished: true });
+      expect(reachedChannels).toBeTypeOf("function");
+      reachedChannels?.();
+      await vi.waitFor(() => expect(stopExposure).toHaveBeenCalledTimes(1));
+    } finally {
+      releasePoll();
+      await h.host.shutdown();
+    }
     expect(fetchHandoff).toHaveBeenCalledTimes(1);
     expect(sendHandoff).toHaveBeenCalledWith(oneTimeHandoff);
     expect(events).toEqual([`sendHandoff:${oneTimeHandoff}`, "stopExposure"]);

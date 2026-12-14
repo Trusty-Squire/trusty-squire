@@ -33,6 +33,7 @@ import type {
 } from "./driver.js";
 import {
   ShareGateway,
+  validateFixedChannelsHandoffUrl,
   type RegisteredShareHandle,
   type SquirewrightShareTunnel,
   type SquirewrightShareTunnelFactory,
@@ -50,6 +51,7 @@ const MAX_UPLOAD_TOTAL_BYTES = 10 * 1024 * 1024;
 const MAX_FILE_UPLOAD_MESSAGE_BYTES = 18 * 1024 * 1024;
 const DEFAULT_BLANK_FRAME_THRESHOLD = 4;
 const FALLBACK_FRAME_INTERVAL_MS = 750;
+const FRAME_QUALITY = 85;
 const BLANK_FRAME_NOTICE_MESSAGE =
   "The remote browser is rendering blank frames (for example, in a non-interactive Windows Session 0 or logged-out macOS GUI session). Restart the broker in headless mode or re-run connect.";
 const viewerHtmlTemplate = readFileSync(
@@ -64,6 +66,8 @@ export interface SquirewrightLiveShareOptions {
   readonly tunnelFactory?: SquirewrightShareTunnelFactory;
   /** Fixed trusted origin baked into `share.html` for zero-URL `{type:"handoff"}`. */
   readonly handoffBaseUrl?: string;
+  /** Ceremony-only hook. Reaching the native handoff page ends frame delivery. */
+  readonly onHandoffPageReached?: () => void;
   /** Override share lifetime in ms (default 10 minutes; ceremonies pass pairing TTL). */
   readonly lifetimeMs?: number;
   /** Disconnect grace window in ms before a dropped viewer releases human control (default 90s). */
@@ -191,10 +195,26 @@ function parseViewport(msg: Record<string, unknown>): ViewerViewport | null {
   return {
     width: Math.min(1920, Math.max(320, Math.round(width))),
     height: Math.min(1440, Math.max(240, Math.round(height))),
-    deviceScaleFactor: Math.min(2, Math.max(1, deviceScaleFactor)),
+    deviceScaleFactor: Math.min(
+      mobile && width >= 320 && width <= 500 && height <= 1440 ? 3 : 2,
+      Math.max(1, deviceScaleFactor),
+    ),
     mobile,
     keyboardOpen,
   };
+}
+
+function parseInitialViewport(rawUrl: string): ViewerViewport | null {
+  const query = new URLSearchParams(rawUrl.split("?", 2)[1]);
+  const mobile = query.get("m");
+  if (mobile !== "0" && mobile !== "1") return null;
+  return parseViewport({
+    width: Number(query.get("w")),
+    height: Number(query.get("h")),
+    deviceScaleFactor: Number(query.get("dpr")),
+    mobile: mobile === "1",
+    keyboardOpen: false,
+  });
 }
 
 interface ConfiguredChromeSession {
@@ -213,6 +233,7 @@ interface OwnedPageEntry {
 
 interface ActiveShareState {
   releasing: boolean;
+  handoffSent: boolean;
   viewport: ViewerViewport | null;
   readonly registration: RegisteredShareHandle;
   readonly ownedPages: OwnedPageEntry[];
@@ -509,10 +530,16 @@ export function createSquirewrightLiveShareProvider(
       let frameHeight = 720;
       let lastFrameAt = 0;
       let latestFrameData: string | null = null;
-      let fallbackBusy = false;
+      let lastCastData: string | null = null;
+      let fallbackCapture: symbol | null = null;
+      let captureRequested = false;
       let lastBlankedSent = false;
       let streamGeneration = 0;
       let readyGeneration = 0;
+      let viewportGeneration = 0;
+      let pendingViewport: ViewerViewport | null = null;
+      let castStartedAt = 0;
+      let handoffPending = false;
       let stopScreencastPromise: Promise<void> | null = null;
       let suppressNextPointerUp = false;
       let suppressNextTouchEnd = false;
@@ -529,7 +556,22 @@ export function createSquirewrightLiveShareProvider(
       const isFrameBlanked = (): boolean =>
         driver.isCardMaskActive() || driver.isCeremonySilenced();
 
-      const syncViewportGeometry = async (cdpSid: string): Promise<void> => {
+      const checkHandoffPage = (url: string | undefined): boolean => {
+        if (
+          !handoffPending &&
+          options.onHandoffPageReached !== undefined &&
+          url !== undefined &&
+          validateFixedChannelsHandoffUrl(url, resolvedHandoffBaseUrl) !== null
+        ) {
+          handoffPending = true;
+          latestFrameData = null;
+          broadcast({ type: "handoff_pending" });
+          options.onHandoffPageReached();
+        }
+        return handoffPending;
+      };
+
+      const syncViewportGeometry = async (cdpSid: string, valid = () => true): Promise<void> => {
         try {
           const metrics = await driver.client.send<{
             cssVisualViewport?: { clientWidth?: number; clientHeight?: number };
@@ -543,7 +585,7 @@ export function createSquirewrightLiveShareProvider(
             metrics.cssVisualViewport?.clientWidth ?? metrics.visualViewport?.clientWidth ?? 0;
           const vh =
             metrics.cssVisualViewport?.clientHeight ?? metrics.visualViewport?.clientHeight ?? 0;
-          if (!active?.viewport && vw > 0 && vh > 0) {
+          if (valid() && !active?.viewport && vw > 0 && vh > 0) {
             frameWidth = Math.max(1, vw);
             frameHeight = Math.max(1, vh);
           }
@@ -887,6 +929,7 @@ export function createSquirewrightLiveShareProvider(
           return false;
         }
         latestFrameData = null;
+        lastCastData = null;
         if (!lastBlankedSent) {
           lastBlankedSent = true;
           broadcast({ type: "blank" });
@@ -917,6 +960,8 @@ export function createSquirewrightLiveShareProvider(
         if (current.control !== "human" || current.releasing) return;
         // Fence reconnects and popup adoption before waiting for any pending CDP calls.
         current.releasing = true;
+        ++viewportGeneration;
+        pendingViewport = null;
         current.viewport = null;
         await Promise.all(
           [...current.configuredSessions].map(([sid, session]) => clearViewport(sid, session)),
@@ -1023,48 +1068,23 @@ export function createSquirewrightLiveShareProvider(
         await session.metricsTail;
       };
 
-      const startCast = async (sessionId: string, viewport: ViewerViewport | null) => {
-        await driver.client
-          .send(
-            "Page.startScreencast",
-            {
-              format: "jpeg",
-              quality: 70,
-              everyNthFrame: 2,
-              ...(viewport && {
-                maxWidth: Math.round(viewport.width * viewport.deviceScaleFactor),
-                maxHeight: Math.round(viewport.height * viewport.deviceScaleFactor),
-              }),
-            },
-            { sessionId, timeoutMs: 3_000 },
-          )
-          .catch(() => undefined);
-      };
-
-      const resizeViewport = async (current: ActiveShareState, viewport: ViewerViewport) => {
-        const prev = current.viewport;
-        if (
-          prev &&
-          prev.mobile === viewport.mobile &&
-          prev.keyboardOpen === viewport.keyboardOpen &&
-          prev.deviceScaleFactor === viewport.deviceScaleFactor &&
-          Math.abs(prev.width - viewport.width) < 4 &&
-          Math.abs(prev.height - viewport.height) < 4
-        )
-          return;
-        current.viewport = viewport;
-        if (!isTargetReady()) return;
-        const gen = streamGeneration;
-        const sessionId = current.activeCdpSessionId;
-        const valid = () => isTargetReady() && gen === streamGeneration;
-        await driver.client
-          .send("Page.stopScreencast", undefined, { sessionId, timeoutMs: 2_000 })
-          .catch(() => undefined);
-        if (!valid()) return;
-        await applyViewport(current, sessionId, viewport);
-        if (!valid()) return;
-        await startCast(sessionId, current.viewport);
-        if (valid() && viewport.keyboardOpen) await scrollFocusedInputIntoView(sessionId);
+      const startCast = (sessionId: string, viewport: ViewerViewport | null) => {
+        castStartedAt = Date.now() / 1_000;
+        lastCastData = null;
+        captureRequested = false;
+        return driver.client.send(
+          "Page.startScreencast",
+          {
+            format: "jpeg",
+            quality: FRAME_QUALITY,
+            everyNthFrame: 1,
+            ...(viewport && {
+              maxWidth: Math.round(viewport.width * viewport.deviceScaleFactor),
+              maxHeight: Math.round(viewport.height * viewport.deviceScaleFactor),
+            }),
+          },
+          { sessionId, timeoutMs: 3_000, ...(signal !== undefined ? { signal } : {}) },
+        );
       };
 
       const switchStreamTarget = async (
@@ -1072,7 +1092,7 @@ export function createSquirewrightLiveShareProvider(
         nextCdpSessionId: string,
       ): Promise<void> => {
         const current = active;
-        if (current === null || life.stopped) return;
+        if (current === null || life.stopped || handoffPending) return;
         if (!current.ownedPages.some((p) => p.pageId === nextPageId)) return;
         if (
           current.activeCdpSessionId === nextCdpSessionId &&
@@ -1130,6 +1150,7 @@ export function createSquirewrightLiveShareProvider(
         if (current.renderNoticeActive) {
           current.renderNoticeActive = false;
         }
+        if (checkHandoffPage(driver.getPageUrlAndOrigin(nextPageId)?.url)) return;
         await configureChromeSession(current, nextCdpSessionId);
         if (!isSwitchStillValid()) return;
         // A resize can arrive while Chrome is attaching or applying the previous size.
@@ -1145,6 +1166,7 @@ export function createSquirewrightLiveShareProvider(
           }
           return;
         }
+        if (handoffPending) return;
         // Broadcast the new target's verified origin and dialogs BEFORE permitting
         // frames or viewer input for the new target.
         broadcast(buildNavigationPayload());
@@ -1157,7 +1179,7 @@ export function createSquirewrightLiveShareProvider(
         current.pendingTargetPageId = null;
         readyGeneration = nextGen;
         void refreshHistory();
-        await startCast(nextCdpSessionId, current.viewport);
+        await startCast(nextCdpSessionId, current.viewport).catch(() => undefined);
         if (isSwitchStillValid() && current.viewport?.keyboardOpen)
           await scrollFocusedInputIntoView(nextCdpSessionId);
       };
@@ -1447,55 +1469,42 @@ export function createSquirewrightLiveShareProvider(
         }
       };
 
-      const captureFallbackFrame = async (): Promise<void> => {
-        if (life.stopped || fallbackBusy || !isTargetReady()) return;
+      const captureFallbackFrame = async (immediate = false): Promise<void> => {
+        if (
+          !isTargetReady() ||
+          handoffPending ||
+          (!immediate && (fallbackCapture || pendingViewport))
+        )
+          return;
         const ws = active?.controllingSocket ?? null;
         if (ws === null || ws.readyState !== WebSocket.OPEN) return;
         if (emitBlankIfSensitive()) return;
-        fallbackBusy = true;
+        captureRequested = false;
+        const capture = Symbol();
+        fallbackCapture = capture;
+        const captureGen = streamGeneration;
+        const captureViewportGen = viewportGeneration;
+        const cdpSid = getActiveCdpSessionId();
+        const valid = () =>
+          isTargetReady() &&
+          !handoffPending &&
+          captureGen === streamGeneration &&
+          captureViewportGen === viewportGeneration &&
+          capture === fallbackCapture;
         try {
-          const captureGen = streamGeneration;
-          const captureViewport = active?.viewport;
-          const cdpSid = getActiveCdpSessionId();
-          const metrics = await driver.client
-            .send<{
-              cssVisualViewport?: { clientWidth?: number; clientHeight?: number };
-            }>("Page.getLayoutMetrics", undefined, { sessionId: cdpSid, timeoutMs: 2_000 })
-            .catch(() => null);
-          if (
-            !isTargetReady() ||
-            captureGen !== streamGeneration ||
-            captureViewport !== active?.viewport ||
-            getActiveCdpSessionId() !== cdpSid
-          ) {
-            return;
-          }
-          const vw = metrics?.cssVisualViewport?.clientWidth ?? 0;
-          const vh = metrics?.cssVisualViewport?.clientHeight ?? 0;
-          if (!active?.viewport && vw > 0 && vh > 0) {
-            frameWidth = Math.max(1, vw);
-            frameHeight = Math.max(1, vh);
-          }
-          if (emitBlankIfSensitive()) return;
+          if (!active?.viewport) await syncViewportGeometry(cdpSid, valid);
+          if (!valid() || emitBlankIfSensitive()) return;
           const shot = await driver.client.send<{ data?: string }>(
             "Page.captureScreenshot",
             {
               format: "jpeg",
-              quality: 70,
+              quality: FRAME_QUALITY,
               captureBeyondViewport: false,
               fromSurface: true,
             },
             { sessionId: cdpSid, timeoutMs: 3_000 },
           );
-          if (
-            !isTargetReady() ||
-            captureGen !== streamGeneration ||
-            captureViewport !== active?.viewport ||
-            getActiveCdpSessionId() !== cdpSid
-          ) {
-            return;
-          }
-          if (emitBlankIfSensitive()) return;
+          if (!valid() || emitBlankIfSensitive()) return;
           if (typeof shot.data === "string" && shot.data.length > 0) {
             lastFrameAt = Date.now();
             latestFrameData = shot.data;
@@ -1505,11 +1514,65 @@ export function createSquirewrightLiveShareProvider(
         } catch {
           // A navigating target can briefly refuse a fallback frame; next tick retries.
         } finally {
-          fallbackBusy = false;
+          if (fallbackCapture === capture) {
+            fallbackCapture = null;
+            if (captureRequested && !pendingViewport) void captureFallbackFrame();
+          }
         }
       };
 
       let inputTail: Promise<void> = Promise.resolve();
+
+      const queueViewport = (
+        current: ActiveShareState,
+        viewport: ViewerViewport,
+        force = false,
+      ) => {
+        if (handoffPending || current.control !== "human" || current.releasing) return;
+        const prev = pendingViewport ?? current.viewport;
+        if (
+          !force &&
+          prev &&
+          prev.mobile === viewport.mobile &&
+          prev.keyboardOpen === viewport.keyboardOpen &&
+          prev.deviceScaleFactor === viewport.deviceScaleFactor &&
+          Math.abs(prev.width - viewport.width) < 4 &&
+          Math.abs(prev.height - viewport.height) < 4
+        )
+          return;
+
+        // Hold frames as soon as the request arrives, including while earlier
+        // input or a capture is still in flight.
+        pendingViewport = viewport;
+        latestFrameData = null;
+        const revision = ++viewportGeneration;
+        inputTail = inputTail.then(async () => {
+          if (revision !== viewportGeneration || life.stopped || handoffPending) return;
+          try {
+            current.viewport = viewport;
+            // An in-progress target switch applies the latest viewport itself.
+            if (!isTargetReady()) return;
+            const gen = streamGeneration;
+            const sessionId = current.activeCdpSessionId;
+            const valid = () =>
+              isTargetReady() &&
+              gen === streamGeneration &&
+              revision === viewportGeneration &&
+              !handoffPending;
+            await driver.client
+              .send("Page.stopScreencast", undefined, { sessionId, timeoutMs: 2_000 })
+              .catch(() => undefined);
+            if (!valid()) return;
+            await applyViewport(current, sessionId, viewport);
+            if (!valid()) return;
+            await startCast(sessionId, current.viewport).catch(() => undefined);
+            if (valid() && viewport.keyboardOpen) await scrollFocusedInputIntoView(sessionId);
+            if (valid()) await captureFallbackFrame(true);
+          } finally {
+            if (revision === viewportGeneration) pendingViewport = null;
+          }
+        });
+      };
 
       const registration = await gateway.registerShare(
         {
@@ -1526,14 +1589,20 @@ export function createSquirewrightLiveShareProvider(
             options.onTunnelDied?.();
             void stopActive();
           },
-          onViewerConnected: (ws) => {
+          onViewerConnected: (ws, req) => {
             const current = active;
             if (current === null || life.stopped) {
               ws.close(1000, "share_stopped");
               return;
             }
             clearGraceTimer(current);
+            if (current.handoffSent) {
+              ws.send(JSON.stringify({ type: "handoff" }));
+              return;
+            }
             current.controllingSocket = ws;
+            const initialViewport = parseInitialViewport(req.url ?? "");
+            if (initialViewport) queueViewport(current, initialViewport);
 
             ws.send(
               JSON.stringify({
@@ -1541,7 +1610,9 @@ export function createSquirewrightLiveShareProvider(
                 state: current.releasing ? "agent" : current.control,
               }),
             );
-            if (!isTargetReady()) {
+            if (handoffPending) {
+              ws.send(JSON.stringify({ type: "handoff_pending" }));
+            } else if (!isTargetReady()) {
               ws.send(JSON.stringify({ type: "blank" }));
             } else {
               ws.send(JSON.stringify(buildDialogsPayload()));
@@ -1556,10 +1627,12 @@ export function createSquirewrightLiveShareProvider(
                 latestFrameData = null;
                 lastBlankedSent = true;
                 ws.send(JSON.stringify({ type: "blank" }));
-              } else if (latestFrameData !== null) {
-                ws.send(JSON.stringify({ type: "frame", data: latestFrameData }));
-              } else {
-                void captureFallbackFrame();
+              } else if (pendingViewport === null) {
+                if (latestFrameData !== null) {
+                  ws.send(JSON.stringify({ type: "frame", data: latestFrameData }));
+                } else {
+                  void captureFallbackFrame();
+                }
               }
             }
 
@@ -1587,9 +1660,14 @@ export function createSquirewrightLiveShareProvider(
               }
             });
 
-            let pendingViewport: ViewerViewport | null = null;
             ws.on("message", (data) => {
-              if (current.controllingSocket !== ws || current.releasing || life.stopped) return;
+              if (
+                current.controllingSocket !== ws ||
+                current.releasing ||
+                life.stopped ||
+                handoffPending
+              )
+                return;
               const raw = String(data);
               // Bind every queued input to the target generation visible when
               // the message arrived so opener input can never reach a popup
@@ -1607,20 +1685,7 @@ export function createSquirewrightLiveShareProvider(
                   const parsed: unknown = JSON.parse(raw);
                   if (isRecord(parsed) && parsed.type === "viewport") {
                     const viewport = parseViewport(parsed);
-                    if (!viewport || current.control !== "human") return;
-                    // Coalesce pending sizes on the same queue as pointer input.
-                    pendingViewport = viewport;
-                    inputTail = inputTail.then(async () => {
-                      if (
-                        pendingViewport !== viewport ||
-                        current.releasing ||
-                        current.controllingSocket !== ws ||
-                        current.control !== "human" ||
-                        life.stopped
-                      )
-                        return;
-                      await resizeViewport(current, viewport);
-                    });
+                    if (viewport) queueViewport(current, viewport);
                     return;
                   }
                   if (
@@ -2027,11 +2092,24 @@ export function createSquirewrightLiveShareProvider(
             )
             .catch(() => undefined);
         }
-        if (!isTargetReady()) return;
+        if (!isTargetReady() || handoffPending || pendingViewport !== null) return;
         if (emitBlankIfSensitive()) return;
+        const metadata = isRecord(params.metadata) ? params.metadata : undefined;
+        // An already captured frame can arrive late, even after Chrome has
+        // acknowledged the stop and started the resized cast.
+        if (typeof metadata?.timestamp === "number" && metadata.timestamp < castStartedAt) return;
         if (data !== undefined) {
+          if ((active?.viewport?.deviceScaleFactor ?? 1) > 1) {
+            // Chrome can screencast at CSS-pixel resolution even with larger
+            // max dimensions. Use the cast for change detection at higher DPR.
+            if (data !== lastCastData) {
+              lastCastData = data;
+              captureRequested = true;
+              void captureFallbackFrame();
+            }
+            return;
+          }
           lastFrameAt = Date.now();
-          const metadata = isRecord(params.metadata) ? params.metadata : undefined;
           const dw = typeof metadata?.deviceWidth === "number" ? metadata.deviceWidth : 0;
           const dh = typeof metadata?.deviceHeight === "number" ? metadata.deviceHeight : 0;
           if (!active?.viewport && dw > 0 && dh > 0) {
@@ -2141,7 +2219,7 @@ export function createSquirewrightLiveShareProvider(
         const current = active;
         if (!current?.viewport?.mobile || !isTargetReady() || sid !== current.activeCdpSessionId)
           return;
-        void applyViewport(current, sid, current.viewport);
+        if (pendingViewport === null) queueViewport(current, current.viewport, true);
       });
 
       const offLifecycle = driver.onPageLifecycle((event) => {
@@ -2167,6 +2245,7 @@ export function createSquirewrightLiveShareProvider(
 
         if (event.kind === "navigated") {
           if (event.pageId === current.activePageId) {
+            if (checkHandoffPage(event.url)) return;
             consecutiveBlankFrames = 0;
             if (current.pendingSelect !== null) {
               current.pendingSelect = null;
@@ -2224,6 +2303,7 @@ export function createSquirewrightLiveShareProvider(
       });
 
       const fallbackTimer = setInterval(() => {
+        if (handoffPending) return;
         if (emitBlankIfSensitive()) return;
         if (Date.now() - lastFrameAt >= FALLBACK_FRAME_INTERVAL_MS) {
           void captureFallbackFrame();
@@ -2244,6 +2324,7 @@ export function createSquirewrightLiveShareProvider(
         configuredSessions: new Map(),
         releasing: false,
         viewport: null,
+        handoffSent: false,
         webAuthnFastFail,
         activePageId: handle.pageId,
         activeCdpSessionId: initialCdpSessionId,
@@ -2284,15 +2365,9 @@ export function createSquirewrightLiveShareProvider(
       // Do NOT swallow screencast startup failures: if CDP refuses to start
       // streaming, tear down cleanly and propagate the error.
       try {
-        await driver.client.send(
-          "Page.startScreencast",
-          { format: "jpeg", quality: 70, everyNthFrame: 2 },
-          {
-            sessionId: initialCdpSessionId,
-            timeoutMs: 3_000,
-            ...(signal !== undefined ? { signal } : {}),
-          },
-        );
+        if (!checkHandoffPage(driver.getPageUrlAndOrigin(handle.pageId)?.url)) {
+          await startCast(initialCdpSessionId, null);
+        }
       } catch (err) {
         await stopActive();
         throw err;
@@ -2357,6 +2432,7 @@ export function createSquirewrightLiveShareProvider(
       if (handoffUrl !== undefined) {
         active.registration.publishHandoff(handoffUrl);
       }
+      active.handoffSent = true;
       active.broadcast({ type: "handoff" });
       return true;
     },

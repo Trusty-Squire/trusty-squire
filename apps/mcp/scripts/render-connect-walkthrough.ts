@@ -39,7 +39,7 @@ console.warn("You need to connect your Google and/or GitHub OAuth accounts to us
 ui.section(1, 2, "Connect Google");
 ui.panel(
   `Open this URL to sign in and confirm:\n\n  ${ui.link(
-    "https://vnc.trustysquire.ai/?p=k7m2x8q9p4r",
+    "https://trustysquire.ai/c/k7m2x8q9p4",
   )}`,
   { color: "wine", title: "sign in" },
 );
