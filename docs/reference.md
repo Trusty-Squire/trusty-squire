@@ -375,7 +375,9 @@ environment to opt into the diagnostics profile.
   `allowed_hosts`, or `login_hosts`; `delete_credential` soft-deletes one. Each
   first returns a Telegram/passkey approval link bound to the operation, exact
   credential reference, and edit before→after. Neither tool can read or alter
-  the secret value; use `store_credential` to rotate a secret.
+  the secret value. Rotate an existing secret explicitly in the web vault (or
+  pass a distinct `label` to `store_credential` to create a separate entry for
+  the same service without overwriting the existing one).
 - `grant_app_access` and `revoke_app_access` create and remove scoped backend access.
 - `audit_log` reports credential activity without exposing credential values. It
   defaults to a shaped security ledger: lifecycle events and anomalies (non-2xx,

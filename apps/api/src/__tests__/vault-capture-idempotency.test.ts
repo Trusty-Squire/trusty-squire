@@ -19,7 +19,13 @@ it("binds capture writes to an authenticated account and refuses conflicting reu
     method: "POST" as const,
     url: "/v1/vault/credentials",
     headers: { authorization: `Bearer ${raw_token}` },
-    payload: { service: "example", label: "fresh", value: secret, write_id: "capture-one" },
+    payload: {
+      service: "example",
+      label: "fresh",
+      value: secret,
+      observed_hosts: ["api.sandbox.example.test"],
+      write_id: "capture-one",
+    },
   };
   try {
     const first = await server.inject(request);
@@ -33,6 +39,11 @@ it("binds capture writes to an authenticated account and refuses conflicting reu
       payload: { ...request.payload, service: "other" },
     });
     expect(conflict.statusCode).toBeGreaterThanOrEqual(400);
+    const hostConflict = await server.inject({
+      ...request,
+      payload: { ...request.payload, observed_hosts: ["api.prod.example.test"] },
+    });
+    expect(hostConflict.statusCode).toBeGreaterThanOrEqual(400);
     const rejected = await server.inject({ ...request, headers: {} });
     expect(rejected.statusCode).toBe(401);
     const current = await deps.credentialStore.findActive(first.json().reference);

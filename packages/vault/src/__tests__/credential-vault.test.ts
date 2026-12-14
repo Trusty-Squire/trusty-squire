@@ -709,4 +709,91 @@ describe("capture write identity", () => {
     const first = await vault.store(storeInput({ write_id: "capture", label: "fresh" }));
     expect(first.reference).not.toBe(other.reference);
   });
+
+  it("replays when a concurrent identical write_id inserts between findActive and slot lookup", async () => {
+    const { vault, store } = makeVault();
+    const input = storeInput({
+      write_id: "race-write-id",
+      service: "Lulu.com",
+      label: "sandbox",
+      observed_hosts: ["api.sandbox.lulu.com"],
+    });
+
+    const originalFindActive = store.findActive.bind(store);
+    let releaseFirstFind!: () => void;
+    let firstFindEntered!: () => void;
+    const firstFindReady = new Promise<void>((resolve) => {
+      firstFindEntered = resolve;
+    });
+    const gate = new Promise<void>((resolve) => {
+      releaseFirstFind = resolve;
+    });
+
+    let callCount = 0;
+    vi.spyOn(store, "findActive").mockImplementation(async (ref) => {
+      callCount += 1;
+      const result = await originalFindActive(ref);
+      if (callCount === 1) {
+        // Request A observed null on findActive(ref); pause before its slot lookup
+        // so Request B can insert the exact same reference first.
+        firstFindEntered();
+        await gate;
+      }
+      return result;
+    });
+
+    const reqA = vault.store(input);
+    await firstFindReady;
+    const receiptB = await vault.store(input);
+    releaseFirstFind();
+    const receiptA = await reqA;
+
+    expect(receiptA).toEqual(receiptB);
+    expect(receiptA.updated).toBe(false);
+
+    // A different write_id hitting the same slot still fails with CredentialAlreadyExistsError.
+    await expect(vault.store({ ...input, write_id: "other-write-id" })).rejects.toThrow(
+      CredentialAlreadyExistsError,
+    );
+  });
+
+  it("rejects capture replays whose normalized metadata or observed_hosts changed", async () => {
+    const { vault } = makeVault();
+    const input = storeInput({
+      write_id: "meta-check",
+      service: "Lulu.com",
+      label: "sandbox",
+      type: "api_key",
+      env_var_suggestion: "LULU_SANDBOX_KEY",
+      observed_hosts: ["api.sandbox.lulu.com"],
+      metadata: { source: "capture", auth_strategy: "bearer" },
+    });
+
+    const first = await vault.store(input);
+    // Equivalent normalized host formatting still replays cleanly.
+    const sameNormalized = await vault.store({
+      ...input,
+      observed_hosts: ["https://API.SANDBOX.LULU.COM/v1"],
+    });
+    expect(sameNormalized).toEqual(first);
+
+    // Changing observed_hosts, type, env_var_suggestion, or metadata must be rejected.
+    const withoutHosts = { ...input };
+    delete withoutHosts.observed_hosts;
+    await expect(
+      vault.store({ ...input, observed_hosts: ["api.lulu.com"] }),
+    ).rejects.toThrow("conflicts with credential metadata");
+    await expect(vault.store(withoutHosts)).rejects.toThrow(
+      "conflicts with credential metadata",
+    );
+    await expect(vault.store({ ...input, type: "oauth" })).rejects.toThrow(
+      "conflicts with credential metadata",
+    );
+    await expect(
+      vault.store({ ...input, env_var_suggestion: "LULU_PROD_KEY" }),
+    ).rejects.toThrow("conflicts with credential metadata");
+    await expect(
+      vault.store({ ...input, metadata: { source: "capture", auth_strategy: "basic" } }),
+    ).rejects.toThrow("conflicts with credential metadata");
+  });
 });

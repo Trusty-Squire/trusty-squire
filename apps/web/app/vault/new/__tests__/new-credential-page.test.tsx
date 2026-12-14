@@ -85,4 +85,44 @@ describe("/vault/new — duplicate (service, label) conflict (R1)", () => {
       value: "prod-secret-value",
     });
   });
+
+  it("reopens Advanced and focuses Label when Advanced is collapsed while save is pending", async () => {
+    let rejectRequest!: (err: Error) => void;
+    apiPost.mockImplementationOnce(
+      () =>
+        new Promise((_resolve, reject) => {
+          rejectRequest = reject;
+        }),
+    );
+
+    render(<NewCredentialPage />);
+    const user = userEvent.setup();
+
+    await user.type(screen.getByLabelText("Service"), "Lulu.com");
+    await user.type(screen.getByLabelText("Secret"), "prod-secret-value");
+
+    // Open Advanced before submitting so the submit handler closes over advanced === true.
+    const advancedToggle = screen.getByRole("button", { name: /Advanced/i });
+    await user.click(advancedToggle);
+    expect(screen.getByLabelText("Label")).toBeTruthy();
+
+    await user.click(screen.getByRole("button", { name: "Save" }));
+
+    // Collapse Advanced while the save request is still in flight.
+    await user.click(advancedToggle);
+    expect(screen.queryByLabelText("Label")).toBeNull();
+
+    rejectRequest(
+      new ApiError(409, "credential_already_exists", {
+        error: "credential_already_exists",
+        service: "Lulu.com",
+        label: "default",
+      }),
+    );
+
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toContain('A credential for "Lulu.com" with label "default" already exists');
+    const labelInput = await screen.findByLabelText("Label");
+    await waitFor(() => expect(document.activeElement).toBe(labelInput));
+  });
 });

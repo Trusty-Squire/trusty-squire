@@ -37,15 +37,15 @@ export default function NewCredentialPage() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const labelInputRef = useRef<HTMLInputElement>(null);
-  const focusLabelRef = useRef(false);
+  const pendingLabelFocusRef = useRef(false);
+  const [focusLabelSeq, setFocusLabelSeq] = useState(0);
 
   useEffect(() => {
-    if (advanced && focusLabelRef.current) {
-      focusLabelRef.current = false;
-      labelInputRef.current?.focus();
-      labelInputRef.current?.select();
-    }
-  }, [advanced]);
+    if (!advanced || !pendingLabelFocusRef.current || !labelInputRef.current) return;
+    pendingLabelFocusRef.current = false;
+    labelInputRef.current.focus();
+    labelInputRef.current.select();
+  }, [advanced, focusLabelSeq]);
 
   const submit = useCallback(
     async (e: React.FormEvent) => {
@@ -112,13 +112,9 @@ export default function NewCredentialPage() {
                 : service.trim();
           const conflictLabel =
             typeof data?.label === "string" ? data.label : label.trim() || "default";
-          if (advanced) {
-            labelInputRef.current?.focus();
-            labelInputRef.current?.select();
-          } else {
-            focusLabelRef.current = true;
-            setAdvanced(true);
-          }
+          pendingLabelFocusRef.current = true;
+          setAdvanced(true);
+          setFocusLabelSeq((n) => n + 1);
           setError(
             `A credential for "${conflictService}" with label "${conflictLabel}" already exists. Enter a distinct label (for example, sandbox or prod) to save a separate entry.`,
           );
@@ -129,7 +125,7 @@ export default function NewCredentialPage() {
         setBusy(false);
       }
     },
-    [advanced, kind, service, label, allowedHosts, fields, username, password, website, router],
+    [kind, service, label, allowedHosts, fields, username, password, website, router],
   );
 
   return (

@@ -205,6 +205,24 @@ export function normalizeCredentialLabel(raw: string): string | null {
   return label.length > 0 && label.length <= MAX_CREDENTIAL_LABEL_LENGTH ? label : null;
 }
 
+function canonicalJson(value: unknown): string {
+  if (value === null || typeof value !== "object") return JSON.stringify(value);
+  if (Array.isArray(value)) {
+    return `[${value.map((item) => (item === undefined ? "null" : canonicalJson(item))).join(",")}]`;
+  }
+  const entries = Object.entries(value as Record<string, unknown>)
+    .filter(([, v]) => v !== undefined)
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+  return `{${entries.map(([k, v]) => `${JSON.stringify(k)}:${canonicalJson(v)}`).join(",")}}`;
+}
+
+function sameNormalizedHosts(a: readonly string[], b: readonly string[]): boolean {
+  if (a.length !== b.length) return false;
+  const sortedA = [...a].sort();
+  const sortedB = [...b].sort();
+  return sortedA.every((host, index) => host === sortedB[index]);
+}
+
 export interface VaultStoreInput {
   /** Stable capture identity: create-only, never rotate an existing slot. */
   write_id?: string;
@@ -510,7 +528,6 @@ export class CredentialVault implements VaultClient {
     return matches;
   }
 
-  // Upsert by (account, service, label). Creates on first write;
   // Create-only per (account, service, label). Storing into an already-occupied
   // slot throws CredentialAlreadyExistsError instead of silently overwriting
   // the existing secret. Callers holding multiple keys for one service must
@@ -594,6 +611,10 @@ export class CredentialVault implements VaultClient {
       .update(JSON.stringify([input.account_id, input.write_id]))
       .digest("hex");
     const reference = `vault://${input.account_id}/capture/${digest}`;
+    const expectedType = input.type ?? null;
+    const expectedEnvVar = input.env_var_suggestion ?? null;
+    const expectedAllowedHosts = mergeAllowedHosts(input.service, input.observed_hosts);
+    const expectedMetadata = { ...(input.metadata ?? {}), service: input.service };
     const existing = await this.deps.store.findActive(reference);
     const receipt = async (record: CredentialRecord): Promise<VaultEntry> => {
       if (
@@ -602,6 +623,13 @@ export class CredentialVault implements VaultClient {
         record.label !== label
       )
         throw new Error("vault write identity conflicts with account/service/label");
+      if (
+        record.type !== expectedType ||
+        record.env_var_suggestion !== expectedEnvVar ||
+        !sameNormalizedHosts(record.allowed_hosts, expectedAllowedHosts) ||
+        canonicalJson(record.metadata) !== canonicalJson(expectedMetadata)
+      )
+        throw new Error("vault write identity conflicts with credential metadata");
       const fields = await this.decryptFields(record);
       const keys = Object.keys(input.fields).sort();
       if (
@@ -637,7 +665,13 @@ export class CredentialVault implements VaultClient {
       };
     };
     if (existing !== null) return await receipt(existing);
-    if (await this.deps.store.findActiveByServiceLabel(input.account_id, input.service, label)) {
+    const slotOwner = await this.deps.store.findActiveByServiceLabel(
+      input.account_id,
+      input.service,
+      label,
+    );
+    if (slotOwner !== null) {
+      if (slotOwner.reference === reference) return await receipt(slotOwner);
       throw new CredentialAlreadyExistsError(
         input.service,
         label,
@@ -652,13 +686,13 @@ export class CredentialVault implements VaultClient {
       account_id: input.account_id,
       subscription_id: input.subscription_id,
       label,
-      type: input.type ?? null,
-      env_var_suggestion: input.env_var_suggestion ?? null,
+      type: expectedType,
+      env_var_suggestion: expectedEnvVar,
       field_names: Object.keys(input.fields),
-      allowed_hosts: mergeAllowedHosts(input.service, input.observed_hosts),
+      allowed_hosts: expectedAllowedHosts,
       ...encrypted,
       algorithm: "AES-256-GCM",
-      metadata: { ...input.metadata, service: input.service },
+      metadata: expectedMetadata,
       rotated_at: null,
       retrieval_count: 0,
       last_retrieved_at: null,
