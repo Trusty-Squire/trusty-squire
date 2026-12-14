@@ -54,6 +54,8 @@ const DEFAULT_BLANK_FRAME_THRESHOLD = 4;
 const FALLBACK_FRAME_INTERVAL_MS = 750;
 const KEYBOARD_FOCUS_CHECK_MS = 150;
 const VIEWPORT_RETRY_MS = 100;
+const MOUSE_BUTTON_MASK = { left: 1, middle: 4, right: 2 } as const;
+type MouseButton = keyof typeof MOUSE_BUTTON_MASK;
 const FRAME_QUALITY = 85;
 const BLANK_FRAME_NOTICE_MESSAGE =
   "The remote browser is rendering blank frames (for example, in a non-interactive Windows Session 0 or logged-out macOS GUI session). Restart the broker in headless mode or re-run connect.";
@@ -543,6 +545,7 @@ export function createSquirewrightLiveShareProvider(
       let readyGeneration = 0;
       let frameRevision = 0;
       let canvasTouchSession: string | null = null;
+      let canvasMousePress: { sessionId: string; button: MouseButton } | null = null;
       let viewportGeneration = 0;
       let pendingViewport: ViewerViewport | null = null;
       let viewerViewportId: number | undefined;
@@ -588,10 +591,39 @@ export function createSquirewrightLiveShareProvider(
         ).catch(() => undefined);
       };
 
+      const cancelCanvasMouse = () => {
+        if (canvasMousePress === null) return;
+        const { sessionId, button } = canvasMousePress;
+        canvasMousePress = null;
+        void withChromeSurface(sessionId, async () => {
+          const opts = { sessionId, timeoutMs: 2_000 };
+          const send = (params: Record<string, unknown>) =>
+            driver.client.send("Input.dispatchMouseEvent", params, opts);
+          // Cancel a native drag before sending a release that could drop it.
+          await driver.client.send("Input.cancelDragging", undefined, opts).catch(() => undefined);
+          const outside = { x: -1, y: -1 };
+          // A move with no buttons releases pointer capture. Chromium keeps
+          // the click count from the press, so clear it outside the viewport
+          // before sending the mouse-up that ends page-managed drags.
+          await send({ type: "mouseMoved", ...outside, button: "none", buttons: 0 });
+          const unclicked = { ...outside, button, clickCount: 0 };
+          try {
+            await send({ type: "mousePressed", ...unclicked });
+          } finally {
+            await send({ type: "mouseReleased", ...unclicked, buttons: 0 });
+          }
+        }).catch(() => undefined);
+      };
+
+      const cancelCanvasGestures = () => {
+        cancelCanvasTouch();
+        cancelCanvasMouse();
+      };
+
       const invalidateCanvasInput = () => {
         ++frameRevision;
         latestFrameData = null;
-        cancelCanvasTouch();
+        cancelCanvasGestures();
       };
 
       const updateUnfittedGeometry = (width: number, height: number) => {
@@ -1419,6 +1451,7 @@ export function createSquirewrightLiveShareProvider(
         const dispatchCoordinateInput = (
           method: "Input.dispatchMouseEvent" | "Input.dispatchTouchEvent",
           params: Record<string, unknown>,
+          mouseButton?: MouseButton,
         ) =>
           withChromeSurface(boundCdpSid, async () => {
             if (!isCanvasInputCurrent()) return;
@@ -1429,6 +1462,20 @@ export function createSquirewrightLiveShareProvider(
               } else {
                 if (canvasTouchSession !== boundCdpSid) return;
                 if (params.type === "touchEnd") canvasTouchSession = null;
+              }
+            }
+            if (usesPaintedFrame && mouseButton !== undefined) {
+              if (params.type === "mousePressed") {
+                if (canvasMousePress !== null) return;
+                canvasMousePress = { sessionId: boundCdpSid, button: mouseButton };
+              } else {
+                if (canvasMousePress?.sessionId !== boundCdpSid) return;
+                params.button = canvasMousePress.button;
+                if (params.type === "mouseMoved") {
+                  params.buttons = MOUSE_BUTTON_MASK[canvasMousePress.button];
+                } else {
+                  canvasMousePress = null;
+                }
               }
             }
             await driver.client.send(method, params, { sessionId: boundCdpSid, timeoutMs: 2_000 });
@@ -1467,14 +1514,22 @@ export function createSquirewrightLiveShareProvider(
           return;
         }
 
+        if (usesPaintedFrame && msg.phase === "cancel" &&
+            (msg.type === "pointer" || msg.type === "touch")) {
+          if (!isCanvasInputCurrent()) return;
+          if (msg.type === "pointer") cancelCanvasMouse();
+          else cancelCanvasTouch();
+          return;
+        }
+
         if (
           msg.type === "pointer" &&
           isNormalizedCoordinate(msg.x) &&
           isNormalizedCoordinate(msg.y)
         ) {
           const phase = String(msg.phase);
-          if (phase !== "down" && phase !== "move" && phase !== "up") return;
           if (!isCanvasInputCurrent()) return;
+          if (phase !== "down" && phase !== "move" && phase !== "up") return;
           await claimHumanControl();
           if (!isCanvasInputCurrent()) return;
           const button = msg.button === "middle" || msg.button === "right" ? msg.button : "left";
@@ -1504,13 +1559,17 @@ export function createSquirewrightLiveShareProvider(
           }
           const eventType =
             phase === "down" ? "mousePressed" : phase === "up" ? "mouseReleased" : "mouseMoved";
-          await dispatchCoordinateInput("Input.dispatchMouseEvent", {
-            type: eventType,
-            x: msg.x * frameWidth,
-            y: msg.y * frameHeight,
-            button: phase === "move" ? "none" : button,
-            clickCount: phase === "move" ? 0 : 1,
-          });
+          await dispatchCoordinateInput(
+            "Input.dispatchMouseEvent",
+            {
+              type: eventType,
+              x: msg.x * frameWidth,
+              y: msg.y * frameHeight,
+              button: phase === "move" ? "none" : button,
+              clickCount: phase === "move" ? 0 : 1,
+            },
+            button,
+          );
           return;
         }
 
@@ -1542,10 +1601,6 @@ export function createSquirewrightLiveShareProvider(
         ) {
           const phase = String(msg.phase);
           if (!isCanvasInputCurrent()) return;
-          if (phase === "cancel" && usesPaintedFrame) {
-            cancelCanvasTouch();
-            return;
-          }
           if (phase !== "start" && phase !== "move" && phase !== "end") return;
           await claimHumanControl();
           if (!isCanvasInputCurrent()) return;
@@ -1836,7 +1891,7 @@ export function createSquirewrightLiveShareProvider(
               ws.send(JSON.stringify({ type: "handoff" }));
               return;
             }
-            cancelCanvasTouch();
+            cancelCanvasGestures();
             current.controllingSocket = ws;
             // Older stream clients can still send coordinate input without negotiating frames.
             const query = new URLSearchParams(req.url?.split("?", 2)[1]);
@@ -1885,7 +1940,7 @@ export function createSquirewrightLiveShareProvider(
             ws.on("close", () => {
               if (current.controllingSocket === ws) {
                 current.controllingSocket = null;
-                cancelCanvasTouch();
+                cancelCanvasGestures();
               }
               if (life.stopped || active !== current) return;
               if (current.control === "human") {

@@ -412,6 +412,13 @@ describe.runIf(CHROME_BINARY !== null)(
       const share = await provider.startShare({ handle, mode: "takeover" });
       const { browser, page: phone } = await launchMobileShareViewer(CHROME_BINARY!);
       cleanups.push(() => browser.close());
+      let streamedRevision: number | undefined;
+      phone.on("websocket", (ws) => {
+        ws.on("framereceived", ({ payload }) => {
+          const message = JSON.parse(String(payload)) as { type: string; frameRevision?: number };
+          if (message.type === "frame") streamedRevision = message.frameRevision;
+        });
+      });
       await phone.addInitScript(() => {
         const src = Object.getOwnPropertyDescriptor(HTMLImageElement.prototype, "src")!;
         let holding = false;
@@ -446,6 +453,8 @@ describe.runIf(CHROME_BINARY !== null)(
         return Array.from(data.slice(0, 3), (channel) => channel > 128 ? 255 : 0);
       });
       await vi.waitFor(async () => expect(await topColor()).toEqual([0, 255, 0]));
+      const originalRevision = streamedRevision;
+      expect(originalRevision).toBeTypeOf("number");
       await phone.evaluate("holdFrame()");
       if (transition === "resize") {
         await phone.setViewportSize({ width: 390, height: 500 });
@@ -454,6 +463,7 @@ describe.runIf(CHROME_BINARY !== null)(
         await target.navigate(`${fixture.origin}/next`, handle);
       }
       await phone.waitForFunction("frameHeld()");
+      await vi.waitFor(() => expect(streamedRevision).not.toBe(originalRevision), { timeout: 5000 });
       expect(await topColor()).toEqual([0, 255, 0]);
       const bounds = (await canvas.boundingBox())!;
       const tapAt = (fraction: number) => canvas.tap({
@@ -461,10 +471,100 @@ describe.runIf(CHROME_BINARY !== null)(
       });
       await tapAt(0.25);
       await phone.evaluate("releaseFrame()");
-      await vi.waitFor(async () => expect(await topColor()).toEqual([255, 0, 0]));
+      await vi.waitFor(async () => expect(await topColor()).toEqual([255, 0, 0]), { timeout: 5000 });
       await tapAt(0.75);
       const active = (await target.currentPage()).handle;
       await vi.waitFor(async () => expect(await target.evaluate(active, "window.clicks")).toEqual(["green"]));
+    }, 20_000);
+
+    it.each(["page-managed", "native"])("liveshare-stale-drag-1: ends a %s mouse drag during resize and accepts a fresh click", async (kind) => {
+      const native = kind === "native";
+      const fixture = await startFixtureServer((_req, res) => {
+        res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+        res.end(`<!doctype html>
+          <meta name="viewport" content="width=device-width, initial-scale=1">
+          <style>
+            #surface, #replacement, #fresh {
+              position: absolute; left: 20%; width: 60%; height: 20%; border: 0;
+            }
+            #surface { top: 15%; background: lime; user-select: none; }
+            #replacement { display: none; top: 15%; background: red; }
+            #fresh { top: 65%; }
+            @media (max-height: 500px) {
+              #surface { left: 5%; top: 65%; width: 24%; }
+              #replacement { display: block; }
+            }
+          </style>
+          <div id="surface" ${native ? 'draggable="true"' : ""}>Drag here</div>
+          <button id="replacement">Replacement control</button>
+          <button id="fresh">Fresh click</button>
+          <script>
+            window.dragging = false;
+            window.clicks = [];
+            window.releases = 0;
+            window.drops = 0;
+            const surface = document.querySelector("#surface");
+            const endDrag = () => {
+              if (window.dragging) window.releases++;
+              window.dragging = false;
+            };
+            ${native ? `
+              surface.addEventListener("dragstart", () => { window.dragging = true; });
+              surface.addEventListener("dragend", endDrag);
+              window.addEventListener("dragover", event => event.preventDefault());
+              window.addEventListener("drop", () => window.drops++);
+            ` : `
+              surface.addEventListener("pointerdown", event => {
+                surface.setPointerCapture(event.pointerId);
+                window.dragging = true;
+              });
+              window.addEventListener("mouseup", endDrag);
+            `}
+            window.addEventListener("click", event => {
+              window.clicks.push(event.target.id || event.target.tagName);
+            });
+          </script>`);
+      });
+      cleanups.push(fixture.close);
+      const target = await SquirewrightDriver.launch({ executablePath: CHROME_BINARY!, headless: true });
+      cleanups.push(() => target.close());
+      await target.navigate(fixture.origin, (await target.currentPage()).handle);
+      const handle = (await target.currentPage()).handle;
+      const gateway = new ShareGateway({ env: { TRUSTY_SQUIRE_SHARE_LOCAL_ONLY: "1" } });
+      cleanups.push(() => gateway.close());
+      const provider = createSquirewrightLiveShareProvider(target, { gateway });
+      cleanups.push(async () => { await provider.stopShare(); });
+      const share = await provider.startShare({ handle, mode: "takeover" });
+      const { browser, page: phone } = await launchMobileShareViewer(CHROME_BINARY!);
+      cleanups.push(() => browser.close());
+      await phone.goto(share.url);
+      const canvas = phone.locator("#canvas.has-frame");
+      await canvas.waitFor();
+      const position = async (fraction: number) => {
+        const bounds = (await canvas.boundingBox())!;
+        return { x: bounds.x + bounds.width * 0.4, y: bounds.y + bounds.height * fraction };
+      };
+      const start = await position(0.25);
+      await phone.mouse.move(start.x, start.y);
+      await phone.mouse.down();
+      await phone.mouse.move(start.x + 30, start.y);
+      await vi.waitFor(async () => expect(await target.evaluate(handle, "window.dragging")).toBe(true));
+
+      await phone.setViewportSize({ width: 390, height: 500 });
+      await vi.waitFor(async () => expect(
+        await canvas.evaluate((el) => (el as HTMLCanvasElement).height),
+      ).toBe(406 * 3));
+      const replacement = await position(0.25);
+      await phone.mouse.move(replacement.x, replacement.y);
+      await phone.mouse.up();
+      await vi.waitFor(async () => expect(
+        await target.evaluate(handle, "[window.dragging, window.releases, window.drops, window.clicks]"),
+      ).toEqual([false, 1, 0, []]));
+      const fresh = await position(0.75);
+      await phone.mouse.click(fresh.x, fresh.y);
+      await vi.waitFor(async () => expect(
+        await target.evaluate(handle, "window.clicks"),
+      ).toEqual(["fresh"]));
     }, 20_000);
 
     it("real Chrome viewer: supports clipboard, reconnect, phone keyboard, history, handback and zero-URL handoff", async () => {
