@@ -182,6 +182,7 @@ export const VAULT_REVEAL_PURPOSE = "reveal";
 
 export const DEFAULT_LABEL = "default";
 export const MAX_CREDENTIAL_LABEL_LENGTH = 60;
+export const CAPTURE_CREATION_DIGEST_KEY = "_capture_creation_digest";
 
 function fallbackProxyAttribution(): {
   purpose: string;
@@ -221,6 +222,39 @@ function sameNormalizedHosts(a: readonly string[], b: readonly string[]): boolea
   const sortedA = [...a].sort();
   const sortedB = [...b].sort();
   return sortedA.every((host, index) => host === sortedB[index]);
+}
+
+function stripCaptureCreationDigest(metadata: Record<string, unknown>): Record<string, unknown> {
+  if (!(CAPTURE_CREATION_DIGEST_KEY in metadata)) return metadata;
+  const clean: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(metadata)) {
+    if (key !== CAPTURE_CREATION_DIGEST_KEY) clean[key] = value;
+  }
+  return clean;
+}
+
+function captureCreationDigest(params: {
+  account_id: string;
+  service: string;
+  label: string;
+  type: CredentialType | null;
+  env_var_suggestion: string | null;
+  allowed_hosts: readonly string[];
+  metadata: Record<string, unknown>;
+}): string {
+  return createHash("sha256")
+    .update(
+      canonicalJson({
+        account_id: params.account_id,
+        service: params.service,
+        label: params.label,
+        type: params.type,
+        env_var_suggestion: params.env_var_suggestion,
+        allowed_hosts: [...params.allowed_hosts].sort(),
+        metadata: stripCaptureCreationDigest(params.metadata),
+      }),
+    )
+    .digest("hex");
 }
 
 export interface VaultStoreInput {
@@ -614,22 +648,42 @@ export class CredentialVault implements VaultClient {
     const expectedType = input.type ?? null;
     const expectedEnvVar = input.env_var_suggestion ?? null;
     const expectedAllowedHosts = mergeAllowedHosts(input.service, input.observed_hosts);
-    const expectedMetadata = { ...(input.metadata ?? {}), service: input.service };
+    const expectedMetadata = stripCaptureCreationDigest({
+      ...(input.metadata ?? {}),
+      service: input.service,
+    });
+    const expectedCreationDigest = captureCreationDigest({
+      account_id: input.account_id,
+      service: input.service,
+      label,
+      type: expectedType,
+      env_var_suggestion: expectedEnvVar,
+      allowed_hosts: expectedAllowedHosts,
+      metadata: expectedMetadata,
+    });
     const existing = await this.deps.store.findActive(reference);
     const receipt = async (record: CredentialRecord): Promise<VaultEntry> => {
-      if (
-        record.account_id !== input.account_id ||
-        record.metadata.service !== input.service ||
-        record.label !== label
-      )
+      if (record.account_id !== input.account_id) {
         throw new Error("vault write identity conflicts with account/service/label");
-      if (
-        record.type !== expectedType ||
-        record.env_var_suggestion !== expectedEnvVar ||
-        !sameNormalizedHosts(record.allowed_hosts, expectedAllowedHosts) ||
-        canonicalJson(record.metadata) !== canonicalJson(expectedMetadata)
-      )
-        throw new Error("vault write identity conflicts with credential metadata");
+      }
+      const storedCreationDigest = record.metadata[CAPTURE_CREATION_DIGEST_KEY];
+      if (typeof storedCreationDigest === "string") {
+        if (storedCreationDigest !== expectedCreationDigest) {
+          throw new Error("vault write identity conflicts with credential metadata");
+        }
+      } else {
+        if (record.metadata.service !== input.service || record.label !== label) {
+          throw new Error("vault write identity conflicts with account/service/label");
+        }
+        if (
+          record.type !== expectedType ||
+          record.env_var_suggestion !== expectedEnvVar ||
+          !sameNormalizedHosts(record.allowed_hosts, expectedAllowedHosts) ||
+          canonicalJson(record.metadata) !== canonicalJson(expectedMetadata)
+        ) {
+          throw new Error("vault write identity conflicts with credential metadata");
+        }
+      }
       const fields = await this.decryptFields(record);
       const keys = Object.keys(input.fields).sort();
       if (
@@ -656,8 +710,8 @@ export class CredentialVault implements VaultClient {
       });
       return {
         reference,
-        service: input.service,
-        label,
+        service: typeof record.metadata.service === "string" ? record.metadata.service : input.service,
+        label: record.label,
         field_names: record.field_names,
         allowed_hosts: record.allowed_hosts,
         created_at: record.created_at.toISOString(),
@@ -692,7 +746,10 @@ export class CredentialVault implements VaultClient {
       allowed_hosts: expectedAllowedHosts,
       ...encrypted,
       algorithm: "AES-256-GCM",
-      metadata: expectedMetadata,
+      metadata: {
+        ...expectedMetadata,
+        [CAPTURE_CREATION_DIGEST_KEY]: expectedCreationDigest,
+      },
       rotated_at: null,
       retrieval_count: 0,
       last_retrieved_at: null,

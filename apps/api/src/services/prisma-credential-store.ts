@@ -7,6 +7,7 @@
 
 import type { Buffer } from "node:buffer";
 import {
+  CAPTURE_CREATION_DIGEST_KEY,
   CredentialSlotConflictError,
   VAULT_AUDIT_TYPES,
   type CredentialRecord,
@@ -271,6 +272,19 @@ export class PrismaCredentialStore implements CredentialStore {
       metadata?: Record<string, unknown>;
     },
   ): Promise<"updated" | "changed" | "conflict"> {
+    const preservedDigest =
+      typeof expected.metadata[CAPTURE_CREATION_DIGEST_KEY] === "string"
+        ? expected.metadata[CAPTURE_CREATION_DIGEST_KEY]
+        : undefined;
+    const nextMetadata =
+      input.metadata === undefined
+        ? undefined
+        : {
+            ...input.metadata,
+            ...(preservedDigest !== undefined
+              ? { [CAPTURE_CREATION_DIGEST_KEY]: preservedDigest }
+              : {}),
+          };
     try {
       const result = await this.prisma.credential.updateMany({
         where: {
@@ -283,7 +297,7 @@ export class PrismaCredentialStore implements CredentialStore {
         data: {
           ...(input.label !== undefined ? { label: input.label } : {}),
           ...(input.allowed_hosts !== undefined ? { allowed_hosts: input.allowed_hosts } : {}),
-          ...(input.metadata !== undefined ? { metadata: input.metadata } : {}),
+          ...(nextMetadata !== undefined ? { metadata: nextMetadata } : {}),
         },
       });
       return result.count > 0 ? "updated" : "changed";

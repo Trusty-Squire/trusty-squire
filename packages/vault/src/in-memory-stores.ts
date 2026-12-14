@@ -3,6 +3,7 @@
 
 import { Buffer } from "node:buffer";
 import { ulid } from "ulid";
+import { CAPTURE_CREATION_DIGEST_KEY } from "./credential-vault.js";
 import type {
   CredentialRecord,
   CredentialStore,
@@ -157,15 +158,28 @@ export class InMemoryCredentialStore implements CredentialStore {
     ) {
       return "changed";
     }
+    const preservedDigest =
+      typeof r.metadata[CAPTURE_CREATION_DIGEST_KEY] === "string"
+        ? r.metadata[CAPTURE_CREATION_DIGEST_KEY]
+        : undefined;
+    const nextMetadata =
+      input.metadata === undefined
+        ? undefined
+        : {
+            ...input.metadata,
+            ...(preservedDigest !== undefined
+              ? { [CAPTURE_CREATION_DIGEST_KEY]: preservedDigest }
+              : {}),
+          };
     const replacement = {
       ...r,
       ...(input.label !== undefined ? { label: input.label } : {}),
-      ...(input.metadata !== undefined ? { metadata: input.metadata } : {}),
+      ...(nextMetadata !== undefined ? { metadata: nextMetadata } : {}),
     };
     if (hasSlotConflict(this.byReference.values(), replacement)) return "conflict";
     if (input.label !== undefined) r.label = input.label;
     if (input.allowed_hosts !== undefined) r.allowed_hosts = [...input.allowed_hosts];
-    if (input.metadata !== undefined) r.metadata = { ...input.metadata };
+    if (nextMetadata !== undefined) r.metadata = nextMetadata;
     return "updated";
   }
 

@@ -796,4 +796,50 @@ describe("capture write identity", () => {
       vault.store({ ...input, metadata: { source: "capture", auth_strategy: "basic" } }),
     ).rejects.toThrow("conflicts with credential metadata");
   });
+
+  it("validates capture replays against immutable creation metadata after host and label edits", async () => {
+    const { vault, store } = makeVault();
+    const original = storeInput({
+      write_id: "immutable-meta-check",
+      service: "Lulu.com",
+      label: "sandbox",
+      observed_hosts: ["api.sandbox.lulu.com"],
+      metadata: { source: "capture" },
+    });
+
+    const created = await vault.store(original);
+    const current = await store.findActive(created.reference);
+    expect(current).not.toBeNull();
+
+    // Edit allowed_hosts, label, and metadata (even omitting internal keys in the edit input).
+    const editOutcome = await store.updateMetadata(
+      created.reference,
+      {
+        label: current!.label,
+        allowed_hosts: current!.allowed_hosts,
+        metadata: current!.metadata,
+      },
+      {
+        label: "sandbox-edited",
+        allowed_hosts: ["api.lulu.com"],
+        metadata: { service: "Lulu.com", source: "capture", login_hosts: ["login.lulu.com"] },
+      },
+    );
+    expect(editOutcome).toBe("updated");
+
+    // Retrying the exact original capture request still succeeds against the immutable creation metadata.
+    const replayed = await vault.store(original);
+    expect(replayed.reference).toBe(created.reference);
+    expect(replayed.allowed_hosts).toEqual(["api.lulu.com"]);
+    expect(replayed.label).toBe("sandbox-edited");
+    expect(replayed.updated).toBe(false);
+
+    // Reusing the same write_id with the newly edited hosts or label must be rejected.
+    await expect(
+      vault.store({ ...original, observed_hosts: ["api.lulu.com"] }),
+    ).rejects.toThrow("conflicts with credential metadata");
+    await expect(
+      vault.store({ ...original, label: "sandbox-edited" }),
+    ).rejects.toThrow("conflicts with credential metadata");
+  });
 });
