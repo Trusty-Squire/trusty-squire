@@ -51,6 +51,7 @@ import { waitForApprovalStatus } from "./approval-status-wait.js";
 import {
   CredentialFieldsChangedError,
   CredentialNotFoundError,
+  VAULT_AUDIT_TYPES,
   VaultRateLimitError,
   isTotpFieldName,
   unattributedVaultAuditAttribution,
@@ -625,10 +626,43 @@ export const registerCredentialFetchRoutes: FastifyPluginAsync<{
       }
       const revealed = await claimAndReveal(req.params.id, auth.account_id, auth.kind, reply, now);
       if (revealed === null) return;
+      let editToken: string | undefined;
+      if (auth.kind === "web" && !isExternalRevealReference(revealed.record.credentialReference)) {
+        const credential = await opts.deps.credentialStore.findActive(
+          revealed.record.credentialReference,
+        );
+        if (credential !== null && credential.account_id === auth.account_id) {
+          let signingDeviceId: string | null = null;
+          const remembered = opts.deps.credentialEditTokens.takeApprovalSigner(revealed.record.id);
+          if (remembered.found) {
+            signingDeviceId = remembered.signingDeviceId;
+          } else {
+            const recentAudits = await opts.deps.vaultAuditStore.list(auth.account_id, {
+              reference: revealed.record.credentialReference,
+              type: VAULT_AUDIT_TYPES.retrieved,
+              limit: 20,
+            });
+            const approvedAudit = recentAudits.find(
+              (entry) =>
+                entry.payload.approval_id === revealed.record.id &&
+                entry.payload.outcome === "approved",
+            );
+            signingDeviceId = approvedAudit?.payload.signing_device_id ?? null;
+          }
+          editToken = await opts.deps.credentialEditTokens.mint({
+            approvalId: revealed.record.id,
+            accountId: auth.account_id,
+            credentialId: credential.id,
+            reference: credential.reference,
+            signingDeviceId,
+          });
+        }
+      }
       return reply.code(200).send({
         ...approvalResponse(revealed.record, now),
         status: "consumed",
         fields: revealed.fields,
+        ...(editToken !== undefined ? { edit_token: editToken } : {}),
         fetched_at: now.toISOString(),
       });
     },
@@ -776,6 +810,11 @@ export const registerCredentialFetchRoutes: FastifyPluginAsync<{
       // WHO said it. An approval that is never claimed would otherwise leave no
       // trace of the decision until it lapsed.
       if (result === "approved") {
+        opts.deps.credentialEditTokens.rememberApprovalSigner(
+          record.id,
+          signer.signingDeviceId,
+          record.expiresAt,
+        );
         await recordOutcome(opts.deps, record, "approved", {
           accountId: record.accountId,
           signingDeviceId: signer.signingDeviceId,

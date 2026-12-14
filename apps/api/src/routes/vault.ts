@@ -17,15 +17,20 @@
 // reveal (agent or web console) goes through routes/credential-fetch.ts and
 // requires a passkey-signed Vouchflow approval per fetch.
 
+import { Buffer } from "node:buffer";
 import { z } from "zod";
 import { ulid } from "ulid";
 import type { FastifyPluginAsync, FastifyReply, FastifyRequest } from "fastify";
 import {
+  aadForDek,
+  aadForValue,
   CredentialAlreadyExistsError,
   CredentialConcurrentModificationError,
   CredentialNotFoundError,
   CredentialSlotConflictError,
+  encryptAesGcm,
   FieldExistsError,
+  generateKey,
   RestoreConflictError,
   TOTP_FIELD_NAMES,
   deriveAllowedHosts,
@@ -34,6 +39,8 @@ import {
   normalizeCredentialHosts,
   validateTotpSecret,
   VAULT_AUDIT_TYPES,
+  type KMSClient,
+  type VaultAuditEventInput,
   type VaultAuditType,
 } from "@trusty-squire/vault";
 import {
@@ -48,7 +55,16 @@ import { sendResolutionFailure } from "../services/approval-ceremony.js";
 import type { EmailForwarder } from "../services/email-forwarder.js";
 import { buildEmailForwarder } from "../services/webhook-forwarder.js";
 import { clearSessionCookie } from "../auth/middleware.js";
-import { credentialLabelSchema } from "../services/credential-metadata.js";
+import { withInMemoryCredentialLock } from "../services/in-memory-credential-lock.js";
+import {
+  applyCredentialMetadataChanges,
+  credentialLabelSchema,
+  editableMetadata,
+  type CredentialMutationMetadata,
+} from "../services/credential-metadata.js";
+import type { CredentialEditTokenPayload } from "../services/credential-edit-token.js";
+import { PrismaCredentialStore } from "../services/prisma-credential-store.js";
+import { notifyVaultAuditAfterCommit } from "../services/vault-notify.js";
 
 const AUDIT_TYPE_VALUES = Object.values(VAULT_AUDIT_TYPES) as [VaultAuditType, ...VaultAuditType[]];
 
@@ -124,11 +140,27 @@ const patchBody = z
   .object({
     value: z.string().min(1).max(8192).optional(),
     fields: z.record(z.string().min(1).max(8192)).optional(),
+    label: credentialLabelSchema.optional(),
+    allowed_hosts: z.array(z.string().min(1).max(256)).max(50).optional(),
+    login_hosts: z.array(z.string().min(1).max(253)).max(20).optional(),
+    require_vouchflow_for_2fa: z.boolean().optional(),
+    edit_token: z.string().min(1).max(4096).optional(),
+  })
+  .strict()
+  .refine((b) => b.fields === undefined || Object.keys(b.fields).length > 0, {
+    message: "fields must include at least one entry",
   })
   .refine(
-    (b) => b.value !== undefined || (b.fields !== undefined && Object.keys(b.fields).length > 0),
+    (b) =>
+      b.value !== undefined ||
+      (b.fields !== undefined && Object.keys(b.fields).length > 0) ||
+      b.label !== undefined ||
+      b.allowed_hosts !== undefined ||
+      b.login_hosts !== undefined ||
+      b.require_vouchflow_for_2fa !== undefined,
     {
-      message: "one of value or fields is required",
+      message:
+        "at least one of value, fields, label, allowed_hosts, login_hosts, or require_vouchflow_for_2fa is required",
     },
   );
 
@@ -190,9 +222,156 @@ function fieldsFrom(b: {
   return { value: b.value! };
 }
 
+function hasOwnProtoKey(rawBody: unknown): boolean {
+  if (rawBody === null || typeof rawBody !== "object" || Array.isArray(rawBody)) return false;
+  const rawFields = (rawBody as Record<string, unknown>).fields;
+  if (rawFields === null || typeof rawFields !== "object" || Array.isArray(rawFields)) return false;
+  return Object.prototype.hasOwnProperty.call(rawFields, "__proto__");
+}
+
+function normalizeEditFields(
+  b: {
+    value?: string | undefined;
+    fields?: Record<string, string> | undefined;
+  },
+  existingFieldNames: ReadonlySet<string>,
+): { ok: true; fields: Record<string, string>; fieldNames: string[] } | { ok: false; error: string } {
+  if (b.fields === undefined) {
+    const out = Object.create(null) as Record<string, string>;
+    out.value = b.value!;
+    return { ok: true, fields: out, fieldNames: ["value"] };
+  }
+  // Null-prototype map prevents prototype-property collisions while checking
+  // keys; reject "__proto__" explicitly so it is never silently dropped on
+  // decrypt (coerceFieldMap) or Zod parsing. Untouched pre-existing field
+  // names are preserved verbatim (including surrounding whitespace or >120
+  // chars); newly added or renamed fields are trimmed and length-bounded.
+  const normalized = Object.create(null) as Record<string, string>;
+  const fieldNames: string[] = [];
+  for (const [rawName, val] of Object.entries(b.fields)) {
+    const preservedExisting = existingFieldNames.has(rawName);
+    const name = preservedExisting ? rawName : rawName.trim();
+    if (name === "__proto__") {
+      return { ok: false, error: "invalid_field_name" };
+    }
+    if (!preservedExisting && (name.length === 0 || name.length > 120)) {
+      return { ok: false, error: "invalid_field_name" };
+    }
+    if (Object.prototype.hasOwnProperty.call(normalized, name)) {
+      return { ok: false, error: "duplicate_field_name" };
+    }
+    if (isTotpFieldName(name)) {
+      const validated = validateTotpSecret(val);
+      if (!validated.ok) {
+        return { ok: false, error: validated.error };
+      }
+      normalized[name] = validated.normalized;
+    } else {
+      normalized[name] = val;
+    }
+    fieldNames.push(name);
+  }
+  if (fieldNames.length === 0) {
+    return { ok: false, error: "fields_required" };
+  }
+  return { ok: true, fields: normalized, fieldNames };
+}
+
+async function encryptCredentialFields(
+  kms: KMSClient,
+  reference: string,
+  accountId: string,
+  fields: Record<string, string>,
+): Promise<{ ciphertext: Buffer; encrypted_dek: Buffer; account_kek_blob: Buffer }> {
+  const aadValue = aadForValue(reference, accountId);
+  const aadDek = aadForDek(reference, accountId);
+  const kek = generateKey();
+  const dek = generateKey();
+  const plaintext = Buffer.from(JSON.stringify(fields), "utf8");
+  try {
+    const ciphertext = encryptAesGcm(dek, plaintext, aadValue);
+    const encryptedDek = encryptAesGcm(kek, dek, aadDek);
+    const accountKekBlob = await kms.encrypt(kek);
+    return { ciphertext, encrypted_dek: encryptedDek, account_kek_blob: accountKekBlob };
+  } finally {
+    kek.fill(0);
+    dek.fill(0);
+    plaintext.fill(0);
+  }
+}
+
+function sameMetadata(
+  left: CredentialMutationMetadata,
+  right: CredentialMutationMetadata,
+): boolean {
+  return (
+    left.label === right.label &&
+    left.auth_strategy === right.auth_strategy &&
+    left.require_vouchflow_for_2fa === right.require_vouchflow_for_2fa &&
+    left.allowed_hosts.length === right.allowed_hosts.length &&
+    left.allowed_hosts.every((value, index) => value === right.allowed_hosts[index]) &&
+    left.login_hosts.length === right.login_hosts.length &&
+    left.login_hosts.every((value, index) => value === right.login_hosts[index])
+  );
+}
+
+function metadataAfterEdit(
+  current: Record<string, unknown>,
+  after: CredentialMutationMetadata,
+): Record<string, unknown> {
+  const next: Record<string, unknown> = { ...current };
+  delete next.auth_strategy;
+  delete next.login_hosts;
+  delete next.require_vouchflow_for_2fa;
+  next.login_hosts = after.login_hosts;
+  if (after.auth_strategy !== null) {
+    next.auth_strategy = after.auth_strategy;
+  }
+  if (after.require_vouchflow_for_2fa !== undefined) {
+    next.require_vouchflow_for_2fa = after.require_vouchflow_for_2fa;
+  }
+  return next;
+}
+
 function normaliseLoginHosts(rawHosts: string[] | undefined): string[] | undefined | null {
   if (rawHosts === undefined) return undefined;
   return normalizeCredentialHosts(rawHosts, "login");
+}
+
+class StaleAuthSessionError extends Error {
+  constructor() {
+    super("unauthorized");
+  }
+}
+
+async function isAuthStillActive(
+  deps: ApiDeps,
+  auth: NonNullable<FastifyRequest["auth"]>,
+): Promise<boolean> {
+  const now = deps.now?.() ?? new Date();
+  const account = await deps.accountStore.findAccountById(auth.account_id);
+  if (account === null) return false;
+  if (auth.kind === "web") {
+    const active = await deps.sessionStore.findActive(auth.jwt_id, now);
+    return active !== null && active.account_id === auth.account_id;
+  }
+  const sessions = await deps.agentSessionStore.listByAccount(auth.account_id);
+  return sessions.some(
+    (s) => s.id === auth.agent_session_id && s.revoked_at === null && s.expires_at > now,
+  );
+}
+
+async function withLockedActiveAuth<T>(
+  deps: ApiDeps,
+  auth: NonNullable<FastifyRequest["auth"]>,
+  fn: () => Promise<T>,
+): Promise<T> {
+  return await withInMemoryCredentialLock(deps.credentialStore, auth.account_id, async () => {
+    if (!(await isAuthStillActive(deps, auth))) {
+      throw new StaleAuthSessionError();
+    }
+    return await fn();
+  });
 }
 
 export const registerVaultRoute: FastifyPluginAsync<{
@@ -347,13 +526,17 @@ export const registerVaultRoute: FastifyPluginAsync<{
     },
   );
 
-  // ── replace fields (web): rotate / field edit ────────────────
+  // ── replace fields and/or metadata (web): unified edit / rotate ──
   fastify.patch<{ Params: { id: string } }>(
     "/v1/vault/credentials/:id",
     { preHandler: opts.requireWeb },
     async (req, reply) => {
       const auth = req.auth!;
       if (auth.kind !== "web") return;
+      if (hasOwnProtoKey(req.body)) {
+        reply.code(400).send({ error: "invalid_field_name" });
+        return;
+      }
       const parsed = patchBody.safeParse(req.body);
       if (!parsed.success) {
         reply.code(400).send({ error: "invalid_request", issues: parsed.error.issues });
@@ -367,14 +550,396 @@ export const registerVaultRoute: FastifyPluginAsync<{
         reply.code(404).send({ error: "credential_not_found" });
         return;
       }
+
+      const data = parsed.data;
+      const hasFieldsInput = data.value !== undefined || data.fields !== undefined;
+      const hasMetadataInput =
+        data.label !== undefined ||
+        data.allowed_hosts !== undefined ||
+        data.login_hosts !== undefined ||
+        data.require_vouchflow_for_2fa !== undefined;
+
+      // Backward-compatible legacy field-only PATCH (no metadata, no edit_token):
+      // preserve exact pre-existing field names without trimming or 120-char rejection.
+      if (!hasMetadataInput && data.edit_token === undefined) {
+        try {
+          const result = await withLockedActiveAuth(opts.deps, auth, () =>
+            opts.deps.vault.replaceFields(target.reference, auth.account_id, fieldsFrom(data)),
+          );
+          return reply.code(200).send(result);
+        } catch (err) {
+          if (err instanceof StaleAuthSessionError) {
+            reply.code(401).send({ error: "unauthorized" });
+            return;
+          }
+          if (err instanceof CredentialNotFoundError) {
+            reply.code(404).send({ error: "credential_not_found" });
+            return;
+          }
+          throw err;
+        }
+      }
+
+      // Any metadata modification on PATCH must be backed by a valid, unconsumed
+      // KMS-sealed edit_token minted from a live Vouchflow fetch approval for
+      // this exact (account, credential).
+      if (hasMetadataInput && data.edit_token === undefined) {
+        reply.code(403).send({ error: "edit_token_required" });
+        return;
+      }
+
+      const verified = await opts.deps.credentialEditTokens.verify(data.edit_token!, {
+        accountId: auth.account_id,
+        credentialId: target.id,
+        reference: target.reference,
+      });
+      if (!verified.ok) {
+        reply.code(verified.error === "edit_token_consumed" ? 409 : 401).send({
+          error: verified.error,
+        });
+        return;
+      }
+      const editTokenPayload: CredentialEditTokenPayload = verified.payload;
+
+      // Validate fields BEFORE writing anything so validation errors never
+      // partially mutate the credential or consume the edit_token.
+      let normalizedFields: Record<string, string> | null = null;
+      let normalizedFieldNames: string[] | null = null;
+      if (hasFieldsInput) {
+        const checked = normalizeEditFields(data, new Set(target.field_names));
+        if (!checked.ok) {
+          reply.code(400).send({ error: checked.error });
+          return;
+        }
+        normalizedFields = checked.fields;
+        normalizedFieldNames = checked.fieldNames;
+      }
+
+      // Validate metadata (host normalization + label uniqueness) BEFORE writing.
+      const beforeMeta = editableMetadata(target);
+      let nextMeta: CredentialMutationMetadata = beforeMeta;
+      let metadataChanged = false;
+      if (hasMetadataInput) {
+        if (data.allowed_hosts !== undefined) {
+          for (const rawHost of data.allowed_hosts) {
+            const normalizedOne = normalizeCredentialHosts([rawHost], "allowed");
+            if (normalizedOne === null || normalizedOne.length === 0) {
+              reply.code(400).send({ error: "invalid_allowed_host" });
+              return;
+            }
+          }
+        }
+        const applied = applyCredentialMetadataChanges(beforeMeta, {
+          ...(data.label !== undefined ? { label: data.label } : {}),
+          ...(data.allowed_hosts !== undefined
+            ? { allowed_hosts: { mode: "replace", hosts: data.allowed_hosts } }
+            : {}),
+          ...(data.login_hosts !== undefined
+            ? { login_hosts: { mode: "replace", hosts: data.login_hosts } }
+            : {}),
+          ...(data.require_vouchflow_for_2fa !== undefined
+            ? { require_vouchflow_for_2fa: data.require_vouchflow_for_2fa }
+            : {}),
+        });
+        if ("error" in applied) {
+          reply.code(400).send({ error: applied.error });
+          return;
+        }
+        nextMeta = applied;
+        metadataChanged = !sameMetadata(beforeMeta, nextMeta);
+
+        if (
+          metadataChanged &&
+          nextMeta.label !== target.label &&
+          typeof target.metadata.service === "string"
+        ) {
+          const collision = await opts.deps.credentialStore.findActiveByServiceLabel(
+            auth.account_id,
+            target.metadata.service,
+            nextMeta.label,
+          );
+          if (collision !== null && collision.id !== target.id) {
+            reply.code(409).send({ error: "credential_name_conflict" });
+            return;
+          }
+        }
+      }
+
+      if (!opts.deps.credentialEditTokens.beginCommit(editTokenPayload.tokenId)) {
+        reply.code(409).send({ error: "edit_token_consumed" });
+        return;
+      }
+
+      const now = opts.deps.now?.() ?? new Date();
+      const service = typeof target.metadata.service === "string" ? target.metadata.service : null;
+
+      // No-op commit (nothing changed): consume token and return current state.
+      if (normalizedFields === null && !metadataChanged) {
+        opts.deps.credentialEditTokens.commitSuccess(editTokenPayload.tokenId, editTokenPayload.exp);
+        return reply.code(200).send({
+          id: target.id,
+          reference: target.reference,
+          label: nextMeta.label,
+          allowed_hosts: nextMeta.allowed_hosts,
+          login_hosts: nextMeta.login_hosts,
+          field_names: target.field_names,
+          has_totp: hasTotpField(target.field_names),
+        });
+      }
+
+      // Encrypt the replacement secret envelope BEFORE touching storage so KMS
+      // errors abort cleanly without mutating the credential.
+      let secretUpdate:
+        | {
+            ciphertext: Buffer;
+            encrypted_dek: Buffer;
+            account_kek_blob: Buffer;
+            field_names: string[];
+            rotatedAt: Date;
+          }
+        | undefined;
       try {
-        const result = await opts.deps.vault.replaceFields(
-          target.reference,
-          auth.account_id,
-          fieldsFrom(parsed.data),
-        );
-        return reply.code(200).send(result);
+        if (normalizedFields !== null && normalizedFieldNames !== null) {
+          const envelope = await encryptCredentialFields(
+            opts.deps.kms,
+            target.reference,
+            auth.account_id,
+            normalizedFields,
+          );
+          secretUpdate = {
+            ...envelope,
+            field_names: normalizedFieldNames,
+            rotatedAt: now,
+          };
+        }
       } catch (err) {
+        opts.deps.credentialEditTokens.abortCommit(editTokenPayload.tokenId);
+        throw err;
+      }
+
+      const nextMetadataObject = metadataChanged
+        ? metadataAfterEdit(target.metadata, nextMeta)
+        : undefined;
+      const auditEvent: VaultAuditEventInput = {
+        account_id: auth.account_id,
+        type:
+          secretUpdate !== undefined
+            ? VAULT_AUDIT_TYPES.rotated
+            : VAULT_AUDIT_TYPES.metadataEdited,
+        payload: {
+          reference: target.reference,
+          requester: "user",
+          purpose: "credential_edit",
+          attribution: {
+            task_id: null,
+            agent_identity: null,
+            invocation_id: editTokenPayload.approvalId,
+            purpose: "credential_edit",
+          },
+          ...(service !== null ? { service } : {}),
+          label: nextMeta.label,
+          approval_id: editTokenPayload.approvalId,
+          ...(editTokenPayload.signingDeviceId !== null
+            ? { signing_device_id: editTokenPayload.signingDeviceId }
+            : {}),
+        },
+      };
+
+      // Commit fields, metadata, and the attributed Activity event atomically:
+      // Prisma uses one DB transaction; the in-memory path serializes the
+      // precondition check, Activity write, and staged credential mutations per
+      // account so failed or rejected Saves never leave partial state or orphan
+      // Activity entries.
+      let metadataWritten = false;
+      let secretWritten = false;
+      try {
+        if (opts.deps.credentialStore instanceof PrismaCredentialStore) {
+          const committed = await opts.deps.credentialStore.commitCredentialEdit({
+            reference: target.reference,
+            accountId: auth.account_id,
+            expected: {
+              label: target.label,
+              allowed_hosts: target.allowed_hosts,
+              metadata: target.metadata,
+            },
+            ...(metadataChanged && nextMetadataObject !== undefined
+              ? {
+                  metadata: {
+                    label: nextMeta.label,
+                    allowed_hosts: nextMeta.allowed_hosts,
+                    metadata: nextMetadataObject,
+                  },
+                }
+              : {}),
+            ...(secretUpdate !== undefined ? { secret: secretUpdate } : {}),
+            auditEvent,
+            now,
+          });
+          if (committed === "conflict") {
+            opts.deps.credentialEditTokens.abortCommit(editTokenPayload.tokenId);
+            reply.code(409).send({ error: "credential_name_conflict" });
+            return;
+          }
+          if (committed === "changed") {
+            opts.deps.credentialEditTokens.abortCommit(editTokenPayload.tokenId);
+            reply.code(409).send({ error: "credential_metadata_changed" });
+            return;
+          }
+          notifyVaultAuditAfterCommit(opts.deps.vaultAuditStore, auditEvent);
+        } else {
+          const committed = await withLockedActiveAuth(opts.deps, auth, async () => {
+            const current = await opts.deps.credentialStore.findActive(target.reference);
+            if (current === null) {
+              throw new CredentialNotFoundError(target.reference);
+            }
+            const metadataMatches =
+              current.label === target.label &&
+              current.allowed_hosts.length === target.allowed_hosts.length &&
+              current.allowed_hosts.every((host, index) => host === target.allowed_hosts[index]) &&
+              JSON.stringify(current.metadata) === JSON.stringify(target.metadata);
+            if (!metadataMatches) return "changed" as const;
+
+            if (
+              metadataChanged &&
+              nextMeta.label !== target.label &&
+              typeof target.metadata.service === "string"
+            ) {
+              const collision = await opts.deps.credentialStore.findActiveByServiceLabel(
+                auth.account_id,
+                target.metadata.service,
+                nextMeta.label,
+              );
+              if (collision !== null && collision.id !== target.id) {
+                return "conflict" as const;
+              }
+            }
+
+            // Record Activity only after preconditions hold under the per-account
+            // lock, then apply staged metadata and secret updates before releasing
+            // the lock so credential changes and Activity commit together.
+            await opts.deps.vaultAuditStore.record(auditEvent);
+
+            try {
+              if (metadataChanged && nextMetadataObject !== undefined) {
+                const updated = await opts.deps.credentialStore.updateMetadata(
+                  target.reference,
+                  {
+                    label: target.label,
+                    allowed_hosts: target.allowed_hosts,
+                    metadata: target.metadata,
+                  },
+                  {
+                    label: nextMeta.label,
+                    allowed_hosts: nextMeta.allowed_hosts,
+                    metadata: nextMetadataObject,
+                  },
+                );
+                if (updated !== "updated") return updated;
+                metadataWritten = true;
+              }
+
+              if (secretUpdate !== undefined) {
+                await opts.deps.credentialStore.replaceSecret(target.reference, secretUpdate);
+                secretWritten = true;
+              }
+              return "updated" as const;
+            } catch (writeErr) {
+              if (metadataWritten && nextMetadataObject !== undefined) {
+                await opts.deps.credentialStore
+                  .updateMetadata(
+                    target.reference,
+                    {
+                      label: nextMeta.label,
+                      allowed_hosts: nextMeta.allowed_hosts,
+                      metadata: nextMetadataObject,
+                    },
+                    {
+                      label: target.label,
+                      allowed_hosts: target.allowed_hosts,
+                      metadata: target.metadata,
+                    },
+                  )
+                  .catch(() => undefined);
+                metadataWritten = false;
+              }
+              throw writeErr;
+            }
+          });
+
+          if (committed === "conflict") {
+            opts.deps.credentialEditTokens.abortCommit(editTokenPayload.tokenId);
+            reply.code(409).send({ error: "credential_name_conflict" });
+            return;
+          }
+          if (committed === "changed") {
+            opts.deps.credentialEditTokens.abortCommit(editTokenPayload.tokenId);
+            reply.code(409).send({ error: "credential_metadata_changed" });
+            return;
+          }
+        }
+
+        opts.deps.credentialEditTokens.commitSuccess(editTokenPayload.tokenId, editTokenPayload.exp);
+
+        const resultFieldNames =
+          secretUpdate !== undefined ? secretUpdate.field_names : target.field_names;
+        return reply.code(200).send({
+          ...(secretUpdate !== undefined ? { rotated_at: secretUpdate.rotatedAt.toISOString() } : {}),
+          id: target.id,
+          reference: target.reference,
+          label: nextMeta.label,
+          allowed_hosts: nextMeta.allowed_hosts,
+          login_hosts: nextMeta.login_hosts,
+          field_names: resultFieldNames,
+          has_totp: hasTotpField(resultFieldNames),
+        });
+      } catch (err) {
+        if (secretWritten && secretUpdate !== undefined) {
+          // Only roll back the secret envelope if this failed Save's envelope
+          // is still the active version; a concurrent Save that already
+          // returned 200 wrote its own fresh envelope and must not be erased.
+          const current = await opts.deps.credentialStore
+            .findActive(target.reference)
+            .catch(() => null);
+          const stillCurrent =
+            current !== null &&
+            current.ciphertext.equals(secretUpdate.ciphertext) &&
+            current.encrypted_dek.equals(secretUpdate.encrypted_dek) &&
+            current.account_kek_blob.equals(secretUpdate.account_kek_blob);
+          if (stillCurrent) {
+            // Restore exact original envelope (including null rotated_at when never rotated).
+            await opts.deps.credentialStore
+              .replaceSecret(target.reference, {
+                ciphertext: target.ciphertext,
+                encrypted_dek: target.encrypted_dek,
+                account_kek_blob: target.account_kek_blob,
+                field_names: target.field_names,
+                rotatedAt: target.rotated_at as unknown as Date,
+              })
+              .catch(() => undefined);
+          }
+        }
+        if (metadataWritten && nextMetadataObject !== undefined) {
+          await opts.deps.credentialStore
+            .updateMetadata(
+              target.reference,
+              {
+                label: nextMeta.label,
+                allowed_hosts: nextMeta.allowed_hosts,
+                metadata: nextMetadataObject,
+              },
+              {
+                label: target.label,
+                allowed_hosts: target.allowed_hosts,
+                metadata: target.metadata,
+              },
+            )
+            .catch(() => undefined);
+        }
+        opts.deps.credentialEditTokens.abortCommit(editTokenPayload.tokenId);
+        if (err instanceof StaleAuthSessionError) {
+          reply.code(401).send({ error: "unauthorized" });
+          return;
+        }
         if (err instanceof CredentialNotFoundError) {
           reply.code(404).send({ error: "credential_not_found" });
           return;
@@ -399,8 +964,18 @@ export const registerVaultRoute: FastifyPluginAsync<{
         reply.code(404).send({ error: "credential_not_found" });
         return;
       }
-      await opts.deps.vault.delete(target.reference, auth.account_id);
-      return reply.code(204).send();
+      try {
+        await withLockedActiveAuth(opts.deps, auth, () =>
+          opts.deps.vault.delete(target.reference, auth.account_id),
+        );
+        return reply.code(204).send();
+      } catch (err) {
+        if (err instanceof StaleAuthSessionError) {
+          reply.code(401).send({ error: "unauthorized" });
+          return;
+        }
+        throw err;
+      }
     },
   );
 
@@ -460,15 +1035,36 @@ export const registerVaultRoute: FastifyPluginAsync<{
       });
       return;
     }
-    const purged = await opts.deps.vault.purgeAccount(auth.account_id);
-    const machine_tokens_deleted = await opts.deps.machineTokenStore.deleteByAccount(
-      auth.account_id,
-    );
-    // Revoke the acting session explicitly so the kill is immediate in any
-    // store; deleting the account row then cascade-removes all remaining
-    // web/agent sessions (FK onDelete: Cascade) in Postgres.
-    await opts.deps.sessionStore.revoke(auth.jwt_id, "account_deleted");
-    await opts.deps.accountStore.deleteAccount(auth.account_id);
+    let purged;
+    let machine_tokens_deleted;
+    try {
+      const deleted = await withLockedActiveAuth(opts.deps, auth, async () => {
+        const purgedResult = await opts.deps.vault.purgeAccount(auth.account_id);
+        const machineTokensDeleted = await opts.deps.machineTokenStore.deleteByAccount(
+          auth.account_id,
+        );
+        // Revoke active web and agent sessions explicitly so the kill is
+        // immediate in any store; deleting the account row then cascade-removes
+        // all remaining sessions (FK onDelete: Cascade) in Postgres.
+        await opts.deps.sessionStore.revoke(auth.jwt_id, "account_deleted");
+        const agentSessions = await opts.deps.agentSessionStore.listByAccount(auth.account_id);
+        for (const session of agentSessions) {
+          if (session.revoked_at === null) {
+            await opts.deps.agentSessionStore.revoke(session.id, "account_deleted");
+          }
+        }
+        await opts.deps.accountStore.deleteAccount(auth.account_id);
+        return { purged: purgedResult, machine_tokens_deleted: machineTokensDeleted };
+      });
+      purged = deleted.purged;
+      machine_tokens_deleted = deleted.machine_tokens_deleted;
+    } catch (err) {
+      if (err instanceof StaleAuthSessionError) {
+        reply.code(401).send({ error: "unauthorized" });
+        return;
+      }
+      throw err;
+    }
     clearSessionCookie(reply);
     return reply.code(200).send({ ...purged, machine_tokens_deleted, account_deleted: true });
   });
@@ -518,9 +1114,15 @@ export const registerVaultRoute: FastifyPluginAsync<{
         return;
       }
       try {
-        await opts.deps.vault.restore(target.reference, auth.account_id);
+        await withLockedActiveAuth(opts.deps, auth, () =>
+          opts.deps.vault.restore(target.reference, auth.account_id),
+        );
         return reply.code(200).send({ id: target.id, restored: true });
       } catch (err) {
+        if (err instanceof StaleAuthSessionError) {
+          reply.code(401).send({ error: "unauthorized" });
+          return;
+        }
         if (err instanceof RestoreConflictError) {
           reply.code(409).send({ error: "restore_conflict", message: err.message });
           return;
@@ -558,14 +1160,20 @@ export const registerVaultRoute: FastifyPluginAsync<{
         return;
       }
       try {
-        const result = await opts.deps.vault.addField(
-          target.reference,
-          auth.account_id,
-          parsed.data.name,
-          parsed.data.value,
+        const result = await withLockedActiveAuth(opts.deps, auth, () =>
+          opts.deps.vault.addField(
+            target.reference,
+            auth.account_id,
+            parsed.data.name,
+            parsed.data.value,
+          ),
         );
         return reply.code(200).send(result);
       } catch (err) {
+        if (err instanceof StaleAuthSessionError) {
+          reply.code(401).send({ error: "unauthorized" });
+          return;
+        }
         if (err instanceof FieldExistsError) {
           reply.code(409).send({ error: "field_exists", field: err.field });
           return;
@@ -663,33 +1271,35 @@ export const registerVaultRoute: FastifyPluginAsync<{
       }
 
       try {
-        const result = await opts.deps.vault.setField(
-          target.reference,
-          auth.account_id,
-          "totp_secret",
-          validated.normalized,
-          {
-            createOnly: true,
-            requester: "agent",
-            assertRecord: (liveRecord) => {
-              if (!isUsernamePasswordCredential(liveRecord)) {
-                throw new EnrollPolicyError(400, { error: "unsupported_credential_type" });
-              }
-              if (currentHost !== null) {
-                const loginHosts = metadataStringArray(liveRecord.metadata.login_hosts);
-                if (!loginHosts.some((pattern) => loginHostMatches(pattern, currentHost!))) {
-                  throw new EnrollPolicyError(403, {
-                    error: "login_host_not_allowed",
-                    host: currentHost,
-                  });
+        const result = await withLockedActiveAuth(opts.deps, auth, () =>
+          opts.deps.vault.setField(
+            target.reference,
+            auth.account_id,
+            "totp_secret",
+            validated.normalized,
+            {
+              createOnly: true,
+              requester: "agent",
+              assertRecord: (liveRecord) => {
+                if (!isUsernamePasswordCredential(liveRecord)) {
+                  throw new EnrollPolicyError(400, { error: "unsupported_credential_type" });
                 }
-              }
+                if (currentHost !== null) {
+                  const loginHosts = metadataStringArray(liveRecord.metadata.login_hosts);
+                  if (!loginHosts.some((pattern) => loginHostMatches(pattern, currentHost!))) {
+                    throw new EnrollPolicyError(403, {
+                      error: "login_host_not_allowed",
+                      host: currentHost,
+                    });
+                  }
+                }
+              },
+              updateMetadata: (currentMetadata) => {
+                if (currentMetadata.require_vouchflow_for_2fa !== true) return undefined;
+                return { ...currentMetadata, require_vouchflow_for_2fa: false };
+              },
             },
-            updateMetadata: (currentMetadata) => {
-              if (currentMetadata.require_vouchflow_for_2fa !== true) return undefined;
-              return { ...currentMetadata, require_vouchflow_for_2fa: false };
-            },
-          },
+          ),
         );
         const service =
           typeof result.metadata.service === "string" ? result.metadata.service : null;
@@ -703,6 +1313,10 @@ export const registerVaultRoute: FastifyPluginAsync<{
           require_vouchflow_for_2fa: false,
         });
       } catch (err) {
+        if (err instanceof StaleAuthSessionError) {
+          reply.code(401).send({ error: "unauthorized" });
+          return;
+        }
         if (err instanceof EnrollPolicyError) {
           reply.code(err.statusCode).send(err.body);
           return;
@@ -759,17 +1373,19 @@ export const registerVaultRoute: FastifyPluginAsync<{
         // Commit the TOTP secret in one compare-and-swap write so a concurrent
         // password rotation is preserved. Normalize any legacy Vouchflow 2FA
         // flag to false.
-        const result = await opts.deps.vault.setField(
-          target.reference,
-          auth.account_id,
-          "totp_secret",
-          validated.normalized,
-          {
-            updateMetadata: (currentMetadata) => {
-              if (currentMetadata.require_vouchflow_for_2fa !== true) return undefined;
-              return { ...currentMetadata, require_vouchflow_for_2fa: false };
+        const result = await withLockedActiveAuth(opts.deps, auth, () =>
+          opts.deps.vault.setField(
+            target.reference,
+            auth.account_id,
+            "totp_secret",
+            validated.normalized,
+            {
+              updateMetadata: (currentMetadata) => {
+                if (currentMetadata.require_vouchflow_for_2fa !== true) return undefined;
+                return { ...currentMetadata, require_vouchflow_for_2fa: false };
+              },
             },
-          },
+          ),
         );
         return reply.code(200).send({
           field_names: result.field_names,
@@ -778,6 +1394,10 @@ export const registerVaultRoute: FastifyPluginAsync<{
           require_vouchflow_for_2fa: false,
         });
       } catch (err) {
+        if (err instanceof StaleAuthSessionError) {
+          reply.code(401).send({ error: "unauthorized" });
+          return;
+        }
         if (err instanceof CredentialNotFoundError) {
           reply.code(404).send({ error: "credential_not_found" });
           return;
@@ -811,10 +1431,8 @@ export const registerVaultRoute: FastifyPluginAsync<{
         return;
       }
       try {
-        const result = await opts.deps.vault.removeFields(
-          target.reference,
-          auth.account_id,
-          TOTP_FIELD_NAMES,
+        const result = await withLockedActiveAuth(opts.deps, auth, () =>
+          opts.deps.vault.removeFields(target.reference, auth.account_id, TOTP_FIELD_NAMES),
         );
         return reply.code(200).send({
           field_names: result.field_names,
@@ -822,6 +1440,10 @@ export const registerVaultRoute: FastifyPluginAsync<{
           has_totp: hasTotpField(result.field_names),
         });
       } catch (err) {
+        if (err instanceof StaleAuthSessionError) {
+          reply.code(401).send({ error: "unauthorized" });
+          return;
+        }
         if (err instanceof CredentialNotFoundError) {
           reply.code(404).send({ error: "credential_not_found" });
           return;
@@ -885,27 +1507,33 @@ async function storeCreate(
   }
   let entry;
   try {
-    entry = await opts.deps.vault.store({
-      account_id: accountId,
-      subscription_id: ulid(),
-      service: data.service,
-      ...(data.write_id !== undefined ? { write_id: data.write_id } : {}),
-      ...(data.label !== undefined ? { label: data.label } : {}),
-      fields: normalizedFields,
-      ...(data.type !== undefined ? { type: data.type } : {}),
-      ...(data.env_var_suggestion !== undefined
-        ? { env_var_suggestion: data.env_var_suggestion }
-        : {}),
-      ...(data.observed_hosts !== undefined ? { observed_hosts: data.observed_hosts } : {}),
-      metadata: {
-        source,
-        ...(data.auth_shape !== undefined ? { auth_shape: data.auth_shape } : {}),
-        ...(authStrategy !== undefined ? { auth_strategy: authStrategy } : {}),
-        ...(data.signin_url !== undefined ? { signin_url: data.signin_url } : {}),
-        ...(loginHosts !== undefined ? { login_hosts: loginHosts } : {}),
-      },
-    });
+    entry = await withLockedActiveAuth(opts.deps, req.auth!, () =>
+      opts.deps.vault.store({
+        account_id: accountId,
+        subscription_id: ulid(),
+        service: data.service,
+        ...(data.write_id !== undefined ? { write_id: data.write_id } : {}),
+        ...(data.label !== undefined ? { label: data.label } : {}),
+        fields: normalizedFields,
+        ...(data.type !== undefined ? { type: data.type } : {}),
+        ...(data.env_var_suggestion !== undefined
+          ? { env_var_suggestion: data.env_var_suggestion }
+          : {}),
+        ...(data.observed_hosts !== undefined ? { observed_hosts: data.observed_hosts } : {}),
+        metadata: {
+          source,
+          ...(data.auth_shape !== undefined ? { auth_shape: data.auth_shape } : {}),
+          ...(authStrategy !== undefined ? { auth_strategy: authStrategy } : {}),
+          ...(data.signin_url !== undefined ? { signin_url: data.signin_url } : {}),
+          ...(loginHosts !== undefined ? { login_hosts: loginHosts } : {}),
+        },
+      }),
+    );
   } catch (err) {
+    if (err instanceof StaleAuthSessionError) {
+      reply.code(401).send({ error: "unauthorized" });
+      return;
+    }
     if (err instanceof CredentialAlreadyExistsError) {
       reply.code(409).send({
         error: "credential_already_exists",

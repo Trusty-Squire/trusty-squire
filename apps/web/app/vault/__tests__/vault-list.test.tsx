@@ -625,6 +625,10 @@ describe("vault console v4 — Payment Cards, Credentials & Approvals", () => {
     const user = userEvent.setup();
     await user.click(screen.getByRole("button", { name: "Actions for OpenAI" }));
     await user.click(screen.getByRole("menuitem", { name: "Delete" }));
+    // DeleteModal preserves the default shared modal classes (ledger styling is scoped strictly to Edit).
+    const deleteDialog = screen.getByRole("dialog", { name: "Delete OpenAI?" });
+    expect(deleteDialog.className).toBe("modal");
+    expect(deleteDialog.parentElement?.className).toBe("modal-backdrop");
     await user.click(screen.getByRole("button", { name: "Delete credential" }));
 
     await waitFor(() =>
@@ -670,6 +674,10 @@ describe("vault console v4 — Payment Cards, Credentials & Approvals", () => {
     const user = userEvent.setup();
     await user.click(screen.getByRole("button", { name: "Actions for OpenAI" }));
     await user.click(screen.getByRole("menuitem", { name: "Delete" }));
+    // DeleteModal preserves the default shared modal classes (ledger styling is scoped strictly to Edit).
+    const deleteDialog = screen.getByRole("dialog", { name: "Delete OpenAI?" });
+    expect(deleteDialog.className).toBe("modal");
+    expect(deleteDialog.parentElement?.className).toBe("modal-backdrop");
     await user.click(screen.getByRole("button", { name: "Delete credential" }));
 
     await waitFor(() => expect(screen.getByRole("alert").textContent).toContain("cancelled"));
@@ -850,65 +858,334 @@ describe("vault console v4 — Payment Cards, Credentials & Approvals", () => {
     expect(api.apiPost).not.toHaveBeenCalled();
   });
 
-  it("signs credential metadata edits via mutation-approvals without calling /reveal", async () => {
+  it("opens unified Edit after ONE Face ID ceremony, displays plain-text fields + auto-spawning row, and commits fields + metadata in one PATCH with zero second challenge", async () => {
+    const luluCred = {
+      ...SAMPLE_CRED,
+      id: "cred_lulu",
+      reference: "vault://acct/sub/cred_lulu",
+      service: "lulu.com",
+      label: "default",
+      field_names: ["username", "password"],
+      allowed_hosts: ["lulu.com"],
+      auth_strategy: "username_password",
+      login_hosts: ["lulu.com"],
+      favicon_domain: "lulu.com",
+    };
     api.apiGet.mockImplementation((path: string) => {
       if (path === "/v1/status") return Promise.resolve({ billing_enabled: false });
-      if (path === "/v1/auth/whoami") return Promise.resolve({ signed_in: true, email: "u@e.test", display_name: "U", identities: ["google"] });
-      if (path === "/v1/vault/credentials") return Promise.resolve({ credentials: [SAMPLE_CRED] });
+      if (path === "/v1/auth/whoami") {
+        return Promise.resolve({
+          signed_in: true,
+          email: "u@e.test",
+          display_name: "U",
+          identities: ["google"],
+        });
+      }
+      if (path === "/v1/vault/credentials") return Promise.resolve({ credentials: [luluCred] });
       if (path === "/v1/vault/e2e") return Promise.resolve([]);
-      if (path.startsWith("/v1/vault/payments/audit")) return Promise.resolve({ events: [] });
-      if (path.startsWith("/v1/vault/audit")) return Promise.resolve({ events: [] });
-      if (path === "/v1/vault/mutation-approvals/approval_a/ceremony") {
-        return Promise.resolve({ payload: { operation: "edit" } });
+      if (path.startsWith("/v1/vault/audit")) return Promise.resolve({ events: [], next_before: null });
+      if (path === "/v1/vault/fetch-approvals/fa_edit_1/ceremony") {
+        return Promise.resolve({ payload: { purpose: "credential.reveal" }, payload_sha256: "abc" });
+      }
+      if (path === "/v1/vault/fetch-approvals/fa_edit_1") {
+        return Promise.resolve({
+          status: "consumed",
+          fields: { username: "ops@whitejade.xyz", password: "old-secret-value" },
+          edit_token: "cet1.sealed_edit_token_lulu",
+        });
       }
       return Promise.reject(new Error(`unexpected GET ${path}`));
     });
     api.apiPost.mockImplementation((path: string) => {
-      if (path === "/v1/vault/mutation-approvals") return Promise.resolve({ approval_id: "approval_a" });
-      if (path === "/v1/vault/mutation-approvals/approval_a/approve") return Promise.resolve({ status: "approved" });
+      if (path === "/v1/vault/fetch-approvals") return Promise.resolve({ approval_id: "fa_edit_1" });
+      if (path === "/v1/vault/fetch-approvals/fa_edit_1/approve") {
+        return Promise.resolve({ status: "approved" });
+      }
       return Promise.reject(new Error(`unexpected POST ${path}`));
     });
+    api.apiPatch.mockResolvedValue({
+      rotated_at: "2026-07-02T00:00:00.000Z",
+      id: "cred_lulu",
+      label: "prod",
+      allowed_hosts: ["lulu.com", "api.lulu.com"],
+      field_names: ["username", "client_key"],
+    });
+
+    render(<VaultPage />);
+    const trigger = await screen.findByRole("button", { name: "Actions for lulu.com" });
+
+    const user = userEvent.setup();
+    await user.click(trigger);
+    await user.click(screen.getByRole("menuitem", { name: "Edit" }));
+
+    const dialog = await screen.findByRole("dialog", { name: "Edit lulu.com" });
+    expect(mandate.signPayload).toHaveBeenCalledTimes(1);
+    const labelledBy = dialog.getAttribute("aria-labelledby");
+    expect(labelledBy).toBeTruthy();
+    expect(document.getElementById(labelledBy!)?.textContent).toBe("Edit lulu.com");
+    // Initial focus starts on Label inside the modal, and Shift+Tab wraps to the last focusable control (Save).
+    const initialLabelInput = within(dialog).getByLabelText("Label");
+    expect(document.activeElement).toBe(initialLabelInput);
+    fireEvent.keyDown(window, { key: "Tab", shiftKey: true });
+    expect(document.activeElement).toBe(within(dialog).getByRole("button", { name: "Save" }));
+    fireEvent.keyDown(window, { key: "Tab" });
+    expect(document.activeElement).toBe(initialLabelInput);
+    // Plain-text fields shown immediately with no subtitle, badges, or mask toggle.
+    expect(within(dialog).queryByText(/Mask values/i)).toBeNull();
+    expect(within(dialog).queryByText(/Hides in/i)).toBeNull();
+
+    const usernameVal = within(dialog).getByLabelText("username value") as HTMLInputElement;
+    const passwordVal = within(dialog).getByLabelText("password value") as HTMLInputElement;
+    expect(usernameVal.type).toBe("text");
+    expect(usernameVal.value).toBe("ops@whitejade.xyz");
+    expect(passwordVal.type).toBe("text");
+    expect(passwordVal.value).toBe("old-secret-value");
+
+    // Typing into the trailing empty row spawns a fresh trailing empty row while keeping focus.
+    const newNameInput = within(dialog).getByLabelText("New field name") as HTMLInputElement;
+    await user.click(newNameInput);
+    await user.type(newNameInput, "client_key");
+    expect(document.activeElement).toBe(newNameInput);
+    expect(within(dialog).getByLabelText("New field name")).not.toBe(newNameInput);
+
+    const clientKeyValue = within(dialog).getByLabelText("client_key value");
+    await user.type(clientKeyValue, "lulu_live_9a4f8c21");
+
+    // Remove the old password field.
+    await user.click(within(dialog).getByRole("button", { name: "Remove password field" }));
+    expect(within(dialog).queryByLabelText("password value")).toBeNull();
+
+    // Update Label and Sign-in hosts.
+    const labelInput = within(dialog).getByLabelText("Label");
+    await user.clear(labelInput);
+    await user.type(labelInput, "prod");
+
+    const hostsInput = within(dialog).getByLabelText("Sign-in hosts");
+    await user.clear(hostsInput);
+    await user.type(hostsInput, "lulu.com{Enter}api.lulu.com");
+
+    // Save commits fields + metadata in ONE PATCH with ZERO second Face ID ceremony.
+    await user.click(within(dialog).getByRole("button", { name: "Save" }));
+    await waitFor(() =>
+      expect(api.apiPatch).toHaveBeenCalledWith("/v1/vault/credentials/cred_lulu", {
+        edit_token: "cet1.sealed_edit_token_lulu",
+        fields: {
+          username: "ops@whitejade.xyz",
+          client_key: "lulu_live_9a4f8c21",
+        },
+        label: "prod",
+        login_hosts: ["lulu.com", "api.lulu.com"],
+      }),
+    );
+    expect(mandate.signPayload).toHaveBeenCalledTimes(1);
+    expect(api.apiPost).not.toHaveBeenCalledWith("/v1/vault/mutation-approvals", expect.anything());
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(document.activeElement).toBe(trigger);
+  });
+
+  it("validates duplicates, half-filled rows, and 0 fields inline, retries server 400/409 without re-auth, and locks Escape/backdrop while saving", async () => {
+    api.apiGet.mockImplementation((path: string) => {
+      if (path === "/v1/status") return Promise.resolve({ billing_enabled: false });
+      if (path === "/v1/auth/whoami") {
+        return Promise.resolve({
+          signed_in: true,
+          email: "u@e.test",
+          display_name: "U",
+          identities: ["google"],
+        });
+      }
+      if (path === "/v1/vault/credentials") return Promise.resolve({ credentials: [SAMPLE_CRED] });
+      if (path === "/v1/vault/e2e") return Promise.resolve([]);
+      if (path.startsWith("/v1/vault/audit")) return Promise.resolve({ events: [], next_before: null });
+      if (path === "/v1/vault/fetch-approvals/fa_val/ceremony") {
+        return Promise.resolve({ payload: { purpose: "credential.reveal" }, payload_sha256: "abc" });
+      }
+      if (path === "/v1/vault/fetch-approvals/fa_val") {
+        return Promise.resolve({
+          status: "consumed",
+          fields: { value: "sk_initial" },
+          edit_token: "cet1.retry_token",
+        });
+      }
+      return Promise.reject(new Error(`unexpected GET ${path}`));
+    });
+    api.apiPost.mockImplementation((path: string) => {
+      if (path === "/v1/vault/fetch-approvals") return Promise.resolve({ approval_id: "fa_val" });
+      if (path === "/v1/vault/fetch-approvals/fa_val/approve") {
+        return Promise.resolve({ status: "approved" });
+      }
+      return Promise.reject(new Error(`unexpected POST ${path}`));
+    });
+
+    let resolveSecondPatch!: (v: unknown) => void;
+    api.apiPatch
+      .mockRejectedValueOnce(new api.ApiError("credential_name_conflict", 409))
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveSecondPatch = resolve;
+          }),
+      );
+
     render(<VaultPage />);
     await waitFor(() => expect(screen.getByText("OpenAI")).toBeTruthy());
 
     const user = userEvent.setup();
     await user.click(screen.getByRole("button", { name: "Actions for OpenAI" }));
     await user.click(screen.getByRole("menuitem", { name: "Edit" }));
-    const label = screen.getByLabelText("Label");
-    await user.clear(label);
-    await user.type(label, "prod");
-    await user.click(screen.getByRole("button", { name: "Save changes" }));
 
+    const dialog = await screen.findByRole("dialog", { name: "Edit OpenAI" });
+    const saveBtn = () => within(dialog).getByRole("button", { name: /^Save|Saving…$/ }) as HTMLButtonElement;
+
+    // 1. Duplicate field name triggers inline crimson alert and disables Save.
+    const dupName = within(dialog).getByLabelText("New field name");
+    await user.type(dupName, "value");
+    const dupVal = within(dialog).getAllByLabelText("value value")[1]!;
+    await user.type(dupVal, "sk_dup");
+    expect(within(dialog).getByRole("alert").textContent).toContain('Duplicate field "value".');
+    expect(saveBtn().disabled).toBe(true);
+    expect(dupName.getAttribute("aria-invalid")).toBe("true");
+
+    // 2. Removing both fields (0 fields) triggers inline error and disables Save.
+    const removeButtons = within(dialog).getAllByRole("button", { name: /^Remove / });
+    await user.click(removeButtons[1]!);
+    await user.click(within(dialog).getByRole("button", { name: "Remove value field" }));
+    expect(within(dialog).getByRole("alert").textContent).toContain("Add at least one field.");
+    expect(saveBtn().disabled).toBe(true);
+
+    // 3. Name-first incomplete row disables Save IMMEDIATELY (even before blur), then alerts on blur.
+    const freshName = within(dialog).getByLabelText("New field name");
+    await user.type(freshName, "api_key");
+    expect(saveBtn().disabled).toBe(true);
+    const labelInput = within(dialog).getByLabelText("Label");
+    await user.click(labelInput);
+    expect(within(dialog).getByRole("alert").textContent).toContain('Enter a value for "api_key".');
+    expect(saveBtn().disabled).toBe(true);
+
+    // Fill the value -> validation clears and Save re-enables.
+    await user.type(within(dialog).getByLabelText("api_key value"), "sk_updated");
+    expect(within(dialog).queryByRole("alert")).toBeNull();
+    expect(saveBtn().disabled).toBe(false);
+
+    // 3b. Value-first incomplete row also disables Save IMMEDIATELY before blur, then alerts on blur.
+    const valueFirst = within(dialog).getByLabelText("New field value");
+    await user.type(valueFirst, "orphan_secret");
+    expect(saveBtn().disabled).toBe(true);
+    await user.click(labelInput);
+    expect(within(dialog).getByRole("alert").textContent).toContain("Enter a field name for every value.");
+    expect(saveBtn().disabled).toBe(true);
+
+    // 3c. Forbidden field name "__proto__" is rejected inline before Save.
+    const orphanName = within(dialog).getByLabelText("Field 2 name");
+    await user.type(orphanName, "__proto__");
+    expect(within(dialog).getByRole("alert").textContent).toContain('Field name "__proto__" is not allowed.');
+    expect(saveBtn().disabled).toBe(true);
+
+    // Remove the invalid 2nd row -> clean single valid field remains.
+    await user.click(within(dialog).getByRole("button", { name: "Remove __proto__ field" }));
+    expect(within(dialog).queryByRole("alert")).toBeNull();
+    expect(saveBtn().disabled).toBe(false);
+
+    // 4. Server 409 conflict keeps modal open and lets user fix label & retry with same edit_token (0 re-prompts).
+    await user.clear(labelInput);
+    await user.type(labelInput, "staging");
+    await user.click(saveBtn());
     await waitFor(() =>
-      expect(api.apiPost).toHaveBeenCalledWith("/v1/vault/mutation-approvals", {
-        operation: "edit",
-        reference: SAMPLE_CRED.reference,
-        changes: { label: "prod" },
-      }),
+      expect(within(dialog).getByRole("alert").textContent).toContain("already uses that label"),
     );
-    expect(api.apiPost).not.toHaveBeenCalledWith(expect.stringContaining("/reveal"));
+    expect(mandate.signPayload).toHaveBeenCalledTimes(1);
+
+    // Fix label and save again -> enters Saving… lock state.
+    await user.clear(labelInput);
+    await user.type(labelInput, "prod");
+    await user.click(saveBtn());
+    await waitFor(() => expect(saveBtn().textContent).toBe("Saving…"));
+    expect(saveBtn().disabled).toBe(true);
+    expect((within(dialog).getByRole("button", { name: "Cancel" }) as HTMLButtonElement).disabled).toBe(true);
+
+    // Pressing Escape or clicking backdrop while Saving… MUST NOT close the modal.
+    await user.keyboard("{Escape}");
+    fireEvent.click(dialog.parentElement!);
+    expect(screen.getByRole("dialog", { name: "Edit OpenAI" })).toBeTruthy();
+
+    resolveSecondPatch({ rotated_at: "2026-07-02T00:00:00.000Z" });
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(api.apiPatch).toHaveBeenLastCalledWith("/v1/vault/credentials/cred_a", {
+      edit_token: "cet1.retry_token",
+      fields: { api_key: "sk_updated" },
+      label: "prod",
+    });
+    expect(mandate.signPayload).toHaveBeenCalledTimes(1);
   });
 
-  it("rotates a secret via PATCH without ever calling /reveal", async () => {
-    mockLists([], [SAMPLE_CRED]);
-    api.apiPatch.mockResolvedValue({ rotated_at: "2026-07-02T00:00:00.000Z" });
+  it("preserves untouched existing field names with surrounding whitespace on a label-only Save", async () => {
+    const paddedCred = {
+      ...SAMPLE_CRED,
+      id: "cred_padded",
+      reference: "vault://acct/sub/cred_padded",
+      service: "LegacySvc",
+      label: "default",
+      field_names: [" padded_key "],
+    };
+    api.apiGet.mockImplementation((path: string) => {
+      if (path === "/v1/status") return Promise.resolve({ billing_enabled: false });
+      if (path === "/v1/auth/whoami") {
+        return Promise.resolve({
+          signed_in: true,
+          email: "u@e.test",
+          display_name: "U",
+          identities: ["google"],
+        });
+      }
+      if (path === "/v1/vault/credentials") return Promise.resolve({ credentials: [paddedCred] });
+      if (path === "/v1/vault/e2e") return Promise.resolve([]);
+      if (path.startsWith("/v1/vault/audit")) return Promise.resolve({ events: [], next_before: null });
+      if (path === "/v1/vault/fetch-approvals/fa_pad/ceremony") {
+        return Promise.resolve({ payload: { purpose: "credential.reveal" }, payload_sha256: "abc" });
+      }
+      if (path === "/v1/vault/fetch-approvals/fa_pad") {
+        return Promise.resolve({
+          status: "consumed",
+          fields: { " padded_key ": "sk_keep_verbatim" },
+          edit_token: "cet1.pad_token",
+        });
+      }
+      return Promise.reject(new Error(`unexpected GET ${path}`));
+    });
+    api.apiPost.mockImplementation((path: string) => {
+      if (path === "/v1/vault/fetch-approvals") return Promise.resolve({ approval_id: "fa_pad" });
+      if (path === "/v1/vault/fetch-approvals/fa_pad/approve") {
+        return Promise.resolve({ status: "approved" });
+      }
+      return Promise.reject(new Error(`unexpected POST ${path}`));
+    });
+    api.apiPatch.mockResolvedValue({
+      id: "cred_padded",
+      label: "prod",
+      allowed_hosts: ["api.openai.com"],
+      login_hosts: [],
+      field_names: [" padded_key "],
+    });
+
     render(<VaultPage />);
-    await waitFor(() => expect(screen.getByText("OpenAI")).toBeTruthy());
-
+    const trigger = await screen.findByRole("button", { name: "Actions for LegacySvc" });
     const user = userEvent.setup();
-    await user.click(screen.getByRole("button", { name: "Actions for OpenAI" }));
-    await user.click(screen.getByRole("menuitem", { name: "Rotate" }));
+    await user.click(trigger);
+    await user.click(screen.getByRole("menuitem", { name: "Edit" }));
 
-    const secretInput = screen.getByLabelText("Secret");
-    await user.type(secretInput, "sk_rotated_999");
-    await user.click(screen.getByRole("button", { name: "Replace secret" }));
+    const dialog = await screen.findByRole("dialog", { name: "Edit LegacySvc" });
+    const labelInput = within(dialog).getByLabelText("Label");
+    await user.clear(labelInput);
+    await user.type(labelInput, "prod");
+    await user.click(within(dialog).getByRole("button", { name: "Save" }));
 
     await waitFor(() =>
-      expect(api.apiPatch).toHaveBeenCalledWith("/v1/vault/credentials/cred_a", {
-        fields: { value: "sk_rotated_999" },
+      expect(api.apiPatch).toHaveBeenCalledWith("/v1/vault/credentials/cred_padded", {
+        edit_token: "cet1.pad_token",
+        label: "prod",
       }),
     );
-    expect(api.apiPost).not.toHaveBeenCalled();
+    expect(mandate.signPayload).toHaveBeenCalledTimes(1);
   });
 
   it.each(["/vault", "/agents", "/billing"])("renders %s with the daylight console and account links", async (path) => {
@@ -933,7 +1210,7 @@ describe("vault console v4 — Payment Cards, Credentials & Approvals", () => {
     expect(within(footer).getByRole("link", { name: "Services" })).toBeTruthy();
   });
 
-  it("keeps a removed browser unclaimed when saving a credential metadata edit from /vault", async () => {
+  it("keeps a removed browser unclaimed and does not open Edit when Face ID is unenrolled or cancelled", async () => {
     mockLists([], [SAMPLE_CRED]);
     const removedTokens = new Set(["removed_browser"]);
     const claimedTokens = new Set(["other_device"]);
@@ -952,14 +1229,11 @@ describe("vault console v4 — Payment Cards, Credentials & Approvals", () => {
     await user.click(screen.getByRole("button", { name: "Actions for OpenAI" }));
     await user.click(screen.getByRole("menuitem", { name: "Edit" }));
 
-    const labelInput = screen.getByLabelText("Label");
-    await user.clear(labelInput);
-    await user.type(labelInput, "prod-renamed");
-    await user.click(screen.getByRole("button", { name: "Save changes" }));
-
-    expect(
-      await screen.findByText(/enroll this device in settings before editing/i),
-    ).toBeTruthy();
+    await waitFor(() => expect(screen.getByRole("alert")).toBeTruthy());
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(screen.getByRole("link", { name: "Enroll this device" }).getAttribute("href")).toBe(
+      "/vault/settings#biometric-approval",
+    );
     expect(mandate.registerEnrolledDevice).toHaveBeenCalledWith({ auto: true });
     expect(claimedTokens.has("removed_browser")).toBe(false);
     expect(api.apiPost).not.toHaveBeenCalled();
@@ -1097,27 +1371,14 @@ describe("vault console v4 — Payment Cards, Credentials & Approvals", () => {
       "Show",
       "Copy",
       "Edit",
-      "Rotate",
-      "Verify",
       "Delete",
     ]);
     // Every menu item uses the exact same monochrome class (no danger/color override).
     const classNames = new Set(menuItems.map((el) => el.className));
     expect(classNames.size).toBe(1);
 
-    // Verify runs health check on that sub-row credential.
-    await user.click(within(menu).getByRole("menuitem", { name: "Verify" }));
-    await waitFor(() =>
-      expect(api.apiPost).toHaveBeenCalledWith("/v1/vault/credentials/cred_exa_2/health"),
-    );
-
     // Deleting down from 2 keys to 1 reactively collapses the group to a single row.
-    await user.click(
-      screen.getByRole("button", {
-        name: "Actions for exa (trusty-squire-rc14-selector-2026-09-11)",
-      }),
-    );
-    await user.click(screen.getByRole("menuitem", { name: "Delete" }));
+    await user.click(within(menu).getByRole("menuitem", { name: "Delete" }));
     await user.click(screen.getByRole("button", { name: "Delete credential" }));
 
     await waitFor(() => expect(screen.queryByText("2 keys")).toBeNull());
@@ -1303,5 +1564,121 @@ describe("vault console v4 — Payment Cards, Credentials & Approvals", () => {
     await user.click(screen.getByRole("button", { name: new RegExp(`^${longName}`) }));
     expect(screen.getByText("Service")).toBeTruthy();
     expect(screen.getAllByText(longName)).toHaveLength(2);
+  });
+
+  it("keeps single and grouped login menus strictly to Show, Copy, Edit, and Delete while keeping 2FA management accessible", async () => {
+    const singleLogin = {
+      ...SAMPLE_CRED,
+      id: "cred_login_single",
+      reference: "vault://acct_1/sub_1/lulu",
+      service: "lulu.com",
+      label: "default",
+      field_names: ["username", "password"],
+      type: "username_password",
+      auth_strategy: "username_password",
+      allowed_hosts: [],
+      login_hosts: ["lulu.com"],
+      has_totp: false,
+      require_vouchflow_for_2fa: false,
+      favicon_domain: "lulu.com",
+    };
+    const groupedLoginNo2fa = {
+      ...singleLogin,
+      id: "cred_gh_personal",
+      reference: "vault://acct_1/sub_1/gh_personal",
+      service: "github.com",
+      label: "personal",
+      login_hosts: ["github.com"],
+      favicon_domain: "github.com",
+    };
+    const groupedLoginWith2fa = {
+      ...groupedLoginNo2fa,
+      id: "cred_gh_work",
+      reference: "vault://acct_1/sub_1/gh_work",
+      label: "work",
+      field_names: ["username", "password", "totp_secret"],
+      has_totp: true,
+      require_vouchflow_for_2fa: true,
+    };
+
+    mockLists([], [singleLogin, groupedLoginNo2fa, groupedLoginWith2fa]);
+    render(<VaultPage />);
+
+    const user = userEvent.setup();
+    const singleActionsBtn = await screen.findByRole("button", { name: "Actions for lulu.com" });
+
+    // 1. Single login overflow menu has strictly 4 verbs (no Add 2FA / Manage 2FA menuitem).
+    await user.click(singleActionsBtn);
+    expect(
+      within(screen.getByRole("menu"))
+        .getAllByRole("menuitem")
+        .map((el) => el.textContent?.trim()),
+    ).toEqual(["Show", "Copy", "Edit", "Delete"]);
+    await user.keyboard("{Escape}");
+
+    // Expanding the single login row shows no extra Add 2FA / Manage 2FA buttons.
+    await user.click(screen.getByRole("button", { name: /^lulu\.com/i }));
+    expect(screen.queryByRole("button", { name: /Add 2FA|Manage 2FA/i })).toBeNull();
+
+    // 2. Grouped login rows (both without 2FA and with 2FA enabled) keep strictly 4 verbs in their menus
+    //    and no extra 2FA buttons on the sub-rows.
+    await user.click(screen.getByRole("button", { name: /^github\.com.*2 keys/i }));
+    expect(screen.queryByRole("button", { name: /Add 2FA|Manage 2FA/i })).toBeNull();
+
+    await user.click(screen.getByRole("button", { name: "Actions for github.com (personal)" }));
+    expect(
+      within(screen.getByRole("menu"))
+        .getAllByRole("menuitem")
+        .map((el) => el.textContent?.trim()),
+    ).toEqual(["Show", "Copy", "Edit", "Delete"]);
+    await user.keyboard("{Escape}");
+
+    await user.click(screen.getByRole("button", { name: "Actions for github.com (work)" }));
+    expect(
+      within(screen.getByRole("menu"))
+        .getAllByRole("menuitem")
+        .map((el) => el.textContent?.trim()),
+    ).toEqual(["Show", "Copy", "Edit", "Delete"]);
+
+    // 3. Clicking Edit on the 2FA-enabled grouped login folds 2FA directly into EditCredentialModal.
+    const baseGet = api.apiGet.getMockImplementation();
+    api.apiGet.mockImplementation((path: string) => {
+      if (path === "/v1/vault/fetch-approvals/fa_gh_work/ceremony") {
+        return Promise.resolve({ payload: { purpose: "credential.reveal" }, payload_sha256: "abc" });
+      }
+      if (path === "/v1/vault/fetch-approvals/fa_gh_work") {
+        return Promise.resolve({
+          status: "consumed",
+          fields: {
+            username: "work@example.com",
+            password: "pw-work",
+            totp_secret: "JBSWY3DPEHPK3PXP",
+          },
+          edit_token: "tok_gh_work",
+        });
+      }
+      return baseGet ? baseGet(path) : Promise.reject(new Error(`unexpected GET ${path}`));
+    });
+    api.apiPost.mockImplementation((path: string) => {
+      if (path === "/v1/vault/fetch-approvals") return Promise.resolve({ approval_id: "fa_gh_work" });
+      if (path === "/v1/vault/fetch-approvals/fa_gh_work/approve") {
+        return Promise.resolve({ status: "approved" });
+      }
+      return Promise.reject(new Error(`unexpected POST ${path}`));
+    });
+    await user.click(screen.getByRole("menuitem", { name: "Edit" }));
+    const dialog = await screen.findByRole("dialog", { name: "Edit github.com" });
+    const totpInput = within(dialog).getByLabelText("Authenticator key (2FA)") as HTMLInputElement;
+    expect(totpInput.value).toBe("JBSWY3DPEHPK3PXP");
+
+    // Typing totp_secret into the generic Fields list is flagged cleanly so keys never collide.
+    await user.type(within(dialog).getByLabelText("New field name"), "totp_secret");
+    await user.type(within(dialog).getByLabelText("totp_secret value"), "JBSWY3DPEHPK3PXP");
+    expect(within(dialog).getByRole("alert").textContent).toContain(
+      "Use the Authenticator key (2FA) field below",
+    );
+    expect((within(dialog).getByRole("button", { name: "Save" }) as HTMLButtonElement).disabled).toBe(
+      true,
+    );
   });
 });

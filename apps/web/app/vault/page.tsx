@@ -1,7 +1,16 @@
 "use client";
 
 import { isThirdPartyVaultsEnabled } from "../lib/feature-flags";
-import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
+import {
+  useCallback,
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+  type KeyboardEvent as ReactKeyboardEvent,
+  type RefObject,
+} from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { AppShell } from "../components/AppShell";
@@ -18,14 +27,11 @@ import {
   EditIcon,
   EyeIcon,
   OnePasswordIcon,
-  RotateIcon,
-  VerifyIcon,
 } from "../components/ConsoleIcons";
-import { CredentialFields, type FieldsResult } from "../components/CredentialFields";
 import { Modal } from "../components/Modal";
-import { TotpInput } from "../components/TotpInput";
-import { validateTotpSecret } from "@trusty-squire/vault/totp";
-import { ApiError, apiDelete, apiGet, apiPatch, apiPost, apiPut, timeAgo } from "../lib/api";
+import { isTotpFieldName, validateTotpSecret } from "@trusty-squire/vault/totp";
+import { ApiError, apiGet, apiPatch, apiPost, timeAgo } from "../lib/api";
+import { decodeQrFromImageFile } from "../lib/qr";
 import {
   PasskeyNotEnrolledError,
   REVEAL_TIMEOUT_MS,
@@ -35,15 +41,10 @@ import {
   deleteCredentialWithVouchflow,
   formatCurrencyAmount,
   formatRevealedFields,
+  revealCredentialSessionWithVouchflow,
   revealCredentialWithVouchflow,
 } from "../lib/console";
 import { parseHostList } from "../lib/hosts";
-import {
-  getPairingState,
-  isDeviceEnrollmentRequired,
-  registerEnrolledDevice,
-} from "../lib/pairing";
-import { getVouchflow } from "../lib/vouchflow";
 import { type CardMeta, isLegacyCard } from "../lib/wallet";
 import styles from "./console.module.css";
 
@@ -54,7 +55,7 @@ interface Cred {
   label: string;
   field_names: string[];
   key_name: string | null;
-  type: string;
+  type: string | null;
   allowed_hosts: string[];
   auth_strategy: string | null;
   login_hosts: string[];
@@ -233,9 +234,13 @@ interface ServiceGroup {
   creds: Cred[];
 }
 
+function isWebsiteLoginCredential(cred: Pick<Cred, "type" | "auth_strategy">): boolean {
+  return cred.type === "username_password" || cred.auth_strategy === "username_password";
+}
+
 function getPrimaryHost(cred: Cred): string | undefined {
   const isLogin =
-    cred.auth_strategy === "username_password" ||
+    isWebsiteLoginCredential(cred) ||
     cred.field_names.some((n) => /^(password|pass|passwd|secret)$/i.test(n));
   return isLogin
     ? (cred.login_hosts[0] ?? cred.allowed_hosts[0])
@@ -1027,33 +1032,28 @@ function CredentialOverflowMenu({
   iconSize = 16,
   disabled = false,
   isRevealed,
+  triggerRef: externalTriggerRef,
   onOpenChange,
   onShow,
   onCopy,
   onEdit,
-  onRotate,
-  onManageTotp,
-  hasTotp = false,
-  onVerify,
   onDelete,
 }: {
   label: string;
   iconSize?: number;
   disabled?: boolean;
   isRevealed: boolean;
+  triggerRef?: RefObject<HTMLButtonElement | null>;
   onOpenChange?: (open: boolean) => void;
   onShow: () => void;
   onCopy: () => void;
   onEdit: () => void;
-  onRotate: () => void;
-  onManageTotp?: () => void;
-  hasTotp?: boolean;
-  onVerify: () => void;
   onDelete: () => void;
 }) {
   const [open, setOpen] = useState(false);
   const wrapRef = useRef<HTMLDivElement>(null);
-  const triggerRef = useRef<HTMLButtonElement>(null);
+  const internalTriggerRef = useRef<HTMLButtonElement>(null);
+  const triggerRef = externalTriggerRef ?? internalTriggerRef;
   const itemRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const pendingFocusRef = useRef<"first" | "last" | null>(null);
 
@@ -1072,7 +1072,7 @@ function CredentialOverflowMenu({
         triggerRef.current?.focus();
       }
     },
-    [updateOpen],
+    [triggerRef, updateOpen],
   );
 
   const focusItem = useCallback((index: number) => {
@@ -1228,51 +1228,10 @@ function CredentialOverflowMenu({
             <EditIcon size={14} />
             <span>Edit</span>
           </button>
-          <button
-            ref={(el) => {
-              itemRefs.current[3] = el;
-            }}
-            type="button"
-            role="menuitem"
-            className={styles.credMenuItem}
-            disabled={disabled}
-            onClick={() => run(onRotate)}
-          >
-            <RotateIcon size={14} />
-            <span>Rotate</span>
-          </button>
-          {onManageTotp !== undefined && (
-            <button
-              ref={(el) => {
-                itemRefs.current[4] = el;
-              }}
-              type="button"
-              role="menuitem"
-              className={styles.credMenuItem}
-              disabled={disabled}
-              onClick={() => run(onManageTotp)}
-            >
-              <VerifyIcon size={14} />
-              <span>{hasTotp ? "Manage 2FA" : "Add 2FA"}</span>
-            </button>
-          )}
-          <button
-            ref={(el) => {
-              itemRefs.current[5] = el;
-            }}
-            type="button"
-            role="menuitem"
-            className={styles.credMenuItem}
-            disabled={disabled}
-            onClick={() => run(onVerify)}
-          >
-            <VerifyIcon size={14} />
-            <span>Verify</span>
-          </button>
           <div className={styles.credMenuDiv} role="separator" />
           <button
             ref={(el) => {
-              itemRefs.current[6] = el;
+              itemRefs.current[3] = el;
             }}
             type="button"
             role="menuitem"
@@ -1287,6 +1246,11 @@ function CredentialOverflowMenu({
       )}
     </div>
   );
+}
+
+interface CredentialEditSession {
+  fields: Record<string, string>;
+  editToken: string | null;
 }
 
 function useCredentialActions({
@@ -1305,12 +1269,10 @@ function useCredentialActions({
   const [revealedFields, setRevealedFields] = useState<Record<string, string> | null>(null);
   const [secondsLeft, setSecondsLeft] = useState(0);
   const [fallbackCopyNeeded, setFallbackCopyNeeded] = useState(false);
-  const [busyAction, setBusyAction] = useState<null | "show" | "copy" | "health">(null);
+  const [busyAction, setBusyAction] = useState<null | "show" | "copy" | "edit">(null);
   const [rowError, setRowError] = useState<{ message: string; needsEnroll: boolean } | null>(null);
   const [confirmDelete, setConfirmDelete] = useState(false);
-  const [editingMeta, setEditingMeta] = useState(false);
-  const [rotatingSecret, setRotatingSecret] = useState(false);
-  const [managingTotp, setManagingTotp] = useState(false);
+  const [editSession, setEditSession] = useState<CredentialEditSession | null>(null);
 
   const mountedRef = useRef(true);
   const requestSeqRef = useRef(0);
@@ -1503,37 +1465,32 @@ function useCredentialActions({
     }
   }, [name, onToast, revealedFields]);
 
-  const onCheckHealth = useCallback(async () => {
+  // Opening Edit runs ONE live Vouchflow Face ID ceremony, decrypts all active
+  // fields, and opens the unified Edit modal with the KMS-sealed edit_token so
+  // clicking Save commits both fields and metadata with zero second prompt.
+  const onEdit = useCallback(async () => {
     const seq = ++requestSeqRef.current;
-    setBusyAction("health");
+    setBusyAction("edit");
     setRowError(null);
     try {
-      const res = await apiPost<{ healthy: boolean }>(`/v1/vault/credentials/${cred.id}/health`);
+      const revealed = await revealCredentialSessionWithVouchflow(
+        cred.reference,
+        `Edit ${name}`,
+      );
       if (!mountedRef.current || requestSeqRef.current !== seq) return;
-      if (res.healthy) {
-        onToast(`Envelope integrity check passed for ${name}.`);
-      } else {
-        setRowError({
-          message: `Envelope integrity check failed for ${name} — consider rotating this credential.`,
-          needsEnroll: false,
-        });
-      }
+      setEditSession({
+        fields: revealed.fields,
+        editToken: revealed.editToken,
+      });
     } catch (err) {
       if (!mountedRef.current || requestSeqRef.current !== seq) return;
-      if (err instanceof ApiError && err.status === 401) {
-        onUnauthorized();
-        return;
-      }
-      setRowError({
-        message: err instanceof Error ? err.message : "Health check failed.",
-        needsEnroll: false,
-      });
+      handleAuthError(err);
     } finally {
       if (mountedRef.current && requestSeqRef.current === seq) {
         setBusyAction(null);
       }
     }
-  }, [cred.id, name, onToast, onUnauthorized]);
+  }, [cred.reference, handleAuthError, name]);
 
   return {
     name,
@@ -1544,17 +1501,13 @@ function useCredentialActions({
     rowError,
     confirmDelete,
     setConfirmDelete,
-    editingMeta,
-    setEditingMeta,
-    rotatingSecret,
-    setRotatingSecret,
-    managingTotp,
-    setManagingTotp,
+    editSession,
+    setEditSession,
     hideSecret,
     onShow,
     onCopy,
+    onEdit,
     onFallbackCopyNow,
-    onCheckHealth,
     onDeleted,
     onChanged,
     onToast,
@@ -1566,10 +1519,12 @@ function CredentialActionFeedback({
   cred,
   actions,
   panelClassName,
+  returnFocusRef,
 }: {
   cred: Cred;
   actions: ReturnType<typeof useCredentialActions>;
   panelClassName: string;
+  returnFocusRef: RefObject<HTMLButtonElement | null>;
 }) {
   const entries = actions.revealedFields !== null ? Object.entries(actions.revealedFields) : [];
   const multiField = entries.length > 1;
@@ -1634,6 +1589,7 @@ function CredentialActionFeedback({
       {actions.confirmDelete && (
         <DeleteModal
           cred={cred}
+          returnFocusRef={returnFocusRef}
           onClose={() => actions.setConfirmDelete(false)}
           onDeleted={() => {
             actions.setConfirmDelete(false);
@@ -1644,40 +1600,20 @@ function CredentialActionFeedback({
         />
       )}
 
-      {actions.editingMeta && (
-        <EditMetadataModal
+      {actions.editSession !== null && (
+        <EditCredentialModal
           cred={cred}
-          onClose={() => actions.setEditingMeta(false)}
+          initialFields={actions.editSession.fields}
+          editToken={actions.editSession.editToken}
+          returnFocusRef={returnFocusRef}
+          onClose={() => actions.setEditSession(null)}
           onSaved={() => {
-            actions.setEditingMeta(false);
-            actions.onToast(`Updated metadata for ${actions.name}.`);
-            actions.onChanged();
-          }}
-        />
-      )}
-
-      {actions.rotatingSecret && (
-        <RotateSecretModal
-          cred={cred}
-          onClose={() => actions.setRotatingSecret(false)}
-          onSaved={() => {
-            actions.setRotatingSecret(false);
+            actions.setEditSession(null);
             actions.hideSecret();
-            actions.onToast(`Rotated secret for ${actions.name}.`);
+            actions.onToast(`Updated ${actions.name}.`);
             actions.onChanged();
           }}
-        />
-      )}
-
-      {actions.managingTotp && (
-        <ManageTotpModal
-          cred={cred}
-          onClose={() => actions.setManagingTotp(false)}
-          onSaved={(message) => {
-            actions.setManagingTotp(false);
-            actions.onToast(message);
-            actions.onChanged();
-          }}
+          onUnauthorized={actions.onUnauthorized}
         />
       )}
     </>
@@ -1701,6 +1637,7 @@ function SingleCredentialRow({
   const [menuOpen, setMenuOpen] = useState(false);
   const [nameTruncated, setNameTruncated] = useState(false);
   const svcNameRef = useRef<HTMLSpanElement>(null);
+  const menuTriggerRef = useRef<HTMLButtonElement>(null);
 
   const measureNameTruncated = useCallback(() => {
     const el = svcNameRef.current;
@@ -1790,18 +1727,11 @@ function SingleCredentialRow({
             label={`Actions for ${actions.name}`}
             disabled={actions.busyAction !== null}
             isRevealed={actions.revealedFields !== null}
+            triggerRef={menuTriggerRef}
             onOpenChange={setMenuOpen}
             onShow={() => void actions.onShow()}
             onCopy={() => void actions.onCopy()}
-            onEdit={() => actions.setEditingMeta(true)}
-            onRotate={() => actions.setRotatingSecret(true)}
-            {...(cred.auth_strategy === "username_password" || cred.has_totp === true
-              ? {
-                  onManageTotp: () => actions.setManagingTotp(true),
-                  hasTotp: cred.has_totp === true,
-                }
-              : {})}
-            onVerify={() => void actions.onCheckHealth()}
+            onEdit={() => void actions.onEdit()}
             onDelete={() => actions.setConfirmDelete(true)}
           />
         </div>
@@ -1839,6 +1769,7 @@ function SingleCredentialRow({
         cred={cred}
         actions={actions}
         panelClassName={styles.credInlinePanel}
+        returnFocusRef={menuTriggerRef}
       />
     </div>
   );
@@ -1997,6 +1928,7 @@ function GroupedSubRow({
   onToast: (message: string) => void;
   onUnauthorized: () => void;
 }) {
+  const menuTriggerRef = useRef<HTMLButtonElement>(null);
   const actions = useCredentialActions({
     cred,
     onDeleted,
@@ -2045,18 +1977,11 @@ function GroupedSubRow({
           iconSize={15}
           disabled={actions.busyAction !== null}
           isRevealed={actions.revealedFields !== null}
+          triggerRef={menuTriggerRef}
           onOpenChange={onMenuOpenChange}
           onShow={() => void actions.onShow()}
           onCopy={() => void actions.onCopy()}
-          onEdit={() => actions.setEditingMeta(true)}
-          onRotate={() => actions.setRotatingSecret(true)}
-          {...(cred.auth_strategy === "username_password" || cred.has_totp === true
-            ? {
-                onManageTotp: () => actions.setManagingTotp(true),
-                hasTotp: cred.has_totp === true,
-              }
-            : {})}
-          onVerify={() => void actions.onCheckHealth()}
+          onEdit={() => void actions.onEdit()}
           onDelete={() => actions.setConfirmDelete(true)}
         />
       </div>
@@ -2065,6 +1990,7 @@ function GroupedSubRow({
         cred={cred}
         actions={actions}
         panelClassName={styles.credSubInlinePanel}
+        returnFocusRef={menuTriggerRef}
       />
     </div>
   );
@@ -2072,11 +1998,13 @@ function GroupedSubRow({
 
 function DeleteModal({
   cred,
+  returnFocusRef,
   onClose,
   onDeleted,
   onUnauthorized,
 }: {
   cred: Cred;
+  returnFocusRef?: RefObject<HTMLButtonElement | null>;
   onClose: () => void;
   onDeleted: () => void;
   onUnauthorized: () => void;
@@ -2108,6 +2036,8 @@ function DeleteModal({
       title={`Delete ${cred.service ?? "credential"}?`}
       subtitle="Verifies Face ID via Vouchflow before soft-deleting. Your squire and agents lose access right away, and you can undo immediately."
       onClose={onClose}
+      preventClose={busy}
+      returnFocusRef={returnFocusRef}
     >
       <div className="form">
         {error !== null && (
@@ -2122,7 +2052,7 @@ function DeleteModal({
           <button className="btn-deny" type="button" onClick={() => void del()} disabled={busy}>
             {busy ? "Verifying…" : "Delete credential"}
           </button>
-          <button className="btn-secondary" type="button" onClick={onClose}>
+          <button className="btn-secondary" type="button" onClick={onClose} disabled={busy}>
             Keep it
           </button>
         </div>
@@ -2131,315 +2061,684 @@ function DeleteModal({
   );
 }
 
+interface EditFieldRow {
+  id: string;
+  name: string;
+  value: string;
+  touched: boolean;
+  originalName?: string;
+}
+
+interface EditFieldsValidation {
+  error: string | null;
+  invalidNameIds: Set<string>;
+  invalidValueIds: Set<string>;
+  map: Record<string, string> | null;
+  hasAnyIssue: boolean;
+}
+
+function validateEditFieldRows(
+  rows: readonly EditFieldRow[],
+  showAllHalfFilled: boolean,
+  options?: { disallowTotpFieldNames?: boolean; hasValidTotp?: boolean },
+): EditFieldsValidation {
+  const invalidNameIds = new Set<string>();
+  const invalidValueIds = new Set<string>();
+  const seen = new Set<string>();
+  const entries: Array<[string, string]> = [];
+
+  let hardError: string | null = null;
+  let softError: string | null = null;
+  let populatedCount = 0;
+
+  // Exclude the trailing completely-empty row from validation.
+  const activeRows = rows.filter((row, index) => {
+    const isTrailing = index === rows.length - 1;
+    return !(isTrailing && row.name === "" && row.value === "");
+  });
+
+  for (const row of activeRows) {
+    const untouchedExisting = row.originalName !== undefined && row.name === row.originalName;
+    const effectiveName = untouchedExisting ? row.name : row.name.trim();
+    const hasName = effectiveName.length > 0;
+    const hasValue = row.value.length > 0;
+    if (!hasName && !hasValue) continue;
+    populatedCount += 1;
+
+    if (!hasName && hasValue) {
+      if (showAllHalfFilled || row.touched) {
+        invalidNameIds.add(row.id);
+      }
+      if (softError === null) softError = "Enter a field name for every value.";
+      continue;
+    }
+
+    if (effectiveName === "__proto__") {
+      invalidNameIds.add(row.id);
+      if (hardError === null) hardError = 'Field name "__proto__" is not allowed.';
+      continue;
+    }
+
+    if (options?.disallowTotpFieldNames === true && isTotpFieldName(effectiveName)) {
+      invalidNameIds.add(row.id);
+      if (hardError === null) {
+        hardError = "Use the Authenticator key (2FA) field below for 2FA keys.";
+      }
+      continue;
+    }
+
+    if (!untouchedExisting && effectiveName.length > 120) {
+      invalidNameIds.add(row.id);
+      if (hardError === null) hardError = "Field name must be 120 characters or fewer.";
+      continue;
+    }
+
+    if (hasName && !hasValue) {
+      if (showAllHalfFilled || row.touched) {
+        invalidValueIds.add(row.id);
+      }
+      if (softError === null) softError = `Enter a value for "${effectiveName}".`;
+      continue;
+    }
+
+    if (seen.has(effectiveName)) {
+      invalidNameIds.add(row.id);
+      if (hardError === null) hardError = `Duplicate field "${effectiveName}".`;
+      continue;
+    }
+    seen.add(effectiveName);
+    entries.push([effectiveName, row.value]);
+  }
+
+  if (populatedCount === 0 && options?.hasValidTotp !== true) {
+    hardError = "Add at least one field.";
+  }
+
+  const showSoft =
+    softError !== null &&
+    (showAllHalfFilled || invalidNameIds.size > 0 || invalidValueIds.size > 0);
+  const visibleError = hardError ?? (showSoft ? softError : null);
+  const hasAnyIssue = hardError !== null || softError !== null;
+
+  return {
+    error: visibleError,
+    invalidNameIds,
+    invalidValueIds,
+    map: hasAnyIssue ? null : Object.fromEntries(entries),
+    hasAnyIssue,
+  };
+}
+
+function sameFieldMaps(
+  left: Record<string, string>,
+  right: Record<string, string>,
+): boolean {
+  const leftKeys = Object.keys(left);
+  const rightKeys = Object.keys(right);
+  if (leftKeys.length !== rightKeys.length) return false;
+  return leftKeys.every(
+    (key) => Object.prototype.hasOwnProperty.call(right, key) && left[key] === right[key],
+  );
+}
+
 /**
- * Metadata-only editor: edits label and allowed/login hosts via signed
- * Vouchflow mutation approvals without ever calling legacy /reveal.
+ * Unified plain-text credential editor opened after ONE live Vouchflow Face ID
+ * attestation. Edits fields (add/edit/remove), optional login authenticator
+ * (2FA) key, and label + allowed/sign-in hosts, then commits in a single PATCH
+ * request with zero second Face ID prompt.
  */
-function EditMetadataModal({
+function EditCredentialModal({
   cred,
+  initialFields,
+  editToken,
+  returnFocusRef,
   onClose,
   onSaved,
+  onUnauthorized,
 }: {
   cred: Cred;
+  initialFields: Record<string, string>;
+  editToken: string | null;
+  returnFocusRef?: RefObject<HTMLButtonElement | null>;
   onClose: () => void;
   onSaved: () => void;
+  onUnauthorized: () => void;
 }) {
+  const supportsTotp = isWebsiteLoginCredential(cred);
   const isLogin =
-    cred.auth_strategy === "username_password" ||
+    supportsTotp ||
     cred.field_names.some((n) => /^(password|pass|passwd|secret)$/i.test(n));
   const relevantHosts = isLogin ? cred.login_hosts : cred.allowed_hosts;
-  const [label, setLabel] = useState(cred.label === "default" ? "" : cred.label);
+
+  const initialTotpEntries = useMemo<Array<[string, string]>>(() => {
+    if (!supportsTotp) return [];
+    return Object.entries(initialFields).filter(([name]) => isTotpFieldName(name));
+  }, [initialFields, supportsTotp]);
+
+  const initialTotpEntry = useMemo(() => {
+    if (initialTotpEntries.length === 0) return null;
+    const canonical = initialTotpEntries.find(([name]) => name.toLowerCase() === "totp_secret");
+    const chosen = canonical ?? initialTotpEntries[0]!;
+    return { name: chosen[0], value: chosen[1] };
+  }, [initialTotpEntries]);
+
+  const labelId = useId();
+  const fieldsLabelId = useId();
+  const totpId = useId();
+  const totpErrorId = useId();
+  const totpStatusId = useId();
+  const hostsId = useId();
+  const qrInputRef = useRef<HTMLInputElement>(null);
+  const rowSeqRef = useRef(0);
+  const nextRowId = useCallback(() => {
+    rowSeqRef.current += 1;
+    return `edit-row-${rowSeqRef.current}`;
+  }, []);
+
+  const [label, setLabel] = useState(cred.label);
   const [hostsText, setHostsText] = useState(relevantHosts.join("\n"));
+  const [totpSecret, setTotpSecret] = useState(initialTotpEntry?.value ?? "");
+  const [totpExplicitlyModified, setTotpExplicitlyModified] = useState(false);
+  const [qrBusy, setQrBusy] = useState(false);
+  const [qrError, setQrError] = useState<string | null>(null);
+  const [totpServerError, setTotpServerError] = useState<string | null>(null);
+  const [rows, setRows] = useState<EditFieldRow[]>(() => {
+    const existing: EditFieldRow[] = Object.entries(initialFields)
+      .filter(([name]) => !(supportsTotp && isTotpFieldName(name)))
+      .map(([name, value], idx) => ({
+        id: `init-${idx + 1}`,
+        name,
+        value,
+        touched: true,
+        originalName: name,
+      }));
+    existing.push({ id: "init-trailing", name: "", value: "", touched: false });
+    return existing;
+  });
+  const [showAllValidation, setShowAllValidation] = useState(false);
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [serverError, setServerError] = useState<string | null>(null);
+
+  const trimmedTotp = totpSecret.trim();
+  const totpValidation = useMemo(
+    () => (supportsTotp && trimmedTotp.length > 0 ? validateTotpSecret(trimmedTotp) : null),
+    [supportsTotp, trimmedTotp],
+  );
+  const totpValidationError =
+    totpValidation !== null && !totpValidation.ok
+      ? totpValidation.error === "unsupported_otp_type"
+        ? "Counter-based (HOTP) keys aren't supported — use a time-based (TOTP) authenticator key."
+        : "Enter a valid Base32 setup key (at least 16 characters) or otpauth://totp/… URI."
+      : null;
+
+  const validation = useMemo(
+    () =>
+      validateEditFieldRows(rows, showAllValidation, {
+        disallowTotpFieldNames: supportsTotp,
+        hasValidTotp: totpValidation !== null && totpValidation.ok,
+      }),
+    [rows, showAllValidation, supportsTotp, totpValidation],
+  );
+
+  const handleQrFile = useCallback(async (file: File | null | undefined) => {
+    if (!file) return;
+    setQrBusy(true);
+    setQrError(null);
+    setTotpServerError(null);
+    setServerError(null);
+    try {
+      const decoded = await decodeQrFromImageFile(file);
+      if (decoded === null) {
+        setQrError(
+          "Couldn't find a QR code in that image. Try cropping closer or pasting the setup key.",
+        );
+        return;
+      }
+      const checked = validateTotpSecret(decoded);
+      if (!checked.ok) {
+        setQrError(
+          checked.error === "unsupported_otp_type"
+            ? "That QR code is counter-based (HOTP). Trusty Squire supports time-based (TOTP) authenticators."
+            : "That QR code doesn't contain a valid TOTP authenticator key.",
+        );
+        return;
+      }
+      setTotpExplicitlyModified(true);
+      setTotpSecret(checked.normalized);
+    } catch {
+      setQrError("Couldn't read that image file. Try PNG or JPG, or paste the setup key directly.");
+    } finally {
+      setQrBusy(false);
+      if (qrInputRef.current) qrInputRef.current.value = "";
+    }
+  }, []);
+
+  const updateRow = useCallback(
+    (id: string, key: "name" | "value", nextValue: string) => {
+      setServerError(null);
+      setRows((prev) => {
+        const next = prev.map((row) => (row.id === id ? { ...row, [key]: nextValue } : row));
+        const last = next[next.length - 1];
+        if (last !== undefined && (last.name !== "" || last.value !== "")) {
+          next.push({ id: nextRowId(), name: "", value: "", touched: false });
+        }
+        return next;
+      });
+    },
+    [nextRowId],
+  );
+
+  const markRowTouchedOnBlur = useCallback(
+    (id: string, rowElement: HTMLElement, nextFocused: EventTarget | null) => {
+      // Keep half-filled validation quiet while moving between name & value of the same row.
+      if (nextFocused instanceof Node && rowElement.contains(nextFocused)) return;
+      setRows((prev) =>
+        prev.map((row, index) => {
+          const isTrailing = index === prev.length - 1;
+          if (row.id !== id || (isTrailing && row.name === "" && row.value === "")) return row;
+          return row.touched ? row : { ...row, touched: true };
+        }),
+      );
+    },
+    [],
+  );
+
+  const removeRow = useCallback((id: string) => {
+    setServerError(null);
+    setRows((prev) => prev.filter((row) => row.id !== id));
+  }, []);
 
   const save = useCallback(async () => {
+    setShowAllValidation(true);
+    const totpCheck =
+      supportsTotp && trimmedTotp.length > 0 ? validateTotpSecret(trimmedTotp) : null;
+    if (totpCheck !== null && !totpCheck.ok) {
+      return;
+    }
+    const checked = validateEditFieldRows(rows, true, {
+      disallowTotpFieldNames: supportsTotp,
+      hasValidTotp: totpCheck !== null && totpCheck.ok,
+    });
+    if (checked.map === null) {
+      return;
+    }
+
+    const nextFields: Record<string, string> = { ...checked.map };
+    if (supportsTotp) {
+      const unchangedExisting =
+        !totpExplicitlyModified &&
+        initialTotpEntry !== null &&
+        totpSecret === initialTotpEntry.value;
+      if (unchangedExisting) {
+        for (const [name, value] of initialTotpEntries) {
+          nextFields[name] = value;
+        }
+      } else if (totpCheck !== null && totpCheck.ok) {
+        nextFields.totp_secret = totpCheck.normalized;
+      }
+    }
+
     const nextLabel = label.trim() === "" ? "default" : label.trim();
     const hosts = parseHostList(hostsText);
     const prevHosts = isLogin ? cred.login_hosts : cred.allowed_hosts;
+    const fieldsChanged = !sameFieldMaps(nextFields, initialFields);
+    const labelChanged = nextLabel !== cred.label;
     const hostsChanged =
-      hosts.length !== prevHosts.length || hosts.some((h, i) => h !== prevHosts[i]);
-    const changes: Record<string, unknown> = {};
-    if (nextLabel !== cred.label) changes.label = nextLabel;
-    if (hostsChanged) {
-      changes[isLogin ? "login_hosts" : "allowed_hosts"] = { mode: "replace", hosts };
-    }
-    if (Object.keys(changes).length === 0) {
+      hosts.length !== prevHosts.length || hosts.some((host, index) => host !== prevHosts[index]);
+
+    if (!fieldsChanged && !labelChanged && !hostsChanged) {
       onClose();
       return;
     }
 
+    const payload: Record<string, unknown> = {};
+    if (editToken !== null) payload.edit_token = editToken;
+    if (fieldsChanged) payload.fields = nextFields;
+    if (labelChanged) payload.label = nextLabel;
+    if (hostsChanged) {
+      payload[isLogin ? "login_hosts" : "allowed_hosts"] = hosts;
+    }
+
     setBusy(true);
-    setError(null);
+    setServerError(null);
+    setTotpServerError(null);
     try {
-      const pairing = await getPairingState();
-      if (!pairing.enrolled) {
-        throw new Error(
-          "Enroll this device in Settings before editing credential metadata.",
-        );
-      }
-      try {
-        await registerEnrolledDevice({ auto: true });
-      } catch (claimErr) {
-        if (isDeviceEnrollmentRequired(claimErr)) {
-          throw new Error(
-            "Enroll this device in Settings before editing credential metadata.",
-          );
-        }
-        throw claimErr;
-      }
-      const approval = await apiPost<{ approval_id: string }>("/v1/vault/mutation-approvals", {
-        operation: "edit",
-        reference: cred.reference,
-        changes,
-      });
-      const ceremony = await apiGet<{ payload: unknown }>(
-        `/v1/vault/mutation-approvals/${encodeURIComponent(approval.approval_id)}/ceremony`,
-      );
-      const signed = await getVouchflow().signPayload({
-        context: "vault_credential_mutation",
-        payload: ceremony.payload,
-        minConfidence: "low",
-      });
-      await apiPost(
-        `/v1/vault/mutation-approvals/${encodeURIComponent(approval.approval_id)}/approve`,
-        { jws: signed.assertion },
-      );
+      await apiPatch(`/v1/vault/credentials/${cred.id}`, payload);
       onSaved();
     } catch (err) {
+      if (err instanceof ApiError && err.status === 401 && err.message !== "edit_token_invalid") {
+        onUnauthorized();
+        return;
+      }
       if (err instanceof ApiError && HOST_VALIDATION_ERRORS.has(err.message)) {
-        setError(
+        setServerError(
           "One of the hosts isn't valid — use a bare hostname like api.example.com (no https://, no path).",
         );
+      } else if (
+        err instanceof ApiError &&
+        (err.message === "credential_name_conflict" || err.message === "name_conflict")
+      ) {
+        setServerError("Another entry for this service already uses that label.");
+      } else if (err instanceof ApiError && err.message === "unsupported_otp_type") {
+        const message =
+          "Counter-based (HOTP) keys aren't supported — use a time-based (TOTP) authenticator key.";
+        if (supportsTotp) setTotpServerError(message);
+        else setServerError(message);
+      } else if (err instanceof ApiError && err.message === "invalid_totp_secret") {
+        const message = "Enter a valid Base32 setup key or otpauth://totp/… URI.";
+        if (supportsTotp) setTotpServerError(message);
+        else setServerError(message);
+      } else if (err instanceof ApiError && err.message === "edit_token_invalid") {
+        setServerError("Edit session expired — close and re-open Edit to verify Face ID again.");
+      } else if (err instanceof ApiError && err.message === "edit_token_consumed") {
+        setServerError("This edit session was already saved — close and re-open Edit.");
       } else {
-        setError(err instanceof Error ? err.message : "Couldn't save your changes.");
+        setServerError(err instanceof Error ? err.message : "Couldn't save your changes.");
       }
       setBusy(false);
     }
-  }, [cred, hostsText, isLogin, label, onClose, onSaved]);
+  }, [
+    cred.allowed_hosts,
+    cred.id,
+    cred.label,
+    cred.login_hosts,
+    editToken,
+    hostsText,
+    initialFields,
+    initialTotpEntries,
+    initialTotpEntry,
+    isLogin,
+    label,
+    onClose,
+    onSaved,
+    onUnauthorized,
+    rows,
+    supportsTotp,
+    totpExplicitlyModified,
+    totpSecret,
+    trimmedTotp,
+  ]);
+
+  const totpError = supportsTotp ? (qrError ?? totpValidationError ?? totpServerError) : null;
+  const activeError = validation.error ?? serverError;
+  const saveDisabled = busy || qrBusy || validation.hasAnyIssue || totpValidationError !== null;
 
   return (
     <Modal
+      variant="ledger"
       title={`Edit ${cred.service ?? "credential"}`}
-      subtitle="Update the entry label or allowed hosts. Saving verifies Face ID via Vouchflow; secret values stay sealed."
       onClose={onClose}
+      preventClose={busy}
+      returnFocusRef={returnFocusRef}
+      footer={
+        <>
+          <button type="button" className={styles.btn} onClick={onClose} disabled={busy}>
+            Cancel
+          </button>
+          <button
+            type="button"
+            className={`${styles.btn} ${styles.btnPrimary}`}
+            onClick={() => void save()}
+            disabled={saveDisabled}
+          >
+            {busy ? "Saving…" : "Save"}
+          </button>
+        </>
+      }
     >
-      <div className="form">
-        {error !== null && <div className="form-err">{error}</div>}
-        <div className="field">
-          <label htmlFor={`edit-label-${cred.id}`}>Label</label>
+      <div className={styles.editForm}>
+        {activeError !== null && (
+          <div className={styles.editAlert} role="alert">
+            {activeError}
+          </div>
+        )}
+
+        <div className={styles.editFieldGroup}>
+          <label htmlFor={labelId} className={styles.editFieldLabel}>
+            Label
+          </label>
           <input
-            id={`edit-label-${cred.id}`}
-            className="mono"
+            id={labelId}
+            type="text"
+            className={styles.editInput}
             value={label}
-            onChange={(e) => setLabel(e.target.value)}
+            onChange={(e) => {
+              setServerError(null);
+              setLabel(e.target.value);
+            }}
             placeholder="default"
             maxLength={60}
             autoComplete="off"
+            spellCheck={false}
+            disabled={busy}
           />
-          <span className="field-hint">Tells entries of the same service apart (prod/dev).</span>
         </div>
-        <div className="field">
-          <label htmlFor={`edit-hosts-${cred.id}`}>
+
+        <div
+          className={styles.editFieldGroup}
+          role="group"
+          aria-labelledby={fieldsLabelId}
+        >
+          <span id={fieldsLabelId} className={styles.editFieldLabel}>
+            Fields
+          </span>
+          <div className={styles.editFieldsList}>
+            {rows.map((row, index) => {
+              const isTrailing = index === rows.length - 1 && row.name === "" && row.value === "";
+              const trimmedName = row.name.trim();
+              const nameInvalid = validation.invalidNameIds.has(row.id);
+              const valueInvalid = validation.invalidValueIds.has(row.id);
+              const nameClass = [
+                styles.editInput,
+                styles.editFieldRowName,
+                isTrailing ? styles.editInputPlaceholder : "",
+                nameInvalid ? styles.editInputErr : "",
+              ]
+                .filter(Boolean)
+                .join(" ");
+              const valueClass = [
+                styles.editInput,
+                isTrailing ? styles.editFieldRowTrailingValue : "",
+                isTrailing ? styles.editInputPlaceholder : "",
+                valueInvalid ? styles.editInputErr : "",
+              ]
+                .filter(Boolean)
+                .join(" ");
+
+              return (
+                <div
+                  key={row.id}
+                  className={styles.editFieldRow}
+                  onBlur={(e) =>
+                    markRowTouchedOnBlur(row.id, e.currentTarget, e.relatedTarget)
+                  }
+                >
+                  <input
+                    type="text"
+                    className={nameClass}
+                    value={row.name}
+                    onChange={(e) => updateRow(row.id, "name", e.target.value)}
+                    placeholder="name"
+                    aria-label={isTrailing ? "New field name" : `Field ${index + 1} name`}
+                    aria-invalid={nameInvalid ? "true" : undefined}
+                    autoComplete="off"
+                    spellCheck={false}
+                    disabled={busy}
+                  />
+                  <input
+                    type="text"
+                    className={valueClass}
+                    value={row.value}
+                    onChange={(e) => updateRow(row.id, "value", e.target.value)}
+                    placeholder="value"
+                    aria-label={
+                      isTrailing
+                        ? "New field value"
+                        : trimmedName.length > 0
+                          ? `${trimmedName} value`
+                          : `Field ${index + 1} value`
+                    }
+                    aria-invalid={valueInvalid ? "true" : undefined}
+                    autoComplete="off"
+                    spellCheck={false}
+                    disabled={busy}
+                  />
+                  {isTrailing ? (
+                    <span className={styles.editRemoveSpacer} aria-hidden="true" />
+                  ) : (
+                    <button
+                      type="button"
+                      className={styles.editRemoveBtn}
+                      aria-label={
+                        trimmedName.length > 0
+                          ? `Remove ${trimmedName} field`
+                          : `Remove field ${index + 1}`
+                      }
+                      onClick={() => removeRow(row.id)}
+                      disabled={busy}
+                    >
+                      <svg
+                        width="14"
+                        height="14"
+                        viewBox="0 0 14 14"
+                        fill="none"
+                        aria-hidden="true"
+                      >
+                        <path
+                          d="M3.5 3.5L10.5 10.5M10.5 3.5L3.5 10.5"
+                          stroke="currentColor"
+                          strokeWidth="1.6"
+                          strokeLinecap="round"
+                        />
+                      </svg>
+                    </button>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        </div>
+
+        {supportsTotp && (
+          <div className={styles.editFieldGroup}>
+            <div className={styles.editFieldHeader}>
+              <label htmlFor={totpId} className={styles.editFieldLabel}>
+                Authenticator key (2FA)
+              </label>
+              <button
+                type="button"
+                className={styles.editTotpUploadBtn}
+                onClick={() => qrInputRef.current?.click()}
+                disabled={busy || qrBusy}
+              >
+                {qrBusy ? "Reading QR…" : "Upload QR image"}
+              </button>
+              <input
+                ref={qrInputRef}
+                type="file"
+                accept="image/*"
+                aria-label="Upload authenticator QR code image"
+                className={styles.editHiddenFileInput}
+                onChange={(e) => void handleQrFile(e.target.files?.[0])}
+              />
+            </div>
+            <div
+              className={`${styles.editTotpRow}${totpSecret.length > 0 ? ` ${styles.editTotpRowWithRemove}` : ""}`}
+            >
+              <input
+                id={totpId}
+                type="text"
+                className={`${styles.editInput}${totpError !== null ? ` ${styles.editInputErr}` : ""}`}
+                value={totpSecret}
+                onChange={(e) => {
+                  setQrError(null);
+                  setTotpServerError(null);
+                  setServerError(null);
+                  setTotpExplicitlyModified(false);
+                  setTotpSecret(e.target.value);
+                }}
+                placeholder="Base32 setup key or otpauth://totp/…"
+                aria-invalid={totpError !== null ? "true" : undefined}
+                aria-describedby={
+                  totpError !== null
+                    ? totpErrorId
+                    : totpValidation !== null && totpValidation.ok
+                      ? totpStatusId
+                      : undefined
+                }
+                autoComplete="off"
+                spellCheck={false}
+                disabled={busy || qrBusy}
+              />
+              {totpSecret.length > 0 && (
+                <button
+                  type="button"
+                  className={styles.editRemoveBtn}
+                  aria-label="Remove 2FA key"
+                  onClick={() => {
+                    setQrError(null);
+                    setTotpServerError(null);
+                    setServerError(null);
+                    setTotpExplicitlyModified(true);
+                    setTotpSecret("");
+                  }}
+                  disabled={busy || qrBusy}
+                >
+                  <svg
+                    width="14"
+                    height="14"
+                    viewBox="0 0 14 14"
+                    fill="none"
+                    aria-hidden="true"
+                  >
+                    <path
+                      d="M3.5 3.5L10.5 10.5M10.5 3.5L3.5 10.5"
+                      stroke="currentColor"
+                      strokeWidth="1.6"
+                      strokeLinecap="round"
+                    />
+                  </svg>
+                </button>
+              )}
+            </div>
+            {totpError !== null ? (
+              <div id={totpErrorId} className={styles.editTotpError} role="alert">
+                {totpError}
+              </div>
+            ) : (
+              totpValidation !== null &&
+              totpValidation.ok && (
+                <span id={totpStatusId} className={styles.editTotpStatus} role="status">
+                  Valid {totpValidation.config.digits}-digit TOTP ({totpValidation.config.period}s
+                  {totpValidation.config.issuer ? ` · ${totpValidation.config.issuer}` : ""}
+                  {totpValidation.config.accountName
+                    ? ` (${totpValidation.config.accountName})`
+                    : ""}
+                  )
+                </span>
+              )
+            )}
+          </div>
+        )}
+
+        <div className={styles.editFieldGroup}>
+          <label htmlFor={hostsId} className={styles.editFieldLabel}>
             {isLogin ? "Sign-in hosts" : "Allowed hosts"}
           </label>
           <textarea
-            id={`edit-hosts-${cred.id}`}
-            className="mono"
+            id={hostsId}
+            className={`${styles.editInput} ${styles.editTextarea}`}
             value={hostsText}
-            onChange={(e) => setHostsText(e.target.value)}
+            onChange={(e) => {
+              setServerError(null);
+              setHostsText(e.target.value);
+            }}
             placeholder={isLogin ? "example.com" : "api.example.com"}
             rows={3}
             autoComplete="off"
+            spellCheck={false}
+            disabled={busy}
           />
-          <span className="field-hint">
-            {isLogin
-              ? "Sign-in pages where Trusty Squire may fill this login. One per line."
-              : "Hosts where Trusty Squire may inject this credential. One per line."}
-          </span>
-        </div>
-        <div className="form-actions">
-          <button
-            className="btn-primary"
-            type="button"
-            onClick={() => void save()}
-            disabled={busy}
-          >
-            {busy ? "Verifying & saving…" : "Save changes"}
-          </button>
-          <button className="btn-secondary" type="button" onClick={onClose}>
-            Cancel
-          </button>
-        </div>
-      </div>
-    </Modal>
-  );
-}
-
-/**
- * Write-only secret rotation modal: replaces stored fields via
- * PATCH /v1/vault/credentials/:id without ever calling /reveal.
- */
-function RotateSecretModal({
-  cred,
-  onClose,
-  onSaved,
-}: {
-  cred: Cred;
-  onClose: () => void;
-  onSaved: () => void;
-}) {
-  const [fields, setFields] = useState<FieldsResult>({ map: null, error: null });
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-
-  const initialEmptyMap: Record<string, string> | null =
-    cred.field_names.length > 0
-      ? Object.fromEntries(cred.field_names.map((name) => [name, ""]))
-      : null;
-
-  const rotate = useCallback(async () => {
-    const map = fields.map;
-    if (map === null) {
-      setError(fields.error ?? "Enter a replacement value for each field.");
-      return;
-    }
-    setBusy(true);
-    setError(null);
-    try {
-      await apiPatch(`/v1/vault/credentials/${cred.id}`, { fields: map });
-      onSaved();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Couldn't rotate this secret.");
-      setBusy(false);
-    }
-  }, [cred.id, fields, onSaved]);
-
-  return (
-    <Modal
-      title={`Rotate ${cred.service ?? "credential"}`}
-      subtitle="Enter new secret values to replace the stored ciphertext. Existing values stay write-only; use Show on the row if you need to inspect them first."
-      onClose={onClose}
-    >
-      <div className="form">
-        {error !== null && <div className="form-err">{error}</div>}
-        <CredentialFields
-          idPrefix={`rotate-${cred.id}`}
-          initialFields={initialEmptyMap}
-          onChange={setFields}
-        />
-        <div className="form-actions">
-          <button
-            className="btn-primary"
-            type="button"
-            onClick={() => void rotate()}
-            disabled={busy}
-          >
-            {busy ? "Rotating…" : "Replace secret"}
-          </button>
-          <button className="btn-secondary" type="button" onClick={onClose}>
-            Cancel
-          </button>
-        </div>
-      </div>
-    </Modal>
-  );
-}
-
-/**
- * Add, replace, or remove a login's TOTP authenticator key without forcing
- * the user to re-enter their saved username or password.
- */
-function ManageTotpModal({
-  cred,
-  onClose,
-  onSaved,
-}: {
-  cred: Cred;
-  onClose: () => void;
-  onSaved: (message: string) => void;
-}) {
-  const hasTotp = cred.has_totp === true;
-  const [totpSecret, setTotpSecret] = useState("");
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const name = cred.service ?? "credential";
-
-  const save = useCallback(async () => {
-    const checked = validateTotpSecret(totpSecret);
-    if (!checked.ok) {
-      setError(
-        checked.error === "unsupported_otp_type"
-          ? "Counter-based (HOTP) keys aren't supported — use a time-based (TOTP) authenticator key."
-          : "Enter a valid Base32 setup key or otpauth://totp/… URI.",
-      );
-      return;
-    }
-    setBusy(true);
-    setError(null);
-    try {
-      await apiPut(`/v1/vault/credentials/${cred.id}/totp`, {
-        totp_secret: checked.normalized,
-      });
-      onSaved(hasTotp ? `Updated 2FA authenticator for ${name}.` : `Added 2FA authenticator for ${name}.`);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Couldn't save 2FA authenticator.");
-      setBusy(false);
-    }
-  }, [cred.id, hasTotp, name, onSaved, totpSecret]);
-
-  const remove = useCallback(async () => {
-    setBusy(true);
-    setError(null);
-    try {
-      await apiDelete(`/v1/vault/credentials/${cred.id}/totp`);
-      onSaved(`Removed 2FA authenticator for ${name}.`);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Couldn't remove 2FA authenticator.");
-      setBusy(false);
-    }
-  }, [cred.id, name, onSaved]);
-
-  return (
-    <Modal
-      title={`${hasTotp ? "Manage" : "Add"} 2FA · ${name}`}
-      subtitle={
-        hasTotp
-          ? "Replace or remove this login's authenticator key without touching its saved password."
-          : "Attach a time-based authenticator key so agents can clear 2FA without exposing the seed. Your saved password stays untouched."
-      }
-      onClose={onClose}
-    >
-      <div className="form">
-        {error !== null && <div className="form-err">{error}</div>}
-        <TotpInput
-          id={`manage-totp-${cred.id}`}
-          value={totpSecret}
-          onChange={setTotpSecret}
-          disabled={busy}
-        />
-        <div className="form-actions">
-          <button
-            className="btn-primary"
-            type="button"
-            onClick={() => void save()}
-            disabled={busy || totpSecret.trim() === ""}
-          >
-            {busy ? "Saving…" : hasTotp ? "Replace 2FA key" : "Save 2FA key"}
-          </button>
-          {hasTotp && (
-            <button
-              className="btn-danger"
-              type="button"
-              onClick={() => void remove()}
-              disabled={busy}
-            >
-              Remove 2FA
-            </button>
-          )}
-          <button className="btn-secondary" type="button" onClick={onClose} disabled={busy}>
-            Cancel
-          </button>
         </div>
       </div>
     </Modal>
