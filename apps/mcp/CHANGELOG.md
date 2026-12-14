@@ -1,5 +1,15 @@
 # Changelog — @trusty-squire/mcp
 
+## 1.4.1-rc.12 (2026-12-14)
+
+- Refuse duplicate credential overwrites and require distinct labels (#1329).
+- Open Telegram browser shares without login, preserve active takeovers, and surface CAPTCHA diagnostics (#1328).
+- Add server-derived TOTP authenticator with Vouchflow 2FA gating (#1326).
+- Surface broker `captchaVisionChallenge` onto MCP `repl` results as real MCP image blocks without base64 in text (#1330).
+- Move playbook publishing and Gmail OTP settings to the web console (#1323).
+- Refresh `SKILL.md` for harnesses whose MCP binding `connect` preserves (#1325).
+- Accept observed refs and elements as REPL page targets (#1324).
+
 ## 1.4.1-rc.11 (2026-12-14)
 
 - The main browser profile is the default: the name `default`, a blank name, and no name all resolve to it and its bound account; a sign-in on another profile never re-binds unnamed callers; creating a profile named `default` is refused, and a legacy `profiles/default` is migrated aside (#1320).
