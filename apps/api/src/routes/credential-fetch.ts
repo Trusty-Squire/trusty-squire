@@ -52,6 +52,7 @@ import {
   CredentialFieldsChangedError,
   CredentialNotFoundError,
   VaultRateLimitError,
+  isTotpFieldName,
   unattributedVaultAuditAttribution,
 } from "@trusty-squire/vault";
 import type { ApiDeps } from "../services/deps.js";
@@ -348,6 +349,12 @@ export const registerCredentialFetchRoutes: FastifyPluginAsync<{
         });
         return;
       }
+      // Long-lived TOTP seeds stored in Squire Vault never leave to an agent,
+      // even via fetch_credential (3rd-party external reveals are unaffected).
+      if (auth.kind === "agent" && field !== null && isTotpFieldName(field)) {
+        reply.code(400).send({ error: "totp_must_use_browser_otp" });
+        return;
+      }
       const resolution = await resolveCredentialForAccount(
         opts.deps.credentialStore,
         auth.account_id,
@@ -365,9 +372,16 @@ export const registerCredentialFetchRoutes: FastifyPluginAsync<{
       credentialService =
         typeof credential.metadata.service === "string" ? credential.metadata.service : null;
       credentialLabel = credential.label;
-      fieldNames = [...credential.field_names];
+      fieldNames =
+        auth.kind === "agent"
+          ? credential.field_names.filter((name) => !isTotpFieldName(name))
+          : [...credential.field_names];
       // Field selection is settled BEFORE the human is asked. With no named
       // field, the signed ceremony names every field that will be disclosed.
+      if (auth.kind === "agent" && field === null && fieldNames.length === 0) {
+        reply.code(400).send({ error: "totp_must_use_browser_otp" });
+        return;
+      }
       if (field !== null && !fieldNames.includes(field)) {
         reply.code(404).send({ error: "credential_field_not_found", field_names: fieldNames });
         return;
@@ -461,6 +475,7 @@ export const registerCredentialFetchRoutes: FastifyPluginAsync<{
   const claimAndReveal = async (
     id: string,
     accountId: string,
+    claimantKind: "web" | "agent",
     reply: FastifyReply,
     now: Date,
   ): Promise<{ record: CredentialFetchApprovalRecord; fields: Record<string, string> } | null> => {
@@ -519,13 +534,26 @@ export const registerCredentialFetchRoutes: FastifyPluginAsync<{
       opts.deps.approvalWebhooks.notify(record.id);
       return { record, fields: {} };
     }
+    // Exclude TOTP seed aliases whenever EITHER the approval requester OR the
+    // authenticated claimant is an agent — including web-created approvals
+    // claimed by an agent and approvals already in flight.
+    const excludeTotpForAgent = record.requesterKind === "agent" || claimantKind === "agent";
     // Disclose EXACTLY what the human approved, never what the credential
     // happens to hold now. A field added (web "add a field") or renamed
     // (rotation) between the ceremony and the claim would otherwise widen or
     // hollow out a disclosure that was signed over a different field set. The
     // vault applies the filter and audits the result of THAT, so the ledger
     // cannot say `success` for a disclosure that turned out empty.
-    const approvedNames = record.field === null ? record.fieldNames : [record.field];
+    const rawApprovedNames = record.field === null ? record.fieldNames : [record.field];
+    const approvedNames = excludeTotpForAgent
+      ? rawApprovedNames.filter((name) => !isTotpFieldName(name))
+      : rawApprovedNames;
+    if (excludeTotpForAgent && approvedNames.length === 0) {
+      await recordOutcome(opts.deps, record, "denied");
+      opts.deps.approvalWebhooks.notify(record.id);
+      reply.code(400).send({ ...approvalResponse(record, now), error: "totp_must_use_browser_otp" });
+      return null;
+    }
     let fields: Record<string, string>;
     try {
       fields = await opts.deps.vault.revealForApprovedFetch(
@@ -595,7 +623,7 @@ export const registerCredentialFetchRoutes: FastifyPluginAsync<{
           return;
         }
       }
-      const revealed = await claimAndReveal(req.params.id, auth.account_id, reply, now);
+      const revealed = await claimAndReveal(req.params.id, auth.account_id, auth.kind, reply, now);
       if (revealed === null) return;
       return reply.code(200).send({
         ...approvalResponse(revealed.record, now),
@@ -632,7 +660,7 @@ export const registerCredentialFetchRoutes: FastifyPluginAsync<{
         reply.code(403).send({ error: "sealed_claim_forbidden" });
         return;
       }
-      const revealed = await claimAndReveal(req.params.id, auth.account_id, reply, now);
+      const revealed = await claimAndReveal(req.params.id, auth.account_id, auth.kind, reply, now);
       if (revealed === null) return;
       await opts.deps.sealedClaimStore.markClaimed(sealed.approvalId, auth.agent_session_id, now);
       const sealedValue = await sealToRecipient(

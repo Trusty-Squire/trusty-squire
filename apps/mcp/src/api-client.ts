@@ -613,6 +613,49 @@ export class ApiClient extends SdkApiClient {
     return this.post("/v1/vault/browser-fill", input);
   }
 
+  async browserOtp(input: {
+    reference?: string;
+    service?: string;
+    name?: string;
+    current_host: string;
+    encrypted_response_public_key: string;
+    approval_id?: string;
+    reason?: string;
+  }): Promise<
+    | {
+        status: "available";
+        reference: string;
+        encrypted_code: string;
+        valid_until: string;
+        period: number;
+      }
+    | {
+        status: "approval_pending";
+        reference: string;
+        approval_id: string;
+        approval_url: string;
+        expires_at: string;
+      }
+    | {
+        status: "denied" | "expired";
+        reference: string;
+        approval_id?: string;
+        reason?: string;
+      }
+    | {
+        status: "unavailable";
+        reference?: string;
+        reason?: string;
+      }
+    | {
+        status: "ambiguous";
+        candidate_count?: number;
+        reason?: string;
+      }
+  > {
+    return this.post("/v1/vault/browser-otp", input);
+  }
+
   // ── Subscriptions ─────────────────────────────────────────
 
   async listSubscriptions(): Promise<{ subscriptions: unknown[] }> {

@@ -23,7 +23,9 @@ import {
 } from "../components/ConsoleIcons";
 import { CredentialFields, type FieldsResult } from "../components/CredentialFields";
 import { Modal } from "../components/Modal";
-import { ApiError, apiGet, apiPatch, apiPost, timeAgo } from "../lib/api";
+import { TotpInput } from "../components/TotpInput";
+import { validateTotpSecret } from "@trusty-squire/vault/totp";
+import { ApiError, apiDelete, apiGet, apiPatch, apiPost, apiPut, timeAgo } from "../lib/api";
 import {
   PasskeyNotEnrolledError,
   REVEAL_TIMEOUT_MS,
@@ -56,6 +58,8 @@ interface Cred {
   allowed_hosts: string[];
   auth_strategy: string | null;
   login_hosts: string[];
+  has_totp?: boolean;
+  require_vouchflow_for_2fa?: boolean;
   favicon_domain: string | null;
   created_at: string;
   last_retrieved_at: string | null;
@@ -1028,6 +1032,8 @@ function CredentialOverflowMenu({
   onCopy,
   onEdit,
   onRotate,
+  onManageTotp,
+  hasTotp = false,
   onVerify,
   onDelete,
 }: {
@@ -1040,6 +1046,8 @@ function CredentialOverflowMenu({
   onCopy: () => void;
   onEdit: () => void;
   onRotate: () => void;
+  onManageTotp?: () => void;
+  hasTotp?: boolean;
   onVerify: () => void;
   onDelete: () => void;
 }) {
@@ -1233,9 +1241,24 @@ function CredentialOverflowMenu({
             <RotateIcon size={14} />
             <span>Rotate</span>
           </button>
+          {onManageTotp !== undefined && (
+            <button
+              ref={(el) => {
+                itemRefs.current[4] = el;
+              }}
+              type="button"
+              role="menuitem"
+              className={styles.credMenuItem}
+              disabled={disabled}
+              onClick={() => run(onManageTotp)}
+            >
+              <VerifyIcon size={14} />
+              <span>{hasTotp ? "Manage 2FA" : "Add 2FA"}</span>
+            </button>
+          )}
           <button
             ref={(el) => {
-              itemRefs.current[4] = el;
+              itemRefs.current[5] = el;
             }}
             type="button"
             role="menuitem"
@@ -1249,7 +1272,7 @@ function CredentialOverflowMenu({
           <div className={styles.credMenuDiv} role="separator" />
           <button
             ref={(el) => {
-              itemRefs.current[5] = el;
+              itemRefs.current[6] = el;
             }}
             type="button"
             role="menuitem"
@@ -1287,6 +1310,7 @@ function useCredentialActions({
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [editingMeta, setEditingMeta] = useState(false);
   const [rotatingSecret, setRotatingSecret] = useState(false);
+  const [managingTotp, setManagingTotp] = useState(false);
 
   const mountedRef = useRef(true);
   const requestSeqRef = useRef(0);
@@ -1524,6 +1548,8 @@ function useCredentialActions({
     setEditingMeta,
     rotatingSecret,
     setRotatingSecret,
+    managingTotp,
+    setManagingTotp,
     hideSecret,
     onShow,
     onCopy,
@@ -1642,6 +1668,18 @@ function CredentialActionFeedback({
           }}
         />
       )}
+
+      {actions.managingTotp && (
+        <ManageTotpModal
+          cred={cred}
+          onClose={() => actions.setManagingTotp(false)}
+          onSaved={(message) => {
+            actions.setManagingTotp(false);
+            actions.onToast(message);
+            actions.onChanged();
+          }}
+        />
+      )}
     </>
   );
 }
@@ -1726,6 +1764,13 @@ function SingleCredentialRow({
                     {cred.label}
                   </span>
                 )}
+                {cred.has_totp === true && (
+                  <span
+                    className={`${styles.tag} ${cred.require_vouchflow_for_2fa !== false ? styles.tagAuth : styles.tagMuted}`}
+                  >
+                    {cred.require_vouchflow_for_2fa !== false ? "2FA · Vouchflow" : "2FA"}
+                  </span>
+                )}
               </span>
               <span className={styles.credMobileMeta}>
                 {primaryHost !== undefined && (
@@ -1754,6 +1799,12 @@ function SingleCredentialRow({
             onCopy={() => void actions.onCopy()}
             onEdit={() => actions.setEditingMeta(true)}
             onRotate={() => actions.setRotatingSecret(true)}
+            {...(cred.auth_strategy === "username_password" || cred.has_totp === true
+              ? {
+                  onManageTotp: () => actions.setManagingTotp(true),
+                  hasTotp: cred.has_totp === true,
+                }
+              : {})}
             onVerify={() => void actions.onCheckHealth()}
             onDelete={() => actions.setConfirmDelete(true)}
           />
@@ -1974,6 +2025,16 @@ function GroupedSubRow({
               <span className={styles.credSubLabelPrefix}>{commonPrefix}</span>
             )}
             {suffix}
+            {cred.has_totp === true && (
+              <>
+                {" "}
+                <span
+                  className={`${styles.tag} ${cred.require_vouchflow_for_2fa !== false ? styles.tagAuth : styles.tagMuted}`}
+                >
+                  {cred.require_vouchflow_for_2fa !== false ? "2FA · Vouchflow" : "2FA"}
+                </span>
+              </>
+            )}
           </span>
           <span className={styles.credSubMeta}>
             {showHost && (
@@ -1997,6 +2058,12 @@ function GroupedSubRow({
           onCopy={() => void actions.onCopy()}
           onEdit={() => actions.setEditingMeta(true)}
           onRotate={() => actions.setRotatingSecret(true)}
+          {...(cred.auth_strategy === "username_password" || cred.has_totp === true
+            ? {
+                onManageTotp: () => actions.setManagingTotp(true),
+                hasTotp: cred.has_totp === true,
+              }
+            : {})}
           onVerify={() => void actions.onCheckHealth()}
           onDelete={() => actions.setConfirmDelete(true)}
         />
@@ -2091,6 +2158,8 @@ function EditMetadataModal({
   const relevantHosts = isLogin ? cred.login_hosts : cred.allowed_hosts;
   const [label, setLabel] = useState(cred.label === "default" ? "" : cred.label);
   const [hostsText, setHostsText] = useState(relevantHosts.join("\n"));
+  const initialRequireVouchflow2fa = cred.require_vouchflow_for_2fa !== false;
+  const [requireVouchflow2fa, setRequireVouchflow2fa] = useState(initialRequireVouchflow2fa);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -2104,6 +2173,9 @@ function EditMetadataModal({
     if (nextLabel !== cred.label) changes.label = nextLabel;
     if (hostsChanged) {
       changes[isLogin ? "login_hosts" : "allowed_hosts"] = { mode: "replace", hosts };
+    }
+    if (isLogin && cred.has_totp === true && requireVouchflow2fa !== initialRequireVouchflow2fa) {
+      changes.require_vouchflow_for_2fa = requireVouchflow2fa;
     }
     if (Object.keys(changes).length === 0) {
       onClose();
@@ -2157,7 +2229,7 @@ function EditMetadataModal({
       }
       setBusy(false);
     }
-  }, [cred, hostsText, isLogin, label, onClose, onSaved]);
+  }, [cred, hostsText, initialRequireVouchflow2fa, isLogin, label, onClose, onSaved, requireVouchflow2fa]);
 
   return (
     <Modal
@@ -2199,6 +2271,29 @@ function EditMetadataModal({
               : "Hosts where Trusty Squire may inject this credential. One per line."}
           </span>
         </div>
+        {isLogin && cred.has_totp === true && (
+          <div className="field">
+            <label
+              htmlFor={`edit-vouchflow-2fa-${cred.id}`}
+              style={{ display: "flex", alignItems: "flex-start", gap: "8px", cursor: "pointer" }}
+            >
+              <input
+                id={`edit-vouchflow-2fa-${cred.id}`}
+                type="checkbox"
+                checked={requireVouchflow2fa}
+                onChange={(e) => setRequireVouchflow2fa(e.target.checked)}
+                disabled={busy}
+                style={{ width: "auto", marginTop: "3px" }}
+              />
+              <span>Require Vouchflow passkey approval for 2FA codes</span>
+            </label>
+            <span className="field-hint">
+              {requireVouchflow2fa
+                ? "Your phone approves each 2FA code before filling (recommended for sensitive accounts)."
+                : "Agents fill 2FA codes automatically on allowed sign-in hosts without prompting you."}
+            </span>
+          </div>
+        )}
         <div className="form-actions">
           <button
             className="btn-primary"
@@ -2279,6 +2374,116 @@ function RotateSecretModal({
             {busy ? "Rotating…" : "Replace secret"}
           </button>
           <button className="btn-secondary" type="button" onClick={onClose}>
+            Cancel
+          </button>
+        </div>
+      </div>
+    </Modal>
+  );
+}
+
+/**
+ * Add, replace, or remove a login's TOTP authenticator key without forcing
+ * the user to re-enter their saved username or password.
+ */
+function ManageTotpModal({
+  cred,
+  onClose,
+  onSaved,
+}: {
+  cred: Cred;
+  onClose: () => void;
+  onSaved: (message: string) => void;
+}) {
+  const hasTotp = cred.has_totp === true;
+  const [totpSecret, setTotpSecret] = useState("");
+  const [requireVouchflow, setRequireVouchflow] = useState(
+    hasTotp ? cred.require_vouchflow_for_2fa !== false : true,
+  );
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const name = cred.service ?? "credential";
+
+  const save = useCallback(async () => {
+    const checked = validateTotpSecret(totpSecret);
+    if (!checked.ok) {
+      setError(
+        checked.error === "unsupported_otp_type"
+          ? "Counter-based (HOTP) keys aren't supported — use a time-based (TOTP) authenticator key."
+          : "Enter a valid Base32 setup key or otpauth://totp/… URI.",
+      );
+      return;
+    }
+    setBusy(true);
+    setError(null);
+    try {
+      await apiPut(`/v1/vault/credentials/${cred.id}/totp`, {
+        totp_secret: checked.normalized,
+        ...(!hasTotp ? { require_vouchflow_for_2fa: requireVouchflow } : {}),
+      });
+      onSaved(hasTotp ? `Updated 2FA authenticator for ${name}.` : `Added 2FA authenticator for ${name}.`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Couldn't save 2FA authenticator.");
+      setBusy(false);
+    }
+  }, [cred.id, hasTotp, name, onSaved, requireVouchflow, totpSecret]);
+
+  const remove = useCallback(async () => {
+    setBusy(true);
+    setError(null);
+    try {
+      await apiDelete(`/v1/vault/credentials/${cred.id}/totp`);
+      onSaved(`Removed 2FA authenticator for ${name}.`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Couldn't remove 2FA authenticator.");
+      setBusy(false);
+    }
+  }, [cred.id, name, onSaved]);
+
+  return (
+    <Modal
+      title={`${hasTotp ? "Manage" : "Add"} 2FA · ${name}`}
+      subtitle={
+        hasTotp
+          ? "Replace or remove this login's authenticator key without touching its saved password. To change Vouchflow gating, use Edit."
+          : "Attach a time-based authenticator key so agents can clear 2FA without exposing the seed. Your saved password stays untouched."
+      }
+      onClose={onClose}
+    >
+      <div className="form">
+        {error !== null && <div className="form-err">{error}</div>}
+        <TotpInput
+          id={`manage-totp-${cred.id}`}
+          value={totpSecret}
+          onChange={setTotpSecret}
+          {...(!hasTotp
+            ? {
+                requireVouchflow,
+                onRequireVouchflowChange: setRequireVouchflow,
+              }
+            : {})}
+          disabled={busy}
+        />
+        <div className="form-actions">
+          <button
+            className="btn-primary"
+            type="button"
+            onClick={() => void save()}
+            disabled={busy || totpSecret.trim() === ""}
+          >
+            {busy ? "Saving…" : hasTotp ? "Replace 2FA key" : "Save 2FA key"}
+          </button>
+          {hasTotp && (
+            <button
+              className="btn-danger"
+              type="button"
+              onClick={() => void remove()}
+              disabled={busy}
+            >
+              Remove 2FA
+            </button>
+          )}
+          <button className="btn-secondary" type="button" onClick={onClose} disabled={busy}>
             Cancel
           </button>
         </div>
