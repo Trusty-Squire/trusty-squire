@@ -31,11 +31,13 @@
 import process from "node:process";
 import {
   namedProfilesRootDir,
+  resolveDefaultProfileDir,
   resolveNamedProfileDir,
   validateNamedProfileSlug,
 } from "../bot/profile-path.js";
 import { readProfileSignInRecord, resolveDefaultDurableProfile } from "../bot/provider-identity.js";
-import { hasNamedProfileBinding, readBrokerAccountBinding } from "../bot/broker/account-binding.js";
+import { readBrokerAccountBinding } from "../bot/broker/account-binding.js";
+import { migrateLegacyDefaultProfile } from "../bot/broker/profile-migration.js";
 import { cpSync, mkdirSync, rmdirSync, rmSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
@@ -62,6 +64,7 @@ import { prepareCeremonyRelogin, type CeremonyView } from "../bot/broker/ceremon
 import { namedTunnelConfig, printRemoteSignInBanner } from "../bot/xvfb-display.js";
 import { type OAuthProviderId } from "../bot/oauth-providers.js";
 import {
+  acquireProfileOperationGuard,
   CHROME_PROFILE_DIR,
   currentProfileHolderPid,
   PROFILE_BUSY_MESSAGE,
@@ -285,6 +288,9 @@ function parseArgs(argv: string[]): Argv {
         if (flag === "--new-profile" && (!value || value.startsWith("-"))) {
           rejectUsage("--new-profile requires a name. Use --new-profile=<name>.");
         }
+        if (value === "default") {
+          rejectUsage('The name "default" is reserved for the main profile. Omit the profile flag.');
+        }
         try {
           profileName = validateNamedProfileSlug(value);
         } catch {
@@ -350,12 +356,9 @@ function parseArgs(argv: string[]): Argv {
       );
     }
   }
-  if (seen.has("--new-profile") && profileName === "default") {
-    rejectUsage('The name "default" is reserved. Use --profile-name=default to connect it.');
-  }
   const args: Argv = {
     ...(profileName ? { explicitProfileName: profileName } : {}),
-    ...(profileName && profileName !== "default" ? { profileName } : {}),
+    ...(profileName ? { profileName } : {}),
     ...(seen.has("--new-profile") ? { newProfile: true } : {}),
     command: showHelp ? "help" : parsedCommand,
     apiBase: DEFAULT_API_BASE,
@@ -577,38 +580,19 @@ function latestSignIn(history?: Readonly<Record<string, string>>): string | null
   return entries[0]?.[0] ?? null;
 }
 
-async function profileSession(
-  storage: Awaited<ReturnType<typeof openSessionStorage>>,
-  binding: string | null,
-  named: boolean,
-  explicitAccountId?: string,
-): Promise<SessionData | null> {
-  if (named) return binding ? storage.readAccountFile(binding) : null;
-  const session = await storage.read(binding ?? explicitAccountId);
-  if (binding) return session?.account_id === binding ? session : null;
-  // The legacy pointer follows the last sign-in, including named profiles.
-  if (session?.account_id && (await hasNamedProfileBinding(session.account_id))) return null;
-  return session;
-}
-
 async function listProfiles(json = false): Promise<void> {
+  await migrateLegacyDefaultProfile().catch(() => undefined);
   const storage = await openSessionStorage();
   const local = await resolveDefaultDurableProfile({ defaultProfileDir: CHROME_PROFILE_DIR });
   const profiles = await Promise.all(
     local.profiles
-      .filter((p) => p.name !== "default")
       .map(async (p) => {
         const dir = p.name ? resolveNamedProfileDir(p.name) : CHROME_PROFILE_DIR;
         const [binding, metadata] = await Promise.all([
           readBrokerAccountBinding(dir),
           readProfileSignInRecord(dir),
         ]);
-        const session = await profileSession(
-          storage,
-          binding,
-          Boolean(p.name),
-          process.env.TRUSTY_SQUIRE_ACCOUNT_ID,
-        ).catch(() => null);
+        const session = binding === null ? null : await storage.readAccountFile(binding).catch(() => null);
         const account = binding ?? session?.account_id ?? null;
         const record = metadata?.accountId && metadata.accountId !== account ? null : metadata;
         return {
@@ -659,12 +643,15 @@ async function listProfiles(json = false): Promise<void> {
 function reserveProfile(name: string): string {
   const dir = resolveNamedProfileDir(name);
   mkdirSync(namedProfilesRootDir(), { recursive: true, mode: 0o700 });
+  const lease = acquireProfileOperationGuard(dir);
   try {
     mkdirSync(dir, { mode: 0o700 });
     return dir;
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
     throw new Error(`Profile "${name}" already exists. Use --profile-name=${name} to connect it.`);
+  } finally {
+    lease.release();
   }
 }
 
@@ -787,20 +774,21 @@ async function connect(args: Argv, argv: readonly string[] = []): Promise<void> 
       }
     }
     const brokerProfileDir = profilePathIdentity(
-      args.explicitProfileName ? CHROME_PROFILE_DIR : context.profileDir,
+      args.explicitProfileName ? CHROME_PROFILE_DIR : resolveDefaultProfileDir(context.profileDir, CHROME_PROFILE_DIR),
     );
     const canonicalProfileDir = args.profileName
       ? resolveNamedProfileDir(args.profileName)
       : brokerProfileDir;
     const binding = await readBrokerAccountBinding(canonicalProfileDir);
     if (binding) context.accountId = binding;
-    else if (args.profileName) delete context.accountId;
+    else delete context.accountId;
     reportProfileDir = canonicalProfileDir;
     const agentConfigs: AgentConfigPlan[] = targetAgents.map((agent) => ({
       target: agent.target,
       configPath: agent.config_path(),
       skillPath: agent.skill_path(),
       profileDir: brokerProfileDir,
+      ...(args.profileName !== undefined ? { profileName: args.profileName } : {}),
       agentIdentity: targetAgents.length === 1 ? context.agentIdentity : agent.target,
       ...(!explicitTarget ? { preserveExistingBinding: true } : {}),
     }));
@@ -1016,7 +1004,7 @@ async function settleAlreadyConnected(
   accountId: string | undefined,
 ): Promise<boolean> {
   if (args.forceRelogin || args.newProfile || (args.profileName && !accountId)) return false;
-  const preflight = await checkAlreadyProvisioned(profileDir, accountId, args.profileName);
+  const preflight = await checkAlreadyProvisioned(profileDir, args.profileName);
   if (preflight.kind === "ceremony") return false;
   const settledAccount = preflight.session.account_id;
   await hydrateArgsFromStoredPreferences(args, settledAccount);
@@ -1547,17 +1535,13 @@ type CheckedConnectPreflight =
 
 async function checkAlreadyProvisioned(
   profileDir: string,
-  accountId?: string,
   profileName?: string,
 ): Promise<CheckedConnectPreflight> {
   try {
+    const binding = await readBrokerAccountBinding(profileDir);
+    if (binding === null) return { kind: "ceremony" };
     const storage = await openSessionStorage();
-    const session = await profileSession(
-      storage,
-      await readBrokerAccountBinding(profileDir),
-      Boolean(profileName),
-      accountId,
-    );
+    const session = await storage.readAccountFile(binding);
     if (
       session === null ||
       !session.machine_token ||
@@ -1780,7 +1764,7 @@ function printHelp(): void {
   console.warn("");
   console.warn(`${chalk.bold("Flags for connect")}`);
   console.warn(
-    "  --profile-name=<name>          select a profile (alias --profile, default: default)",
+    "  --profile-name=<name>          select a named profile (alias --profile)",
   );
   console.warn("  --new-profile=<name>           create a profile with a unique name");
   console.warn(`  --target=<${Object.keys(AGENTS).join("|")}>`);

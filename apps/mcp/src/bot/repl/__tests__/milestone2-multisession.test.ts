@@ -2555,17 +2555,16 @@ describe("Milestone 2: CLI flag parsing for --profile and --ephemeral", () => {
     ["exec", ["--ephemeral"]],
     ["repl", ["--ephemeral"]],
   ] as const)(
-    "does not use the TRUSTY_SQUIRE_PROFILE account for %s %j",
+    "uses the selected browser binding for %s %j",
     async (command, flags) => {
-      const dir = resolveNamedProfileDir("office");
-      mkdirSync(dir, { recursive: true });
-      writeFileSync(
-        brokerAccountBindingPath(dir),
-        JSON.stringify({ version: 1, accountId: "office" }),
-      );
       const storage = await openSessionStorage();
-      // "home" is written last, so it is the current account.
-      for (const id of ["office", "home"]) {
+      for (const [dir, id] of [
+        [process.env.TRUSTY_SQUIRE_PROFILE_DIR!, "home"],
+        [resolveNamedProfileDir("work"), "work"],
+        [resolveNamedProfileDir("office"), "office"],
+      ] as const) {
+        mkdirSync(dir, { recursive: true });
+        writeFileSync(brokerAccountBindingPath(dir), JSON.stringify({ version: 1, accountId: id }));
         await storage.write({
           account_id: id,
           api_base_url: "https://api.invalid",
@@ -2592,7 +2591,7 @@ describe("Milestone 2: CLI flag parsing for --profile and --ephemeral", () => {
         });
         expect(opened).toHaveBeenCalledTimes(1);
         expect(opened.mock.calls[0]![0]).toMatchObject({
-          account: expect.objectContaining({ accountId: "home" }),
+          account: expect.objectContaining({ accountId: flags[0] === "--profile" ? "work" : "home" }),
         });
         expect(opened.mock.calls[0]![0].profile).not.toBe("office");
       } finally {

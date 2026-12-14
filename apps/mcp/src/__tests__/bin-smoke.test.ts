@@ -276,15 +276,18 @@ describe("launched through a bin symlink", () => {
   it("stdio survives malformed flat-verb arguments and a deleted action union", async () => {
     const link = await linkTo("mcp-server-malformed-actions.js");
     const home = path.join(tmpDir, "malformed-actions-home");
-    await fs.mkdir(path.join(home, ".config", "trusty-squire"), { recursive: true });
+    const store = new SessionStore(path.join(home, ".config", "trusty-squire", "session.json"));
+    await store.write({
+      account_id: "smoke-account",
+      api_base_url: "http://127.0.0.1:1",
+      agent_session_token: "test-session-token",
+      saved_at: new Date().toISOString(),
+    });
+    const profile = path.join(home, ".trusty-squire", "chrome-profile");
+    await fs.mkdir(profile, { recursive: true, mode: 0o700 });
     await fs.writeFile(
-      path.join(home, ".config", "trusty-squire", "session.json"),
-      JSON.stringify({
-        account_id: "smoke-account",
-        api_base_url: "http://127.0.0.1:1",
-        agent_session_token: "test-session-token",
-        saved_at: new Date().toISOString(),
-      }),
+      path.join(profile, "trusty-squire-broker-account.json"),
+      JSON.stringify({ version: 1, accountId: "smoke-account" }),
     );
 
     const replies = await mcpConversation(link, home, [
@@ -563,10 +566,11 @@ async function startSmokeMcp(home: string): Promise<{ close(): Promise<void> }> 
   const socket = sharedMcpSocketPath(home, profile);
   await fs.mkdir(path.dirname(socket), { recursive: true, mode: 0o700 });
   return await listenSharedMcp(
-    new OperatorBroker({ registryBaseUrl: "http://unused.test" }),
+    new OperatorBroker({ registryBaseUrl: "http://unused.test", defaultProfileDir: profile }),
     socket,
-    () =>
+    (options) =>
       createSessionGuard({
+        ...options,
         openStorage: async () =>
           new SessionStore(path.join(home, ".config", "trusty-squire", "session.json")),
       }),

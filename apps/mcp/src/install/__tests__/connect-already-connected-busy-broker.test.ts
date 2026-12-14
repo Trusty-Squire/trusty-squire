@@ -30,6 +30,8 @@ import path from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 
 import { captureMachineChannel } from "../../__tests__/machine-channel.js";
+import { SessionStore } from "../../session.js";
+import { brokerAccountBindingPath } from "../../bot/broker/account-binding.js";
 import { connect } from "../cli.js";
 import { listenBroker } from "../../bot/broker/transport.js";
 import { googleSessionFromFeed } from "../../bot/google-login.js";
@@ -154,17 +156,21 @@ beforeEach(async () => {
     "fetch",
     vi.fn(async () => new Response(null, { status: 200 })),
   );
-  await fs.mkdir(path.join(process.env.XDG_CONFIG_HOME, "trusty-squire"), { recursive: true });
+  const pairedProfileDir = profileDir;
+  await fs.mkdir(pairedProfileDir, { recursive: true });
   await fs.writeFile(
-    path.join(process.env.XDG_CONFIG_HOME, "trusty-squire", "session.json"),
-    JSON.stringify({
-      api_base_url: "https://api.example.test",
-      saved_at: "2026-09-04T00:00:00.000Z",
-      machine_token: "machine-token",
-      agent_session_token: "agent-token",
-      account_id: "account-id",
-    }),
+    brokerAccountBindingPath(pairedProfileDir),
+    JSON.stringify({ version: 1, accountId: "account-id" }),
   );
+  const storage = new SessionStore(path.join(process.env.XDG_CONFIG_HOME, "trusty-squire", "session.json"));
+  await storage.write({
+    api_base_url: "https://api.example.test",
+    saved_at: "2026-09-04T00:00:00.000Z",
+    machine_token: "machine-token",
+    agent_session_token: "agent-token",
+    account_id: "account-id",
+  });
+
 });
 
 afterEach(async () => {
@@ -454,7 +460,7 @@ it("excludes expired cookies from informational providers while still settling c
 });
 
 async function recordConnectedProviders(providers: string[]): Promise<string> {
-  const sessionPath = path.join(process.env.XDG_CONFIG_HOME!, "trusty-squire", "session.json");
+  const sessionPath = path.join(process.env.XDG_CONFIG_HOME!, "trusty-squire", "sessions", "account-id.json");
   const stored = JSON.parse(await fs.readFile(sessionPath, "utf8")) as Record<string, unknown>;
   await fs.writeFile(sessionPath, JSON.stringify({ ...stored, connected_providers: providers }));
   return sessionPath;

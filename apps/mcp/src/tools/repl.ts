@@ -9,6 +9,7 @@ import type { ReplTurnDispatchSummary } from "../bot/repl/protocol.js";
 import type { OperatorRpcTransport } from "../bot/broker/forwarder.js";
 import { BrokerRefusal } from "../bot/broker/refusal.js";
 import type { BrokerNotifier } from "../bot/broker/transport.js";
+import { normalizeProfileSelection } from "../bot/profile-path.js";
 import { validateNamedProfileSlug } from "../bot/profile.js";
 import {
   createWireReplWorkerHost,
@@ -35,7 +36,6 @@ export const replInputSchema = z
       ),
     profile: z
       .string()
-      .min(1)
       .max(256)
       .optional()
       .describe(
@@ -79,6 +79,7 @@ export type ReplToolInput = z.infer<typeof replInputSchema>;
 
 export interface ReplToolResult {
   readonly ok: boolean;
+  readonly profile: string;
   readonly status?: "needs_owner_action";
   readonly needsOwnerAction?: NeedsOwnerActionStatus;
   readonly sessionId?: string;
@@ -97,6 +98,7 @@ export interface ReplToolResult {
 export type ReplCapableForwarder = Partial<OperatorRpcTransport>;
 
 export interface ReplExecutionContext {
+  readonly profile?: ReplProfile;
   readonly requestId?: string;
   readonly signal?: AbortSignal;
   readonly notifyUser?: BrokerNotifier;
@@ -213,7 +215,14 @@ function extractNeedsOwnerAction(
  * instances keyed by broker `sessionId`. Host creation is serialized per
  * session so overlapping turns never spawn duplicate worker processes.
  */
+interface ReplProfile {
+  readonly name: string;
+  readonly accountProfile: string;
+  readonly sessionId?: string;
+}
+
 export class ReplToolRuntime {
+  private readonly profiles = new Map<string, ReplProfile>();
   private readonly hostPromises = new Map<string, Promise<ReplWorkerHost>>();
   private readonly closingSessions = new Set<string>();
   private closed = false;
@@ -221,7 +230,30 @@ export class ReplToolRuntime {
   constructor(
     private readonly transport: ReplCapableForwarder,
     private readonly hostOptions?: WireReplWorkerHostOptions,
+    private readonly defaultProfile = "default",
   ) {}
+
+  profileFor(args: ReplToolInput): ReplProfile {
+    const requested = normalizeProfileSelection(args.profile);
+    const continuesSession =
+      args.url === undefined && requested === undefined && args.ephemeral !== true;
+    const sessionId = args.sessionId ??
+      (continuesSession ? (this.transport.defaultSessionId?.() ?? "") : undefined);
+    if (sessionId !== undefined) {
+      return {
+        ...(this.profiles.get(sessionId) ?? {
+          name: this.defaultProfile,
+          accountProfile: this.defaultProfile,
+        }),
+        sessionId,
+      };
+    }
+    if (args.ephemeral === true) {
+      return { name: "ephemeral", accountProfile: this.defaultProfile };
+    }
+    const name = requested ?? this.defaultProfile;
+    return { name, accountProfile: name };
+  }
 
   private assertNotClosing(sessionId: string): void {
     if (this.closingSessions.has(sessionId)) {
@@ -278,9 +310,9 @@ export class ReplToolRuntime {
         "Cannot combine named durable profile with ephemeral: true",
       );
     }
-    if (args.profile !== undefined) {
-      // Strictly validate slug before contacting the broker or touching disk.
-      validateNamedProfileSlug(args.profile);
+    const requestedProfile = normalizeProfileSelection(args.profile);
+    if (requestedProfile !== undefined && requestedProfile !== "default") {
+      validateNamedProfileSlug(requestedProfile);
     }
     let normalizedAllowedCookieOrigins: string[] | undefined;
     if (args.allowedCookieOrigins !== undefined) {
@@ -307,7 +339,8 @@ export class ReplToolRuntime {
     // 2. Resolve or open broker session. Receipts and owner actions produced
     //    before the turn (navigation to `url`, open landing) are carried into
     //    the turn result so a captcha hand-off is never dropped.
-    let sessionId = "";
+    const profile = ctx.profile ?? this.profileFor(args);
+    let sessionId = profile.sessionId ?? "";
     const preTurnReceipts: BrokerCallReceipt[] = [];
     let openOwnerAction: NeedsOwnerActionStatus | undefined;
     if (args.sessionId !== undefined) {
@@ -338,7 +371,7 @@ export class ReplToolRuntime {
         );
       }
       const openOpts = {
-        ...(args.profile !== undefined ? { profile: args.profile } : {}),
+        ...(requestedProfile !== undefined ? { profile: requestedProfile } : {}),
         ...(args.ephemeral === true ? { ephemeral: true } : {}),
         ...(normalizedAllowedCookieOrigins !== undefined
           ? { allowedCookieOrigins: normalizedAllowedCookieOrigins }
@@ -390,6 +423,7 @@ export class ReplToolRuntime {
         };
         return {
           ok: false,
+          profile: profile.name,
           status: "needs_owner_action",
           needsOwnerAction,
           value: opened.observation,
@@ -404,9 +438,8 @@ export class ReplToolRuntime {
         };
       }
       sessionId = opened.sessionId;
+      this.profiles.set(sessionId, profile);
       openOwnerAction = landingOwnerAction(opened.observation, `${requestId}:open`);
-    } else {
-      sessionId = this.transport.defaultSessionId?.() ?? "";
     }
 
     // 3. Run the turn in the OS-confined REPL worker over broker wire `rpc`.
@@ -528,8 +561,10 @@ export class ReplToolRuntime {
         await host.close().catch(() => undefined);
       }
     }
+    if (closed || sessionExpired) this.profiles.delete(sessionId);
     return {
       ok: turn.ok,
+      profile: profile.name,
       ...(needsOwnerAction !== undefined
         ? { status: "needs_owner_action" as const, needsOwnerAction }
         : {}),
@@ -549,6 +584,7 @@ export class ReplToolRuntime {
 
   async closeAll(): Promise<void> {
     this.closed = true;
+    this.profiles.clear();
     const pendingEntries = [...this.hostPromises.values()];
     this.hostPromises.clear();
     await Promise.allSettled(

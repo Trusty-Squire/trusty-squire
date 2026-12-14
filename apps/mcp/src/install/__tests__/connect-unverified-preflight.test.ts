@@ -27,6 +27,8 @@ vi.mock("../../bot/profile.js", async (importOriginal) => {
   };
 });
 
+import { SessionStore } from "../../session.js";
+import { brokerAccountBindingPath } from "../../bot/broker/account-binding.js";
 import { connect } from "../cli.js";
 import { AGENTS } from "../agents.js";
 
@@ -44,17 +46,21 @@ beforeEach(async () => {
     "fetch",
     vi.fn(async () => new Response(null, { status: 200 })),
   );
-  await fs.mkdir(path.join(process.env.XDG_CONFIG_HOME, "trusty-squire"), { recursive: true });
+  const pairedProfileDir = process.env.TRUSTY_SQUIRE_PROFILE_DIR!;
+  await fs.mkdir(pairedProfileDir, { recursive: true });
   await fs.writeFile(
-    path.join(process.env.XDG_CONFIG_HOME, "trusty-squire", "session.json"),
-    JSON.stringify({
-      api_base_url: "https://api.example.test",
-      saved_at: "2026-09-04T00:00:00.000Z",
-      machine_token: "machine-token",
-      agent_session_token: "agent-token",
-      account_id: "account-id",
-    }),
+    brokerAccountBindingPath(pairedProfileDir),
+    JSON.stringify({ version: 1, accountId: "account-id" }),
   );
+  const storage = new SessionStore(path.join(process.env.XDG_CONFIG_HOME, "trusty-squire", "session.json"));
+  await storage.write({
+    api_base_url: "https://api.example.test",
+    saved_at: "2026-09-04T00:00:00.000Z",
+    machine_token: "machine-token",
+    agent_session_token: "agent-token",
+    account_id: "account-id",
+  });
+
 });
 
 afterEach(async () => {

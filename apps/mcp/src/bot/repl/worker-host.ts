@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { execFileSync, spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import {
@@ -93,6 +94,7 @@ export interface ReplWorkerHostOptions {
 }
 
 interface ActiveTurn {
+  readonly dispatchRpc: NonNullable<ReplWorkerHostOptions["dispatchRpc"]>;
   readonly turnId: string;
   timer: ReturnType<typeof setTimeout> | null;
   cpuPoll: ReturnType<typeof setInterval> | null;
@@ -819,7 +821,7 @@ export class ReplWorkerHost {
     this.pendingRpcCount += 1;
     turn.pendingRpcCount += 1;
     try {
-      const dispatched = await this.dispatchRpcFn(callId, method, params);
+      const dispatched = await turn.dispatchRpc(callId, method, params);
       // Record turn-level mutation accounting BEFORE any receipt truncation can drop earlier receipts.
       if (!isProvenNonMutatingReceipt(dispatched.receipt)) {
         turn.mutationMayHaveDispatched = true;
@@ -1107,6 +1109,9 @@ export class ReplWorkerHost {
 
     return await new Promise<ReplTurnResult>((resolve) => {
       const turn: ActiveTurn = {
+        // Worker stdout is shared across turns. Restore the current call's
+        // context when dispatching an RPC from that stream.
+        dispatchRpc: AsyncLocalStorage.bind(this.dispatchRpcFn),
         turnId,
         timer: null,
         cpuPoll: null,

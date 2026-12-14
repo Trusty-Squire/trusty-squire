@@ -143,7 +143,6 @@ describe.runIf(CHROME_BINARY !== null)(
         const operator = new OperatorBroker({
           registryBaseUrl: originA,
           defaultProfileDir: profileDir,
-          pinDefaultProfileDir: true,
           squirewrightHeadless: true,
           cookieFlushHoldMs: 50,
         });
@@ -362,7 +361,6 @@ describe.runIf(CHROME_BINARY !== null)(
         const operator1 = new OperatorBroker({
           registryBaseUrl: apiSrv.origin,
           defaultProfileDir: profileDir,
-          pinDefaultProfileDir: true,
           squirewrightHeadless: true,
           cookieFlushHoldMs: 50,
         });
@@ -452,7 +450,6 @@ describe.runIf(CHROME_BINARY !== null)(
         const operator2 = new OperatorBroker({
           registryBaseUrl: apiSrv.origin,
           defaultProfileDir: profileDir,
-          pinDefaultProfileDir: true,
           squirewrightHeadless: true,
           cookieFlushHoldMs: 50,
         });
@@ -699,7 +696,6 @@ describe.runIf(CHROME_BINARY !== null)(
           registryBaseUrl: "http://127.0.0.1:1",
           cdpEndpoint: cdpWsUrl,
           defaultProfileDir: localProfileDir,
-          pinDefaultProfileDir: true,
           squirewrightHeadless: true,
         });
         cleanups.push(() => operator.shutdown());

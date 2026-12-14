@@ -192,12 +192,9 @@ describe("parseArgs --force-relogin", () => {
 });
 
 describe("strict command flags", () => {
-  it("selects named, default and new profiles", () => {
+  it("selects named and new profiles", () => {
     for (const flag of ["--profile", "--profile-name"]) {
       expect(parseArgs(["connect", flag + "=work"]).profileName).toBe("work");
-      const explicit = parseArgs(["connect", flag, "default"]);
-      expect(explicit.profileName).toBeUndefined();
-      expect(explicit.explicitProfileName).toBe("default");
     }
     for (const flags of [["--new-profile=work"], ["--new-profile", "work"]]) {
       expect(parseArgs(["connect", ...flags])).toMatchObject({
@@ -222,10 +219,6 @@ describe("strict command flags", () => {
         profileName: "foo",
       });
       expect(parseArgs(["connect", "--profile-name=work"]).profileName).toBe("work");
-      expect(parseArgs(["connect", "--profile", "default"])).toMatchObject({
-        explicitProfileName: "default",
-      });
-      expect(parseArgs(["connect", "--profile", "default"]).profileName).toBeUndefined();
       expect(parseArgs(["logout"]).profileName).toBeUndefined();
 
       vi.stubEnv("TRUSTY_SQUIRE_PROFILE", "default");
@@ -283,7 +276,10 @@ describe("strict command flags", () => {
     })),
     { argv: ["connect", "--new-profile"], message: "requires a name" },
     { argv: ["connect", "--new-profile", "--json"], message: "requires a name" },
-    { argv: ["connect", "--new-profile=default"], message: "reserved" },
+    ...["--new-profile", "--profile-name", "--profile"].map((flag) => ({
+      argv: ["connect", `${flag}=default`],
+      message: "reserved",
+    })),
     { argv: ["connect", "--new-profile=../bad"], message: "Invalid profile" },
     { argv: ["connect", "--new-profile=UPPER"], message: "Invalid profile" },
     { argv: ["connect", "--new-profile=work", "--profile-name=work"], message: "cannot be combined" },
@@ -414,7 +410,7 @@ async function expectDeprecatedExit(argv: string[]): Promise<string> {
   }
 }
 
-it("lists local identities and marks the most recent sign-in without printing paths or tokens", async () => {
+it("lists local identities and marks the configured default without printing paths or tokens", async () => {
   const output = vi.spyOn(console, "log").mockImplementation(() => {});
   try {
     await runCli(["profiles"]);
@@ -452,7 +448,7 @@ it("lists local identities and marks the most recent sign-in without printing pa
         {
           name: "default",
           connected: false,
-          is_default: false,
+          is_default: true,
           account_id: null,
           google_email: null,
           github_username: null,
@@ -461,7 +457,7 @@ it("lists local identities and marks the most recent sign-in without printing pa
         {
           name: "work",
           connected: true,
-          is_default: true,
+          is_default: false,
           account_id: "acct_work",
           google_email: null,
           github_username: "worker",
@@ -472,7 +468,7 @@ it("lists local identities and marks the most recent sign-in without printing pa
     output.mockClear();
     await runCli(["profiles"]);
     expect(output.mock.calls.flat().join("\n")).toBe(
-      "Trusty Squire\n\n  default  not connected\n* work     @worker   connected",
+      "Trusty Squire\n\n* default  not connected\n  work     @worker   connected",
     );
     await recordProfileSignIn(work, { signedInAt, signedInGoogleEmails: ["prior@example.com"] });
     await recordProfileSignIn(work, {
@@ -482,7 +478,7 @@ it("lists local identities and marks the most recent sign-in without printing pa
     output.mockClear();
     await runCli(["profiles"]);
     expect(output.mock.calls.flat().join("\n")).toContain(
-      "* work     current@example.com   connected",
+      "  work     current@example.com   connected",
     );
 
     const storage = await openSessionStorage();
@@ -491,7 +487,7 @@ it("lists local identities and marks the most recent sign-in without printing pa
     output.mockClear();
     await runCli(["profiles", "--json"]);
     expect(JSON.parse(output.mock.calls[0]![0]).profiles).toMatchObject([
-      { name: "default", account_id: "acct_legacy", connected: true },
+      { name: "default", account_id: null, connected: false },
       { name: "work", account_id: "acct_work", connected: false },
     ]);
   } finally {

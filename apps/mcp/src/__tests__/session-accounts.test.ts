@@ -342,17 +342,19 @@ describe("two concurrent servers, two accounts", () => {
     expect(await b.inspect()).toEqual({ problem: null });
   });
 
-  it("a server with no account in its launch env adopts the account it reads", async () => {
+  it("reads no current-account pointer when the main profile is unbound", async () => {
     const store = new SessionStore(tmpFile);
     await store.write(entry(ACCOUNT_A, "tok_a"));
-    const legacy = guardFor(undefined, 1905550);
-    expect(legacy.boundAccountId()).toBeNull();
-    expect(await legacy.bind()).toMatchObject({ agent_session_token: "tok_a" });
-    expect(legacy.boundAccountId()).toBe(ACCOUNT_A);
-
-    // Having adopted A, a later connect under B does not move it.
-    await store.write(entry(ACCOUNT_B, "tok_b"));
-    expect(await legacy.bind()).toMatchObject({ agent_session_token: "tok_a" });
+    const read = vi.spyOn(store, "read");
+    const guard = createSessionGuard({
+      accountId: undefined,
+      profile: null,
+      profileDirectory: () => path.join(path.dirname(tmpFile), "unbound-profile"),
+      openStorage: async () => store,
+    });
+    expect(await guard.bind()).toBeNull();
+    expect(guard.boundAccountId()).toBeNull();
+    expect(read).not.toHaveBeenCalled();
   });
 
   it("fails loudly when its own account entry is removed, naming what is installed", async () => {

@@ -16,7 +16,7 @@ export const RELAY_PROFILE_ACK_METHOD = "notifications/trusty-squire/relay_profi
 export interface RelayIdentity {
   readonly agentId: string;
   readonly profile?: string;
-  /** The caller's TRUSTY_SQUIRE_ACCOUNT_ID; wins over the profile's binding. */
+  /** Legacy launch-time account field, accepted for wire compatibility. */
   readonly accountId?: string;
 }
 

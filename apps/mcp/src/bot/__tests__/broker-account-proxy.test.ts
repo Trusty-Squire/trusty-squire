@@ -179,7 +179,6 @@ describe("OperatorBroker account browser proxy & TRUSTY_SQUIRE_PROXY_URL", () =>
     const broker = new OperatorBroker({
       registryBaseUrl: "http://unused.test",
       defaultProfileDir: profileDir,
-      pinDefaultProfileDir: true,
       apiFactory: () => ({ getBrowserProxy }) as unknown as ApiClient,
       squirewrightDriverFactory: async (ctx) => {
         receivedProxies.push({
@@ -300,7 +299,6 @@ describe("OperatorBroker account browser proxy & TRUSTY_SQUIRE_PROXY_URL", () =>
     const broker = new OperatorBroker({
       registryBaseUrl: "http://unused.test",
       defaultProfileDir: profileDir,
-      pinDefaultProfileDir: true,
       apiFactory: () => ({ getBrowserProxy }) as unknown as ApiClient,
       squirewrightDriverFactory: async (ctx) => {
         receivedProxies.push(ctx.proxy);
@@ -420,7 +418,6 @@ describe("OperatorBroker account browser proxy & TRUSTY_SQUIRE_PROXY_URL", () =>
     const broker = new OperatorBroker({
       registryBaseUrl: "http://unused.test",
       defaultProfileDir: profileDir,
-      pinDefaultProfileDir: true,
       apiFactory: () => ({ getBrowserProxy }) as unknown as ApiClient,
     });
     brokers.push(broker);
@@ -493,7 +490,6 @@ describe("OperatorBroker account browser proxy & TRUSTY_SQUIRE_PROXY_URL", () =>
     const broker = new OperatorBroker({
       registryBaseUrl: "http://unused.test",
       defaultProfileDir: profileDir,
-      pinDefaultProfileDir: true,
       apiFactory: () => ({ getBrowserProxy }) as unknown as ApiClient,
       squirewrightDriverFactory: async (ctx) =>
         await createMockDriver({
@@ -564,7 +560,6 @@ describe("OperatorBroker account browser proxy & TRUSTY_SQUIRE_PROXY_URL", () =>
       const broker = new OperatorBroker({
         registryBaseUrl: "http://unused.test",
         defaultProfileDir: profileDir,
-        pinDefaultProfileDir: true,
       });
       brokers.push(broker);
 
@@ -657,7 +652,6 @@ describe("OperatorBroker Gmail OTP live preference enforcement", () => {
     const broker = new OperatorBroker({
       registryBaseUrl: "http://unused.test",
       defaultProfileDir: profileDir,
-      pinDefaultProfileDir: true,
       apiFactory: () => ({ getAccountPreferences }) as unknown as ApiClient,
       squirewrightDriverFactory: async (ctx) => {
         const driver = await createMockDriver({

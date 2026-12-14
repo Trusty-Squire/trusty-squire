@@ -37,6 +37,7 @@ it("discovers Exa, Groq and Cartesia through MCP without returning the 68-record
     apiBaseUrl: `http://127.0.0.1:${address.port}`,
     registryBaseUrl: `http://127.0.0.1:${address.port}`,
     agentSessionToken: "synthetic-session",
+    accountId: "synthetic-account",
   });
   const server = await buildServer(api);
   const client = new Client({ name: "credential-discovery-test", version: "1.0.0" });
@@ -80,6 +81,8 @@ it("discovers Exa, Groq and Cartesia through MCP without returning the 68-record
     expect(parse(await call({ service: "exa" })).credentials).toEqual([full.credentials[0]]);
     expect(parse(await call({ service: "missing", fields: "summary" }))).toEqual({
       credentials: [],
+      profile: "default",
+      account_id: "synthetic-account",
     });
     expect((await call({ service: [] })).isError).toBe(true);
     expect((await call({ fields: "full" })).isError).toBe(true);
