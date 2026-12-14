@@ -858,6 +858,12 @@ export class CredentialVault implements VaultClient {
           attribution?: VaultAuditAttribution;
           createOnly?: boolean;
           requester?: "user" | "agent";
+          /**
+           * Validated against the live `CredentialRecord` read on EVERY CAS attempt.
+           * When supplied, `record.metadata` is also included in the CAS precondition
+           * so a concurrent metadata mutation forces a conflict + re-validation.
+           */
+          assertRecord?: (record: CredentialRecord) => void;
           updateMetadata?: (
             currentMetadata: Record<string, unknown>,
             context: { hadTotpBefore: boolean; fieldNames: string[] },
@@ -880,6 +886,7 @@ export class CredentialVault implements VaultClient {
       if (record === null || record.account_id !== accountId) {
         throw new CredentialNotFoundError(reference);
       }
+      opts.assertRecord?.(record);
       const current = await this.decryptFields(record);
       const hadTotpBefore =
         record.field_names.some((f) => isTotpFieldName(f)) ||
@@ -911,7 +918,9 @@ export class CredentialVault implements VaultClient {
           reference,
           {
             ciphertext: record.ciphertext,
-            ...(nextMetadata !== undefined ? { metadata: record.metadata } : {}),
+            ...(nextMetadata !== undefined || opts.assertRecord !== undefined
+              ? { metadata: record.metadata }
+              : {}),
           },
           {
             ...env,

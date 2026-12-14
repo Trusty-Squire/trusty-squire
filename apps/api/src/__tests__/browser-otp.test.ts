@@ -514,6 +514,72 @@ describe("server-derived browser-otp & TOTP vault lifecycle", () => {
     expect(JSON.stringify(updateEvent)).not.toContain(TOTP_SEED);
   });
 
+  it("refuses TOTP enrollment via CAS when login_hosts removes the host concurrently before write commits", async () => {
+    const created = await server.inject({
+      method: "POST",
+      url: "/v1/vault/credentials",
+      headers: { authorization: `Bearer ${agentToken}` },
+      payload: {
+        service: "race.example.com",
+        auth_strategy: "username_password",
+        login_hosts: ["race.example.com"],
+        fields: { login: "bot@race.test", password: "race-password" },
+      },
+    });
+    expect(created.statusCode).toBe(201);
+    const reference = created.json().reference as string;
+
+    // Intercept the first CAS commit attempt and remove `race.example.com` from
+    // `login_hosts` on the live row right before `replaceSecretIfUnchanged` runs.
+    const origReplace = deps.credentialStore.replaceSecretIfUnchanged!.bind(deps.credentialStore);
+    let racedOnce = false;
+    const casSpy = vi
+      .spyOn(deps.credentialStore, "replaceSecretIfUnchanged")
+      .mockImplementation(async (ref, expected, payload) => {
+        if (!racedOnce && ref === reference) {
+          racedOnce = true;
+          const live = await deps.credentialStore.findActive(reference);
+          expect(live).not.toBeNull();
+          const updated = await deps.credentialStore.updateMetadata(
+            reference,
+            {
+              label: live!.label,
+              allowed_hosts: live!.allowed_hosts,
+              metadata: live!.metadata,
+            },
+            {
+              metadata: { ...live!.metadata, login_hosts: ["other.example.com"] },
+            },
+          );
+          expect(updated).toBe("updated");
+        }
+        return origReplace(ref, expected, payload);
+      });
+
+    try {
+      const enrollRes = await server.inject({
+        method: "POST",
+        url: "/v1/vault/credentials/totp",
+        headers: { authorization: `Bearer ${agentToken}` },
+        payload: {
+          reference,
+          totp_secret: TOTP_SEED,
+          current_host: "https://race.example.com/2fa-setup",
+        },
+      });
+      expect(racedOnce).toBe(true);
+      expect(enrollRes.statusCode).toBe(403);
+      expect(enrollRes.json().error).toBe("login_host_not_allowed");
+      expect(JSON.stringify(enrollRes.json())).not.toContain(TOTP_SEED);
+
+      // Confirm TOTP was NOT written to the credential
+      const record = await deps.credentialStore.findActive(reference);
+      expect(record?.field_names).toEqual(["login", "password"]);
+    } finally {
+      casSpy.mockRestore();
+    }
+  });
+
   it("excludes TOTP aliases from agent fetch_credential (new & in-flight) while still allowing ordinary login fields", async () => {
     const created = await server.inject({
       method: "POST",

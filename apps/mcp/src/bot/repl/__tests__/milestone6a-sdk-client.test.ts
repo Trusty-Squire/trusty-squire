@@ -1,12 +1,16 @@
 // Milestone 6a: Unit tests for hardened Option C `rpcV1` primitives and
 // `@trusty-squire/mcp/client` public SDK subpath (zero browser launches).
 
-import { createHash } from "node:crypto";
-import { mkdtempSync, rmSync } from "node:fs";
+import { spawn } from "node:child_process";
+import { createHash, createHmac } from "node:crypto";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
-import { ApiCallError, type ApiClient } from "../../../api-client.js";
+import { ApiCallError, ApiClient } from "../../../api-client.js";
 import {
   CLIENT_SDK_VERSION,
   openSession,
@@ -17,6 +21,7 @@ import {
   type CallerCaptureSink,
   type OperatorRpcTransport,
 } from "../../../client.js";
+import { CeremonyGate } from "../../broker/ceremony-gate.js";
 import { CeremonyJournal } from "../../broker/ceremony-journal.js";
 import { OperatorBroker } from "../../broker/operator.js";
 import { BrokerRefusal } from "../../broker/refusal.js";
@@ -3530,15 +3535,335 @@ describe("Milestone 6a: Option C rpcV1 primitives & @trusty-squire/mcp/client SD
     expect(filledValues).toEqual(["482910"]);
     expect(JSON.stringify(otp)).not.toContain("482910");
 
-    // 3. Re-enrolling refuses with totp_already_configured and scrubs the raw secret from error/receipt
+    // 3. Name-only selector ({ name, secret } without reference/service/sourceId/origin)
+    // passes broker validation and scrubs the raw secret from error/receipt on 409 refusal
     const secondSeed = "GEZDGNBVGY3TQOJQ";
     const dup = await sdkSess.vaultEnrollTotp({
-      reference: enrolled.result!.reference,
+      name: "default",
       secret: secondSeed,
-      origin: "https://github.com/settings/two_factor_authentication/setup",
     });
     expect(dup.ok).toBe(false);
     expect(dup.error?.code).toBe("totp_already_configured");
     expect(JSON.stringify(dup)).not.toContain(secondSeed);
   });
+
+  it("enrolls TOTP and verifies server-derived code end-to-end across real SDK, broker, Squire provider, in-memory API, and local verification page", async () => {
+    const mcpPkgRoot = resolve(dirname(fileURLToPath(import.meta.url)), "../../../..");
+    const apiDir = resolve(mcpPkgRoot, "../api");
+    const apiTsxBin = join(apiDir, "node_modules", ".bin", "tsx");
+    const hasRealApi =
+      existsSync(join(apiDir, "node_modules", "fastify")) &&
+      existsSync(apiTsxBin) &&
+      existsSync(resolve(mcpPkgRoot, "../../packages/vault/dist/index.js"));
+    if (!hasRealApi) {
+      // MCP-only release jobs do not install apps/api dependencies; monorepo CI runs this path.
+      return;
+    }
+
+    const dir = mkdtempSync(join(tmpdir(), "ts-m6a-real-totp-e2e-"));
+    cleanups.push(async () => rmSync(dir, { recursive: true, force: true }));
+
+    // Helper: independent RFC 6238 verifier for the local 2FA verification page
+    const verifyRfc6238 = (base32Seed: string, code: string): boolean => {
+      const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+      const clean = base32Seed.toUpperCase().replace(/[^A-Z2-7]/g, "");
+      let bits = 0;
+      let value = 0;
+      const bytes: number[] = [];
+      for (const ch of clean) {
+        value = (value << 5) | alphabet.indexOf(ch);
+        bits += 5;
+        if (bits >= 8) {
+          bits -= 8;
+          bytes.push((value >>> bits) & 0xff);
+        }
+      }
+      const key = Buffer.from(bytes);
+      const step = Math.floor(Date.now() / 30_000);
+      for (const delta of [-1, 0, 1]) {
+        const counter = Buffer.alloc(8);
+        counter.writeBigUInt64BE(BigInt(step + delta));
+        const hmac = createHmac("sha1", key).update(counter).digest();
+        const offset = hmac[hmac.length - 1]! & 0x0f;
+        const bin =
+          ((hmac[offset]! & 0x7f) << 24) |
+          ((hmac[offset + 1]! & 0xff) << 16) |
+          ((hmac[offset + 2]! & 0xff) << 8) |
+          (hmac[offset + 3]! & 0xff);
+        if (String(bin % 1_000_000).padStart(6, "0") === code) return true;
+      }
+      return false;
+    };
+
+    const fixtureSeed = "JBSWY3DPEHPK3PXP";
+    const otpauthUri = `otpauth://totp/VerifyApp:bot@verify.example.test?secret=${fixtureSeed}&issuer=VerifyApp`;
+    let verifiedCount = 0;
+    let lastSubmittedCode = "";
+
+    // 1. Real local HTTP verification page server
+    const verifyServer = createServer((req, res) => {
+      if (req.url === "/verify" && req.method === "POST") {
+        let raw = "";
+        req.on("data", (c: Buffer) => {
+          raw += c.toString("utf8");
+        });
+        req.on("end", () => {
+          const body = JSON.parse(raw) as { code?: string };
+          const code = typeof body.code === "string" ? body.code.trim() : "";
+          lastSubmittedCode = code;
+          if (verifyRfc6238(fixtureSeed, code)) {
+            verifiedCount += 1;
+            res.writeHead(200, { "content-type": "application/json" });
+            res.end(JSON.stringify({ verified: true, two_factor_enabled: true }));
+          } else {
+            res.writeHead(400, { "content-type": "application/json" });
+            res.end(JSON.stringify({ verified: false, error: "invalid_code" }));
+          }
+        });
+        return;
+      }
+      res.writeHead(200, { "content-type": "text/html" });
+      res.end(
+        `<!doctype html><form><input id="totp-code" /><button id="verify-btn" type="submit">Enable 2FA</button></form>`,
+      );
+    });
+    await new Promise<void>((resolveListen) => verifyServer.listen(0, "127.0.0.1", () => resolveListen()));
+    cleanups.push(() => new Promise<void>((resolveClose) => verifyServer.close(() => resolveClose())));
+    const verifyPort = (verifyServer.address() as AddressInfo).port;
+
+    // 2. Real in-memory Fastify API server with real KMS vault & routes
+    const bootScriptPath = join(dir, "boot-real-totp-api.mts");
+    const bootScript = `
+      import { pathToFileURL } from "node:url";
+      import { join } from "node:path";
+      const apiSrc = ${JSON.stringify(join(apiDir, "src"))};
+      const { buildServer } = await import(pathToFileURL(join(apiSrc, "server.ts")).href);
+      const { buildInMemoryDeps } = await import(pathToFileURL(join(apiSrc, "services/deps.ts")).href);
+      const { issueAgentSession } = await import(pathToFileURL(join(apiSrc, "auth/agent.ts")).href);
+
+      const deps = buildInMemoryDeps({ sessionSecret: "totp-e2e-session-secret-32-bytes!!" });
+      let approvalCreateCount = 0;
+      const origCreate = deps.totpReleaseApprovalStore.create.bind(deps.totpReleaseApprovalStore);
+      deps.totpReleaseApprovalStore.create = async (...args) => {
+        approvalCreateCount += 1;
+        return origCreate(...args);
+      };
+
+      const server = await buildServer({ deps });
+      server.get("/__test/approval-count", async () => ({ approvalCreateCount }));
+
+      const account = await deps.accountStore.createAccount("totp-e2e@example.test", "Totp E2E");
+      const { raw_token, record: aRec } = issueAgentSession({
+        account_id: account.id,
+        agent_identity: "sdk-e2e",
+        agent_version: "1",
+        now: new Date(),
+      });
+      await deps.agentSessionStore.insert(aRec);
+
+      const created = await server.inject({
+        method: "POST",
+        url: "/v1/vault/credentials",
+        headers: { authorization: "Bearer " + raw_token, "content-type": "application/json" },
+        payload: {
+          service: "verify.example.test",
+          label: "work-login",
+          type: "username_password",
+          auth_strategy: "username_password",
+          login_hosts: ["verify.example.test"],
+          fields: { login: "bot@verify.example.test", password: "e2e-login-password" },
+        },
+      });
+      if (created.statusCode !== 201) {
+        throw new Error("create_failed: " + created.statusCode + " " + created.body);
+      }
+      const loginRef = JSON.parse(created.body).reference as string;
+      const apiBaseUrl = await server.listen({ host: "127.0.0.1", port: 0 });
+      process.stdout.write(JSON.stringify({ apiBaseUrl, accountId: account.id, agentToken: raw_token, loginRef }) + "\\n");
+      process.on("SIGTERM", async () => { await server.close(); process.exit(0); });
+    `;
+    writeFileSync(bootScriptPath, bootScript, "utf8");
+    const child = spawn(apiTsxBin, [bootScriptPath], {
+      cwd: apiDir,
+      env: { ...process.env, LOCAL_KMS_KEY: "0123456789abcdef".repeat(4) },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    cleanups.push(async () => {
+      if (child.exitCode === null && !child.killed) {
+        child.kill("SIGTERM");
+        await new Promise((resolveExit) => child.once("exit", resolveExit));
+      }
+    });
+
+    const ready = await new Promise<{
+      apiBaseUrl: string;
+      accountId: string;
+      agentToken: string;
+      loginRef: string;
+    }>((resolveReady, rejectReady) => {
+      let out = "";
+      let err = "";
+      const timer = setTimeout(
+        () => rejectReady(new Error(`Real API startup timed out: ${err}`)),
+        20_000,
+      );
+      child.stdout.on("data", (chunk: Buffer) => {
+        out += chunk.toString("utf8");
+        const nl = out.indexOf("\n");
+        if (nl !== -1) {
+          clearTimeout(timer);
+          try {
+            resolveReady(JSON.parse(out.slice(0, nl)));
+          } catch (parseErr) {
+            rejectReady(parseErr);
+          }
+        }
+      });
+      child.stderr.on("data", (chunk: Buffer) => {
+        err += chunk.toString("utf8");
+      });
+      child.once("exit", (code) => {
+        clearTimeout(timer);
+        rejectReady(new Error(`Real API exited early (${code}): ${err}`));
+      });
+    });
+
+    // 3. Real ApiClient + real Squire VaultProvider + real VaultProviderRouter + real OperatorBroker
+    const apiClient = new ApiClient({
+      apiBaseUrl: ready.apiBaseUrl,
+      registryBaseUrl: "https://registry.trustysquire.test",
+      agentSessionToken: ready.agentToken,
+    });
+    const ceremonyGate = new CeremonyGate();
+    const squireProvider = createSquireVaultProvider(() => apiClient, { ceremonyGate });
+    const vaultRouter = new VaultProviderRouter({
+      providers: { squire: squireProvider },
+      defaultProvider: "squire",
+      ceremonyGate,
+    });
+
+    const broker = new OperatorBroker({ registryBaseUrl: "https://registry.trustysquire.test" });
+    cleanups.push(() => broker.shutdown());
+
+    // Local verification page driver wired to the local HTTP verification server
+    const pageMock = makeMinimalMockDriver("https://verify.example.test");
+    const formValues = new Map<string, string>();
+    let verificationResponse: { verified: boolean; two_factor_enabled?: boolean } | null = null;
+    pageMock.driver.fillOtpGroup = async (_handle, targets, values) => {
+      for (let i = 0; i < targets.length; i += 1) {
+        const t = targets[i]!;
+        const key = t.kind === "selector" ? t.selector : t.kind;
+        formValues.set(key, values[i] ?? "");
+      }
+    };
+    pageMock.driver.click = async (target) => {
+      if (target.kind === "selector" && target.selector === "#verify-btn") {
+        const res = await fetch(`http://127.0.0.1:${verifyPort}/verify`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ code: formValues.get("#totp-code") ?? "" }),
+        });
+        verificationResponse = (await res.json()) as {
+          verified: boolean;
+          two_factor_enabled?: boolean;
+        };
+      }
+    };
+
+    const principal = { clientId: "client_real_totp_e2e", agentId: "sdk-real-totp-e2e" };
+    const sessionId = await broker.openReplSession(principal, {
+      driver: pageMock.driver,
+      vault: vaultRouter,
+    });
+    const transport: OperatorRpcTransport = {
+      capabilities: async () => BROKER_CAPABILITIES,
+      assertRpcV1: async () => undefined,
+      openReplSession: async () => ({ sessionId, observation: { driver: "squirewright" } }),
+      rpc: async (req, id) =>
+        await broker.rpc(principal, { rpcVersion: 1, ...req }, id ?? "req_real_totp_e2e"),
+      abortRpc: async () => undefined,
+      createRpcClient: async () => ({ call: async () => ({}), abort: async () => undefined }),
+      closeReplSession: async () => ({}),
+      hasSession: () => true,
+      defaultSessionId: () => sessionId,
+    };
+
+    const sdkSess = await openSession({
+      url: "https://verify.example.test/2fa/setup",
+      transport,
+    });
+    cleanups.push(() => sdkSess.close());
+
+    // 4. Observe page -> enroll fixture seed via real name-only selector -> immediately fill & submit verification code
+    const obs = await sdkSess.observe({ mode: "ax" });
+    expect(obs.ok, JSON.stringify(obs.error)).toBe(true);
+    const meta = obs.result!;
+
+    const enrolled = await sdkSess.vaultEnrollTotp({
+      name: "work-login",
+      secret: otpauthUri,
+      origin: meta.origin,
+    });
+    expect(enrolled.ok, JSON.stringify(enrolled.error)).toBe(true);
+    expect(enrolled.result).toEqual({
+      enrolled: true,
+      reference: ready.loginRef,
+      hasTotp: true,
+      provider: "squire",
+    });
+    expect(JSON.stringify(enrolled)).not.toContain(fixtureSeed);
+
+    const otpRes = await sdkSess.vaultOtp({
+      contextId: meta.contextId,
+      pageId: meta.pageId,
+      docGen: meta.docGen,
+      sourceId: enrolled.result!.reference,
+      topOrigin: meta.origin,
+      target: { kind: "selector", selector: "#totp-code" },
+      submitTarget: { kind: "selector", selector: "#verify-btn" },
+    });
+    expect(otpRes.ok, JSON.stringify(otpRes.error)).toBe(true);
+    expect(otpRes.result).toMatchObject({ injected: true, length: 6, submitted: true });
+
+    // Local verification page verified the live server-derived RFC 6238 code!
+    expect(verificationResponse).toEqual({ verified: true, two_factor_enabled: true });
+    expect(verifiedCount).toBe(1);
+    expect(lastSubmittedCode).toMatch(/^\d{6}$/);
+
+    // Neither the raw seed nor the live 6-digit code ever leaked into SDK results or receipts
+    expect(JSON.stringify(otpRes)).not.toContain(fixtureSeed);
+    expect(JSON.stringify(otpRes)).not.toContain(lastSubmittedCode);
+
+    // Real API recorded zero Vouchflow approval requests and audited totp_mode: "auto"
+    const approvalCountRes = await fetch(`${ready.apiBaseUrl}/__test/approval-count`);
+    expect(await approvalCountRes.json()).toEqual({ approvalCreateCount: 0 });
+
+    const auditRes = await fetch(`${ready.apiBaseUrl}/v1/vault/audit`, {
+      headers: { authorization: `Bearer ${ready.agentToken}` },
+    });
+    expect(auditRes.status).toBe(200);
+    const auditBody = (await auditRes.json()) as {
+      events: Array<Record<string, unknown>>;
+    };
+    const releaseEvent = auditBody.events.find((e) => e.type === "vault.totp_released");
+    expect(releaseEvent).toMatchObject({
+      reference: ready.loginRef,
+      totp_mode: "auto",
+      outcome: "success",
+      target_host: "verify.example.test",
+    });
+    expect(releaseEvent?.approval_id).toBeUndefined();
+    expect(JSON.stringify(auditBody)).not.toContain(fixtureSeed);
+    expect(JSON.stringify(auditBody)).not.toContain(lastSubmittedCode);
+
+    // Name-only duplicate enroll (without origin) passes broker validation and refuses 409 on real API
+    const secondSeed = "GEZDGNBVGY3TQOJQ";
+    const dupEnroll = await sdkSess.vaultEnrollTotp({
+      name: "work-login",
+      secret: secondSeed,
+    });
+    expect(dupEnroll.ok).toBe(false);
+    expect(dupEnroll.error?.code).toBe("totp_already_configured");
+    expect(JSON.stringify(dupEnroll)).not.toContain(secondSeed);
+  }, 30_000);
 });

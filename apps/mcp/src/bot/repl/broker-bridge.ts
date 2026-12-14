@@ -590,8 +590,9 @@ const vaultEnrollTotpSchema = z
       v.sourceId !== undefined ||
       v.service !== undefined ||
       v.reference !== undefined ||
+      v.name !== undefined ||
       v.origin !== undefined,
-    { message: "Specify sourceId, service, reference, or origin" },
+    { message: "Specify sourceId, service, reference, name, or origin" },
   );
 
 const vaultPaySchema = z

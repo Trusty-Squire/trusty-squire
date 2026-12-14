@@ -2150,6 +2150,8 @@ function EditMetadataModal({
   const relevantHosts = isLogin ? cred.login_hosts : cred.allowed_hosts;
   const [label, setLabel] = useState(cred.label === "default" ? "" : cred.label);
   const [hostsText, setHostsText] = useState(relevantHosts.join("\n"));
+  const initialRequireVouchflow2fa = cred.require_vouchflow_for_2fa !== false;
+  const [requireVouchflow2fa, setRequireVouchflow2fa] = useState(initialRequireVouchflow2fa);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -2163,6 +2165,9 @@ function EditMetadataModal({
     if (nextLabel !== cred.label) changes.label = nextLabel;
     if (hostsChanged) {
       changes[isLogin ? "login_hosts" : "allowed_hosts"] = { mode: "replace", hosts };
+    }
+    if (isLogin && cred.has_totp === true && requireVouchflow2fa !== initialRequireVouchflow2fa) {
+      changes.require_vouchflow_for_2fa = requireVouchflow2fa;
     }
     if (Object.keys(changes).length === 0) {
       onClose();
@@ -2216,7 +2221,7 @@ function EditMetadataModal({
       }
       setBusy(false);
     }
-  }, [cred, hostsText, isLogin, label, onClose, onSaved]);
+  }, [cred, hostsText, initialRequireVouchflow2fa, isLogin, label, onClose, onSaved, requireVouchflow2fa]);
 
   return (
     <Modal
@@ -2258,6 +2263,29 @@ function EditMetadataModal({
               : "Hosts where Trusty Squire may inject this credential. One per line."}
           </span>
         </div>
+        {isLogin && cred.has_totp === true && (
+          <div className="field">
+            <label
+              htmlFor={`edit-vouchflow-2fa-${cred.id}`}
+              style={{ display: "flex", alignItems: "flex-start", gap: "8px", cursor: "pointer" }}
+            >
+              <input
+                id={`edit-vouchflow-2fa-${cred.id}`}
+                type="checkbox"
+                checked={requireVouchflow2fa}
+                onChange={(e) => setRequireVouchflow2fa(e.target.checked)}
+                disabled={busy}
+                style={{ width: "auto", marginTop: "3px" }}
+              />
+              <span>Require Vouchflow passkey approval for 2FA codes</span>
+            </label>
+            <span className="field-hint">
+              {requireVouchflow2fa
+                ? "Your phone approves each 2FA code before filling (recommended for sensitive accounts)."
+                : "Agents fill 2FA codes automatically on allowed sign-in hosts without prompting you."}
+            </span>
+          </div>
+        )}
         <div className="form-actions">
           <button
             className="btn-primary"

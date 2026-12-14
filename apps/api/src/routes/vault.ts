@@ -650,15 +650,15 @@ export const registerVaultRoute: FastifyPluginAsync<{
         return;
       }
 
-      if (!isUsernamePasswordCredential(target)) {
-        reply.code(400).send({ error: "unsupported_credential_type" });
-        return;
-      }
-      if (currentHost !== null) {
-        const loginHosts = metadataStringArray(target.metadata.login_hosts);
-        if (!loginHosts.some((pattern) => loginHostMatches(pattern, currentHost!))) {
-          reply.code(403).send({ error: "login_host_not_allowed", host: currentHost });
-          return;
+      // Validate credential type and `login_hosts` inside the CAS loop against
+      // the exact row being written (with `metadata` pinned in the CAS predicate)
+      // so a concurrent metadata edit removing the host cannot race past the check.
+      class EnrollPolicyError extends Error {
+        constructor(
+          readonly statusCode: 400 | 403,
+          readonly body: Record<string, unknown>,
+        ) {
+          super(String(body.error ?? "enroll_policy_rejected"));
         }
       }
 
@@ -671,6 +671,20 @@ export const registerVaultRoute: FastifyPluginAsync<{
           {
             createOnly: true,
             requester: "agent",
+            assertRecord: (liveRecord) => {
+              if (!isUsernamePasswordCredential(liveRecord)) {
+                throw new EnrollPolicyError(400, { error: "unsupported_credential_type" });
+              }
+              if (currentHost !== null) {
+                const loginHosts = metadataStringArray(liveRecord.metadata.login_hosts);
+                if (!loginHosts.some((pattern) => loginHostMatches(pattern, currentHost!))) {
+                  throw new EnrollPolicyError(403, {
+                    error: "login_host_not_allowed",
+                    host: currentHost,
+                  });
+                }
+              }
+            },
             updateMetadata: (currentMetadata) => {
               if (currentMetadata.require_vouchflow_for_2fa !== true) return undefined;
               return { ...currentMetadata, require_vouchflow_for_2fa: false };
@@ -678,7 +692,7 @@ export const registerVaultRoute: FastifyPluginAsync<{
           },
         );
         const service =
-          typeof target.metadata.service === "string" ? target.metadata.service : null;
+          typeof result.metadata.service === "string" ? result.metadata.service : null;
         return reply.code(200).send({
           reference: target.reference,
           service,
@@ -689,6 +703,10 @@ export const registerVaultRoute: FastifyPluginAsync<{
           require_vouchflow_for_2fa: false,
         });
       } catch (err) {
+        if (err instanceof EnrollPolicyError) {
+          reply.code(err.statusCode).send(err.body);
+          return;
+        }
         if (err instanceof FieldExistsError) {
           reply.code(409).send({ error: "totp_already_configured", reference: target.reference });
           return;

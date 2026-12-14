@@ -109,7 +109,7 @@ After verifying a new workflow, opted-in users can share it with `playbooks({act
   `share({ pageId?, reason? })`, `stopShare({ pageId? })`, `dialogs()`,
   `answerDialog(action, { dialogId?, promptText? })` (`"accept"` | `"dismiss"`)
 - `vault`: `list(filter?)`, `cards()`, `login(params)`, `otp(params)`,
-  `enrollTotp({ sourceId?, service?, reference?, secret, origin? })`,
+  `enrollTotp({ sourceId?, service?, reference?, name?, secret, origin? })`,
   `verifyEmail(params)`, `pay(params)`, `capture(params)`,
   `captureFromPage({ contextId, pageId, docGen, expectedOrigin, target, strategy?, name, label?, kind?, fieldName?, authShape?, operationId })`,
   `fetch(params)`, `grant(params)`, `revoke(params)`, `reveal(params)`
@@ -140,14 +140,32 @@ After verifying a new workflow, opted-in users can share it with `playbooks({act
    enabling authenticator-app 2FA (TOTP) during signup or security setup, **always
    choose the authenticator app option and enroll it into Trusty Squire Vault
    hands-free** instead of handing off to the user:
-   - Reveal the site's setup key (Base32 secret or `otpauth://totp/...` URI).
-   - Attach it to the login with `await vault.enrollTotp({ sourceId / service / reference, secret, origin })`
-     (additive-only: attaches when no TOTP seed exists yet; or include
-     `totp_secret` when saving a new login via `vault.capture({ kind: "login", ... })`).
-   - Immediately call `await vault.otp({ sourceId, target, submitTarget, ... })`
-     to inject the live 6-digit verification code and finish enabling 2FA with
-     zero human involvement. Subsequent logins fill 2FA automatically via
-     `vault.otp(...)` with no Vouchflow prompt.
+   - Reveal the site's setup key (Base32 secret or `otpauth://totp/...` URI) and
+     observe the verification form (`page.observe()`).
+   - Attach the seed (additive-only: attaches when no TOTP seed exists yet; or
+     include `totp_secret` when saving a new login via `vault.capture({ kind: "login", ... })`)
+     and immediately fill and submit the verification code with `vault.otp(...)`:
+
+     ```js
+     const obs = await page.observe();
+     const enrolled = await vault.enrollTotp({
+       service: new URL(obs.origin).hostname, // or pass reference / sourceId / name
+       secret: setupKey,
+       origin: obs.origin,
+     });
+     await vault.otp({
+       contextId: obs.contextId,
+       pageId: obs.pageId,
+       docGen: obs.docGen,
+       sourceId: enrolled.reference,
+       topOrigin: obs.origin,
+       target: { kind: "ref", ref: codeInputRef },
+       submitTarget: { kind: "ref", ref: verifyButtonRef },
+     });
+     ```
+
+   - Subsequent logins fill 2FA automatically via `vault.otp(...)` with no
+     Vouchflow prompt.
 5. **Hand off human-only gates with `page.share`**: reserve
    `await page.share({ reason: "..." })` for hard CAPTCHAs, SMS/phone
    verification, hardware passkeys, or choices only the user should make — do
