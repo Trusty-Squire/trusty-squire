@@ -174,6 +174,41 @@ export interface AccountBrowserProxyResponse {
   proxy_url?: string | null;
 }
 
+export interface AccountPreferencesResponse {
+  preferences: {
+    registry_enabled: boolean;
+    consent_operator_inbox_otp: boolean;
+    revision: number;
+  };
+}
+
+export function parseAccountPreferencesResponse(raw: unknown): AccountPreferencesResponse {
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
+    throw new Error("Invalid account preferences response");
+  }
+  const prefs = (raw as { preferences?: unknown }).preferences;
+  if (prefs === null || typeof prefs !== "object" || Array.isArray(prefs)) {
+    throw new Error("Invalid account preferences response");
+  }
+  const record = prefs as Record<string, unknown>;
+  if (
+    typeof record.registry_enabled !== "boolean" ||
+    typeof record.consent_operator_inbox_otp !== "boolean" ||
+    typeof record.revision !== "number" ||
+    !Number.isSafeInteger(record.revision) ||
+    record.revision < 0
+  ) {
+    throw new Error("Invalid account preferences response");
+  }
+  return {
+    preferences: {
+      registry_enabled: record.registry_enabled,
+      consent_operator_inbox_otp: record.consent_operator_inbox_otp,
+      revision: record.revision,
+    },
+  };
+}
+
 export interface HeightenedAuthNotificationResult {
   sent: boolean;
   deduped: boolean;
@@ -222,7 +257,15 @@ export class ApiClient extends SdkApiClient {
   }
 
   async canPublishPlaybooks(): Promise<boolean> {
-    return (await this.mcpConfig.playbookConsent?.()) === true;
+    try {
+      if (this.mcpConfig.playbookConsent !== undefined) {
+        return (await this.mcpConfig.playbookConsent()) === true;
+      }
+      const res = await this.getAccountPreferences({ timeoutMs: 3_000 });
+      return res?.preferences?.registry_enabled === true;
+    } catch {
+      return false;
+    }
   }
 
   private async playbookRequest<T>(path: string, body?: object): Promise<T> {
@@ -382,6 +425,47 @@ export class ApiClient extends SdkApiClient {
         "GET",
         "/v1/account/proxy",
       )) as AccountBrowserProxyResponse;
+    } finally {
+      clearTimeout(timer);
+      options?.signal?.removeEventListener("abort", onCallerAbort);
+    }
+  }
+
+  /** Fetch live account preferences from GET /v1/mcp/install/preferences. */
+  async getAccountPreferences(options?: {
+    signal?: AbortSignal;
+    timeoutMs?: number;
+  }): Promise<AccountPreferencesResponse> {
+    const timeoutMs = options?.timeoutMs ?? 3_000;
+    const controller = new AbortController();
+    const timer = setTimeout(() => {
+      controller.abort(new Error("Account preferences lookup timed out"));
+    }, timeoutMs);
+    const onCallerAbort = (): void => {
+      controller.abort(
+        options?.signal?.reason ?? new Error("Account preferences lookup aborted"),
+      );
+    };
+    if (options?.signal !== undefined) {
+      if (options.signal.aborted) {
+        clearTimeout(timer);
+        onCallerAbort();
+      } else {
+        options.signal.addEventListener("abort", onCallerAbort, { once: true });
+      }
+    }
+    try {
+      const res = await this.fetchImpl(`${this.config.apiBaseUrl}/v1/mcp/install/preferences`, {
+        method: "GET",
+        headers: this.headers(),
+        signal: controller.signal,
+      });
+      const raw: unknown = await this.handleResponse(
+        res,
+        "GET",
+        "/v1/mcp/install/preferences",
+      );
+      return parseAccountPreferencesResponse(raw);
     } finally {
       clearTimeout(timer);
       options?.signal?.removeEventListener("abort", onCallerAbort);

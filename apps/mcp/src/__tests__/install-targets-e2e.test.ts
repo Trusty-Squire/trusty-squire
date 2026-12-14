@@ -1654,51 +1654,16 @@ describe("connect --target=<agent> writes a valid config", () => {
     expect(initialSaved?.preferences_revision).toBe(1);
     expect(initialSaved?.pending_preferences).toBeUndefined();
 
-    // 2. User disables recipe contribution through `settings` while offline (sync fails 503).
-    //    Only opt-out fields (`false`) are ever sent over an agent bearer token.
-    const syncCalls: Array<{ url: string; body: string }> = [];
-    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
-      syncCalls.push({ url: String(input), body: String(init?.body ?? "") });
-      return new Response('{"error":"offline"}', { status: 503 });
-    });
-    const origStdinTTY = process.stdin.isTTY;
-    Object.defineProperty(process.stdin, "isTTY", { value: true, configurable: true });
-    vi.mocked(confirm)
-      .mockResolvedValueOnce(false) // registryEnabled = false (opt out)
-      .mockResolvedValueOnce(true) // consentOperatorInboxOtp = true
-      .mockResolvedValueOnce(true); // Save these settings? = true
-    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
-    try {
-      await settings({
-        command: "settings",
-        target: "claude-code",
-        apiBase: "https://test.invalid",
-        skipBrowser: false,
-        forceRelogin: false,
-        noRegistry: false,
-        noInteractive: false,
-      });
-      const output = warn.mock.calls.flat().join("\n");
-      expect(output).toContain("Wrote Claude Code MCP config");
-      expect(output).toContain("Installed Trusty Squire skill");
-      expect(output).not.toContain("Skill registry disabled");
-    } finally {
-      warn.mockRestore();
-      Object.defineProperty(process.stdin, "isTTY", { value: origStdinTTY, configurable: true });
-      fetchSpy.mockRestore();
-    }
-    expect(syncCalls).toEqual([
-      {
-        url: "https://test.invalid/v1/mcp/install/preferences",
-        body: JSON.stringify({ expected_revision: 1, registry_enabled: false }),
+    // 2. Simulate an offline local opt-out persisted in pending_preferences at base_revision 1
+    //    (legacy connect reconciliation remains supported for existing local sessions).
+    await storage.write({
+      ...initialSaved!,
+      consent_skillify_telemetry: false,
+      preferences_revision: 1,
+      pending_preferences: {
+        registry_enabled: { value: false, base_revision: 1 },
       },
-    ]);
-    expectSquireConfig(
-      await readSquireConfig("claude-code"),
-      "claude-code",
-      false,
-      "acct_settings_optout",
-    );
+    });
     const offlineSaved = await storage.read("acct_settings_optout");
     expect(offlineSaved?.consent_skillify_telemetry).toBe(false);
     expect(offlineSaved?.pending_preferences).toEqual({
@@ -1951,138 +1916,128 @@ describe("connect --target=<agent> writes a valid config", () => {
       true,
       "acct_concurrent_prefs",
     );
+  });
 
-    // Part B: Successful write of registry_enabled: false (rev 2 -> rev 3) MUST NOT
-    // promote an unrelated unchecked pending edit (consent_operator_inbox_otp: true
-    // based on rev 2) onto rev 3.
+  it("prints and best-effort opens the web settings URL without requiring a local session", async () => {
+    const origWebBase = process.env.TRUSTY_SQUIRE_WEB_BASE;
+    const origDisplay = process.env.DISPLAY;
+    const origWaylandDisplay = process.env.WAYLAND_DISPLAY;
+    const origXdgSessionType = process.env.XDG_SESSION_TYPE;
+    const origSshTty = process.env.SSH_TTY;
+    const origSshConn = process.env.SSH_CONNECTION;
+    const origSshClient = process.env.SSH_CLIENT;
     const origStdinTTY = process.stdin.isTTY;
-    Object.defineProperty(process.stdin, "isTTY", { value: true, configurable: true });
-    vi.mocked(confirm)
-      .mockResolvedValueOnce(false) // disable registry (synced over agent bearer)
-      .mockResolvedValueOnce(true) // attempt to enable inbox OTP locally (NOT sent over agent bearer)
-      .mockResolvedValueOnce(true); // Save these settings?
-    const settingsFetch = vi.spyOn(globalThis, "fetch").mockImplementation(async () =>
-      new Response(
-        JSON.stringify({
-          ok: true,
-          revision: 3,
-          preferences: {
-            registry_enabled: false,
-            consent_operator_inbox_otp: false,
-            revision: 3,
-          },
-        }),
-        { status: 200 },
-      ),
-    );
-    try {
-      await settings({
-        command: "settings",
-        target: "claude-code",
-        apiBase: "https://test.invalid",
-        skipBrowser: false,
-        forceRelogin: false,
-        noRegistry: false,
-        noInteractive: false,
+    const origStdoutTTY = process.stdout.isTTY;
+    const stdoutChunks: string[] = [];
+    const stdoutWrite = vi
+      .spyOn(process.stdout, "write")
+      .mockImplementation((chunk: string | Uint8Array) => {
+        stdoutChunks.push(typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8"));
+        return true;
       });
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const openSpy = vi.fn(async () => undefined);
+    try {
+      delete process.env.TRUSTY_SQUIRE_WEB_BASE;
+
+      // 1. --json works with zero local session, prints { ok: true, url }, and skips browser launch.
+      await settings(parseArgs(["settings", "--json"]), openSpy);
+      expect(JSON.parse(stdoutChunks.at(-1)!.trim())).toEqual({
+        ok: true,
+        url: "https://trustysquire.ai/vault/settings",
+      });
+      expect(openSpy).not.toHaveBeenCalled();
+
+      // 2. TRUSTY_SQUIRE_WEB_BASE overrides base URL and trims trailing slashes.
+      process.env.TRUSTY_SQUIRE_WEB_BASE = "https://staging.trustysquire.test///";
+      await settings(parseArgs(["settings", "--json"]), openSpy);
+      expect(JSON.parse(stdoutChunks.at(-1)!.trim())).toEqual({
+        ok: true,
+        url: "https://staging.trustysquire.test/vault/settings",
+      });
+      delete process.env.TRUSTY_SQUIRE_WEB_BASE;
+
+      // 3. Non-TTY, --skip-browser, and --no-interactive skip browser launch and print the URL.
+      Object.defineProperty(process.stdin, "isTTY", { value: false, configurable: true });
+      Object.defineProperty(process.stdout, "isTTY", { value: false, configurable: true });
+      await settings(parseArgs(["settings"]), openSpy);
+      expect(openSpy).not.toHaveBeenCalled();
+      expect(warn.mock.calls.flat().join("\n")).toContain("https://trustysquire.ai/vault/settings");
+
+      Object.defineProperty(process.stdin, "isTTY", { value: true, configurable: true });
+      Object.defineProperty(process.stdout, "isTTY", { value: true, configurable: true });
+      delete process.env.SSH_TTY;
+      delete process.env.SSH_CONNECTION;
+      delete process.env.SSH_CLIENT;
+      delete process.env.XDG_SESSION_TYPE;
+      delete process.env.WAYLAND_DISPLAY;
+      process.env.DISPLAY = ":0";
+
+      await settings(parseArgs(["settings", "--skip-browser"]), openSpy);
+      await settings(parseArgs(["settings", "--no-interactive"]), openSpy);
+      expect(openSpy).not.toHaveBeenCalled();
+
+      // 4. Interactive desktop TTY opens the URL and prints it.
+      await settings(parseArgs(["settings"]), openSpy);
+      expect(openSpy).toHaveBeenCalledTimes(1);
+      expect(openSpy).toHaveBeenCalledWith("https://trustysquire.ai/vault/settings");
+      expect(confirm).not.toHaveBeenCalled();
+
+      // 5. Local Wayland-only desktop (WAYLAND_DISPLAY without DISPLAY) opens the URL on Linux.
+      if (process.platform === "linux") {
+        openSpy.mockClear();
+        delete process.env.DISPLAY;
+        process.env.WAYLAND_DISPLAY = "wayland-0";
+        process.env.XDG_SESSION_TYPE = "wayland";
+        await settings(parseArgs(["settings"]), openSpy);
+        expect(openSpy).toHaveBeenCalledTimes(1);
+        expect(openSpy).toHaveBeenCalledWith("https://trustysquire.ai/vault/settings");
+
+        // SSH session or virtual console TTY with WAYLAND_DISPLAY set must still skip browser launch.
+        openSpy.mockClear();
+        process.env.SSH_CONNECTION = "10.0.0.1 55555 10.0.0.2 22";
+        await settings(parseArgs(["settings"]), openSpy);
+        expect(openSpy).not.toHaveBeenCalled();
+        delete process.env.SSH_CONNECTION;
+
+        process.env.XDG_SESSION_TYPE = "tty";
+        await settings(parseArgs(["settings"]), openSpy);
+        expect(openSpy).not.toHaveBeenCalled();
+        delete process.env.XDG_SESSION_TYPE;
+
+        // Headless Linux (neither DISPLAY nor WAYLAND_DISPLAY) skips browser launch.
+        delete process.env.WAYLAND_DISPLAY;
+        await settings(parseArgs(["settings"]), openSpy);
+        expect(openSpy).not.toHaveBeenCalled();
+
+        process.env.DISPLAY = ":0";
+      }
+
+      // 6. Swallows browser launch failure cleanly and still prints the URL.
+      warn.mockClear();
+      openSpy.mockRejectedValueOnce(new Error("xdg-open missing"));
+      await settings(parseArgs(["settings"]), openSpy);
+      expect(warn.mock.calls.flat().join("\n")).toContain("https://trustysquire.ai/vault/settings");
     } finally {
+      stdoutWrite.mockRestore();
+      warn.mockRestore();
+      if (origWebBase === undefined) delete process.env.TRUSTY_SQUIRE_WEB_BASE;
+      else process.env.TRUSTY_SQUIRE_WEB_BASE = origWebBase;
+      if (origDisplay === undefined) delete process.env.DISPLAY;
+      else process.env.DISPLAY = origDisplay;
+      if (origWaylandDisplay === undefined) delete process.env.WAYLAND_DISPLAY;
+      else process.env.WAYLAND_DISPLAY = origWaylandDisplay;
+      if (origXdgSessionType === undefined) delete process.env.XDG_SESSION_TYPE;
+      else process.env.XDG_SESSION_TYPE = origXdgSessionType;
+      if (origSshTty === undefined) delete process.env.SSH_TTY;
+      else process.env.SSH_TTY = origSshTty;
+      if (origSshConn === undefined) delete process.env.SSH_CONNECTION;
+      else process.env.SSH_CONNECTION = origSshConn;
+      if (origSshClient === undefined) delete process.env.SSH_CLIENT;
+      else process.env.SSH_CLIENT = origSshClient;
       Object.defineProperty(process.stdin, "isTTY", { value: origStdinTTY, configurable: true });
-      settingsFetch.mockRestore();
+      Object.defineProperty(process.stdout, "isTTY", { value: origStdoutTTY, configurable: true });
     }
-    const afterPartialSync = await storage.read("acct_concurrent_prefs");
-    expect(afterPartialSync?.preferences_revision).toBe(3);
-    expect(afterPartialSync?.pending_preferences).toEqual({
-      // Unchecked edit stays pinned to base_revision 2, NEVER promoted to 3!
-      consent_operator_inbox_otp: { value: true, base_revision: 2 },
-    });
-
-    // On subsequent re-pair at server rev 3, the unchecked rev-2 edit is superseded by rev 3.
-    vi.mocked(installPoll).mockResolvedValueOnce({
-      status: "claimed",
-      agent_session_token: "ts_agent_after_partial",
-      account_id: "acct_concurrent_prefs",
-      install_preferences: {
-        registry_enabled: false,
-        consent_operator_inbox_otp: false,
-        revision: 3,
-      },
-    } as never);
-    await connect({
-      command: "connect",
-      target: "claude-code",
-      apiBase: "https://test.invalid",
-      skipBrowser: false,
-      forceRelogin: true,
-      noRegistry: false,
-      noInteractive: true,
-    });
-    const afterSupersede = await storage.read("acct_concurrent_prefs");
-    expect(afterSupersede?.consent_skillify_telemetry).toBe(false);
-    expect(afterSupersede?.consent_operator_inbox_otp).toBe(false);
-    expect(afterSupersede?.preferences_revision).toBe(3);
-    expect(afterSupersede?.pending_preferences).toBeUndefined();
-
-    // Part C: `settings` hitting a direct 409 revision conflict reconciles BOTH
-    // preferences and MCP config against the authoritative server snapshot.
-    await storage.write({
-      api_base_url: "https://test.invalid",
-      saved_at: new Date().toISOString(),
-      machine_token: "tsm_conflict",
-      agent_session_token: "ts_agent_after_partial",
-      account_id: "acct_concurrent_prefs",
-      consent_skillify_telemetry: true,
-      consent_operator_inbox_otp: true,
-      preferences_revision: 3,
-    });
-    const origStdinTTY2 = process.stdin.isTTY;
-    Object.defineProperty(process.stdin, "isTTY", { value: true, configurable: true });
-    vi.mocked(confirm)
-      .mockResolvedValueOnce(false) // opt out of registry based on rev 3
-      .mockResolvedValueOnce(true) // keep inbox OTP on
-      .mockResolvedValueOnce(true); // Save these settings?
-    const settingsConflictPayloads: Array<Record<string, unknown>> = [];
-    const settingsConflictFetch = vi
-      .spyOn(globalThis, "fetch")
-      .mockImplementation(async (_input, init) => {
-        settingsConflictPayloads.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>);
-        return new Response(
-          JSON.stringify({
-            error: "revision_conflict",
-            preferences: {
-              registry_enabled: true,
-              consent_operator_inbox_otp: false,
-              revision: 4,
-            },
-          }),
-          { status: 409 },
-        );
-      });
-    try {
-      await settings({
-        command: "settings",
-        target: "claude-code",
-        apiBase: "https://test.invalid",
-        skipBrowser: false,
-        forceRelogin: false,
-        noRegistry: false,
-        noInteractive: false,
-      });
-    } finally {
-      Object.defineProperty(process.stdin, "isTTY", { value: origStdinTTY2, configurable: true });
-      settingsConflictFetch.mockRestore();
-    }
-    expect(settingsConflictPayloads).toEqual([{ expected_revision: 3, registry_enabled: false }]);
-    const afterSettingsConflict = await storage.read("acct_concurrent_prefs");
-    expect(afterSettingsConflict?.consent_skillify_telemetry).toBe(true);
-    expect(afterSettingsConflict?.consent_operator_inbox_otp).toBe(false);
-    expect(afterSettingsConflict?.preferences_revision).toBe(4);
-    expect(afterSettingsConflict?.pending_preferences).toBeUndefined();
-    expectSquireConfig(
-      await readSquireConfig("claude-code"),
-      "claude-code",
-      true,
-      "acct_concurrent_prefs",
-    );
   });
 });
 
