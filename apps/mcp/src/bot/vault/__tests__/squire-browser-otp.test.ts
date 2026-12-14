@@ -35,7 +35,7 @@ describe("createSquireVaultProvider.resolveOtpSecret (server-derived browser-otp
           status: "available" as const,
           reference: "vault://acct_1/github/default",
           encrypted_code: encrypted,
-          valid_until: "2026-12-14T20:00:30.000Z",
+          valid_until: new Date(Date.now() + 30_000).toISOString(),
           period: 30,
         };
       },
@@ -93,5 +93,39 @@ describe("createSquireVaultProvider.resolveOtpSecret (server-derived browser-otp
         approvalId: "apr_2",
       }),
     ).toMatchObject({ status: "expired" });
+  });
+
+  it("refuses to inject a server-issued code whose valid_until has already elapsed", async () => {
+    const browserOtp = vi.fn(
+      async (input: { encrypted_response_public_key: string }) => {
+        const encrypted = publicEncrypt(
+          {
+            key: input.encrypted_response_public_key,
+            padding: constants.RSA_PKCS1_OAEP_PADDING,
+            oaepHash: "sha256",
+          },
+          Buffer.from("123456", "utf8"),
+        ).toString("base64");
+        return {
+          status: "available" as const,
+          reference: "vault://acct_1/github/default",
+          encrypted_code: encrypted,
+          valid_until: new Date(Date.now() - 1_000).toISOString(),
+          period: 30,
+        };
+      },
+    );
+    const api = {
+      listCredentials: vi.fn(async () => ({ credentials: [] })),
+      browserOtp,
+    } as unknown as ApiClient;
+    const provider = createSquireVaultProvider(() => api);
+
+    const res = await provider.resolveOtpSecret!(undefined, "https://github.com/login");
+    expect(res).toMatchObject({
+      status: "expired",
+      reason: "Server-issued 2FA code expired before injection",
+    });
+    expect(JSON.stringify(res)).not.toContain("123456");
   });
 });

@@ -91,6 +91,42 @@ export class InMemoryCredentialStore implements CredentialStore {
     r.rotated_at = payload.rotatedAt;
   }
 
+  async replaceSecretIfUnchanged(
+    reference: string,
+    expected: {
+      ciphertext: Buffer;
+      metadata?: Record<string, unknown>;
+    },
+    payload: {
+      ciphertext: Buffer;
+      encrypted_dek: Buffer;
+      account_kek_blob: Buffer;
+      field_names: string[];
+      rotatedAt: Date;
+      metadata?: Record<string, unknown>;
+    },
+  ): Promise<"updated" | "conflict"> {
+    const r = this.byReference.get(reference);
+    if (
+      r === undefined ||
+      r.deleted_at !== null ||
+      !r.ciphertext.equals(expected.ciphertext) ||
+      (expected.metadata !== undefined &&
+        JSON.stringify(r.metadata) !== JSON.stringify(expected.metadata))
+    ) {
+      return "conflict";
+    }
+    r.ciphertext = Buffer.from(payload.ciphertext);
+    r.encrypted_dek = Buffer.from(payload.encrypted_dek);
+    r.account_kek_blob = Buffer.from(payload.account_kek_blob);
+    r.field_names = [...payload.field_names];
+    r.rotated_at = payload.rotatedAt;
+    if (payload.metadata !== undefined) {
+      r.metadata = { ...payload.metadata };
+    }
+    return "updated";
+  }
+
   async listByAccount(accountId: string): Promise<CredentialRecord[]> {
     return [...this.byReference.values()]
       .filter((r) => r.account_id === accountId && r.deleted_at === null)

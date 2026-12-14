@@ -248,9 +248,9 @@ export default function TotpReleaseApprovalPage() {
 
   const terminal =
     ceremony?.status === "approved"
-      ? "Approved — the broker will fill one fresh 2FA code into the sign-in page without exposing the seed or code to the model."
+      ? "Approved — the vault is authorized to release one fresh 2FA code to the broker. Your authenticator seed stays in the vault."
       : ceremony?.status === "consumed"
-        ? "Completed — one 2FA code was filled into the sign-in page."
+        ? "Completed — one 2FA code was released to the broker."
         : ceremony?.status === "denied"
           ? "Denied — no 2FA code was released."
           : ceremony?.status === "expired"

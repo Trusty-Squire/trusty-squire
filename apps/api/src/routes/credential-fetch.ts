@@ -52,6 +52,7 @@ import {
   CredentialFieldsChangedError,
   CredentialNotFoundError,
   VaultRateLimitError,
+  isTotpFieldName,
   unattributedVaultAuditAttribution,
 } from "@trusty-squire/vault";
 import type { ApiDeps } from "../services/deps.js";
@@ -315,6 +316,12 @@ export const registerCredentialFetchRoutes: FastifyPluginAsync<{
     let fieldNames: string[];
     const field = parsed.data.field ?? null;
 
+    // Long-lived TOTP seeds never leave the vault to an agent, even via fetch_credential.
+    if (auth.kind === "agent" && field !== null && isTotpFieldName(field)) {
+      reply.code(400).send({ error: "totp_must_use_browser_otp" });
+      return;
+    }
+
     if (parsed.data.external_provider !== undefined) {
       const expectedScheme = EXTERNAL_REVEAL_SCHEMES[parsed.data.external_provider];
       const ref = parsed.data.reference?.trim() ?? "";
@@ -365,9 +372,16 @@ export const registerCredentialFetchRoutes: FastifyPluginAsync<{
       credentialService =
         typeof credential.metadata.service === "string" ? credential.metadata.service : null;
       credentialLabel = credential.label;
-      fieldNames = [...credential.field_names];
+      fieldNames =
+        auth.kind === "agent"
+          ? credential.field_names.filter((name) => !isTotpFieldName(name))
+          : [...credential.field_names];
       // Field selection is settled BEFORE the human is asked. With no named
       // field, the signed ceremony names every field that will be disclosed.
+      if (auth.kind === "agent" && field === null && fieldNames.length === 0) {
+        reply.code(400).send({ error: "totp_must_use_browser_otp" });
+        return;
+      }
       if (field !== null && !fieldNames.includes(field)) {
         reply.code(404).send({ error: "credential_field_not_found", field_names: fieldNames });
         return;
@@ -512,6 +526,14 @@ export const registerCredentialFetchRoutes: FastifyPluginAsync<{
     }
 
     const record = claim.record;
+    // Never disclose TOTP seed aliases to an agent — even for approvals already
+    // in flight before this policy took effect.
+    if (record.requesterKind === "agent" && record.field !== null && isTotpFieldName(record.field)) {
+      await recordOutcome(opts.deps, record, "denied");
+      opts.deps.approvalWebhooks.notify(record.id);
+      reply.code(400).send({ ...approvalResponse(record, now), error: "totp_must_use_browser_otp" });
+      return null;
+    }
     // External 3rd-party vault providers (1Password, Bitwarden) hold
     // their secret material locally in the broker; the API authorizes and
     // single-use-consumes the passkey approval without touching Squire's cloud vault.
@@ -525,7 +547,17 @@ export const registerCredentialFetchRoutes: FastifyPluginAsync<{
     // hollow out a disclosure that was signed over a different field set. The
     // vault applies the filter and audits the result of THAT, so the ledger
     // cannot say `success` for a disclosure that turned out empty.
-    const approvedNames = record.field === null ? record.fieldNames : [record.field];
+    const rawApprovedNames = record.field === null ? record.fieldNames : [record.field];
+    const approvedNames =
+      record.requesterKind === "agent"
+        ? rawApprovedNames.filter((name) => !isTotpFieldName(name))
+        : rawApprovedNames;
+    if (record.requesterKind === "agent" && approvedNames.length === 0) {
+      await recordOutcome(opts.deps, record, "denied");
+      opts.deps.approvalWebhooks.notify(record.id);
+      reply.code(400).send({ ...approvalResponse(record, now), error: "totp_must_use_browser_otp" });
+      return null;
+    }
     let fields: Record<string, string>;
     try {
       fields = await opts.deps.vault.revealForApprovedFetch(

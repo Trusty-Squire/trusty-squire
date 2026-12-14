@@ -232,9 +232,39 @@ export const registerBrowserOtpRoutes: FastifyPluginAsync<{
     publicKeyPem: string,
     mode: "auto" | "vouchflow",
     reply: FastifyReply,
-    approval?: { id: string; mandateId: string | null },
+    approval?: { id: string; mandateId: string | null; signingDeviceId: string | null },
   ): Promise<void> {
     const now = opts.deps.now?.() ?? new Date();
+    const service = typeof selected.metadata.service === "string" ? selected.metadata.service : null;
+    const recordFailure = async (
+      failureCode: string,
+      outcome: "missing_credential" | "internal_error",
+    ): Promise<void> => {
+      if (approval !== undefined) {
+        await opts.deps.totpReleaseApprovalStore.markDeliveryFailed(approval.id, failureCode);
+      }
+      await opts.deps.vaultAuditStore.record({
+        account_id: accountId,
+        type: VAULT_AUDIT_TYPES.totpReleased,
+        payload: {
+          reference: selected.reference,
+          requester: "agent",
+          purpose: mode === "auto" ? "agent:browser_otp_auto" : "agent:browser_otp_vouchflow",
+          totp_mode: mode,
+          target_host: currentHost,
+          ...(service !== null ? { service } : {}),
+          label: selected.label,
+          ...(approval !== undefined ? { approval_id: approval.id } : {}),
+          ...(approval?.mandateId != null ? { mandate_id: approval.mandateId } : {}),
+          ...(approval?.signingDeviceId != null
+            ? { signing_device_id: approval.signingDeviceId }
+            : {}),
+          error: failureCode,
+          outcome,
+        },
+      });
+    };
+
     let fields: Record<string, string>;
     try {
       fields = await opts.deps.vault.retrieveForAgentBrowserFill(
@@ -244,13 +274,16 @@ export const registerBrowserOtpRoutes: FastifyPluginAsync<{
       );
     } catch (err) {
       if (err instanceof CredentialNotFoundError) {
+        await recordFailure("credential_not_found", "missing_credential");
         reply.code(404).send({ error: "credential_not_found" });
         return;
       }
+      await recordFailure("decrypt_failed", "internal_error");
       throw err;
     }
     const seed = extractTotpSeed(fields);
     if (seed === null) {
+      await recordFailure("missing_totp_seed", "internal_error");
       reply.code(200).send({
         status: "unavailable",
         reference: selected.reference,
@@ -260,6 +293,7 @@ export const registerBrowserOtpRoutes: FastifyPluginAsync<{
     }
     const generated = generateTotp(seed, now.getTime());
     if (generated === null) {
+      await recordFailure("invalid_totp_secret", "internal_error");
       reply.code(200).send({
         status: "unavailable",
         reference: selected.reference,
@@ -271,10 +305,10 @@ export const registerBrowserOtpRoutes: FastifyPluginAsync<{
     try {
       encryptedCode = encryptBrowserFillField(generated.code, publicKeyPem);
     } catch {
+      await recordFailure("invalid_public_key", "internal_error");
       reply.code(400).send({ error: "invalid_public_key" });
       return;
     }
-    const service = typeof selected.metadata.service === "string" ? selected.metadata.service : null;
     await opts.deps.vaultAuditStore.record({
       account_id: accountId,
       type: VAULT_AUDIT_TYPES.totpReleased,
@@ -288,6 +322,9 @@ export const registerBrowserOtpRoutes: FastifyPluginAsync<{
         label: selected.label,
         ...(approval !== undefined ? { approval_id: approval.id } : {}),
         ...(approval?.mandateId != null ? { mandate_id: approval.mandateId } : {}),
+        ...(approval?.signingDeviceId != null
+          ? { signing_device_id: approval.signingDeviceId }
+          : {}),
         outcome: "success",
       },
     });
@@ -313,6 +350,14 @@ export const registerBrowserOtpRoutes: FastifyPluginAsync<{
     const currentHost = normaliseHost(data.current_host);
     if (currentHost === null) {
       reply.code(400).send({ error: "invalid_current_host" });
+      return;
+    }
+    // Validate the broker's recipient RSA public key up front so a bad key
+    // never burns an approval or triggers vault decryption.
+    try {
+      encryptBrowserFillField("000000", data.encrypted_response_public_key);
+    } catch {
+      reply.code(400).send({ error: "invalid_public_key" });
       return;
     }
 
@@ -346,7 +391,11 @@ export const registerBrowserOtpRoutes: FastifyPluginAsync<{
         reply.code(404).send({ error: "approval_not_found" });
         return;
       }
-      if (record.credentialReference !== selected.reference || record.targetHost !== currentHost) {
+      if (
+        record.credentialReference !== selected.reference ||
+        record.targetHost !== currentHost ||
+        record.agent !== agent
+      ) {
         reply.code(403).send({ error: "approval_binding_mismatch" });
         return;
       }
@@ -378,9 +427,10 @@ export const registerBrowserOtpRoutes: FastifyPluginAsync<{
       }
       if (record.status === "failed") {
         reply.code(200).send({
-          status: "expired",
+          status: record.failureCode === "expired" ? "expired" : "failed",
           reference: selected.reference,
           approval_id: record.id,
+          ...(record.failureCode !== null ? { failure_code: record.failureCode } : {}),
         });
         return;
       }
@@ -434,7 +484,11 @@ export const registerBrowserOtpRoutes: FastifyPluginAsync<{
         data.encrypted_response_public_key,
         "vouchflow",
         reply,
-        { id: claim.record.id, mandateId: claim.record.mandateId },
+        {
+          id: claim.record.id,
+          mandateId: claim.record.mandateId,
+          signingDeviceId: claim.record.signingDeviceId,
+        },
       );
       return;
     }
@@ -656,7 +710,11 @@ export const registerBrowserOtpRoutes: FastifyPluginAsync<{
       if (signer === null) return;
 
       const mandateId = typeof claims.jti === "string" && claims.jti.length > 0 ? claims.jti : null;
-      const result = await opts.deps.totpReleaseApprovalStore.approve(record.id, mandateId);
+      const result = await opts.deps.totpReleaseApprovalStore.approve(
+        record.id,
+        mandateId,
+        signer.signingDeviceId,
+      );
       if (result === "expired") {
         await settleExpiredIfNeeded(opts.deps, record, opts.deps.now?.() ?? new Date());
         reply.code(410).send({ error: "approval_expired" });

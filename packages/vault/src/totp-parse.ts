@@ -39,13 +39,32 @@ const BASE32_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
 const MIN_SECRET_BYTES = 10;
 
 export function decodeBase32(input: string): Uint8Array | null {
-  const cleaned = input.toUpperCase().replace(/[\s-]+/g, "").replace(/=+$/, "");
-  if (cleaned.length === 0) return null;
+  const compact = input.toUpperCase().replace(/[\s-]+/g, "");
+  if (compact.length === 0) return null;
+
+  let unpadded = compact;
+  const firstPad = compact.indexOf("=");
+  if (firstPad !== -1) {
+    // RFC 4648 §6: padding may only appear at the end, total length must be a
+    // multiple of 8, and only 1, 3, 4, or 6 '=' characters are legal.
+    if (compact.length % 8 !== 0) return null;
+    for (let i = firstPad; i < compact.length; i += 1) {
+      if (compact[i] !== "=") return null;
+    }
+    const padLen = compact.length - firstPad;
+    if (padLen !== 1 && padLen !== 3 && padLen !== 4 && padLen !== 6) return null;
+    unpadded = compact.slice(0, firstPad);
+  }
+
+  // Legal unpadded Base32 lengths mod 8 are 0, 2, 4, 5, 7 (1, 3, 6 cannot form valid bytes).
+  const rem = unpadded.length % 8;
+  if (unpadded.length === 0 || rem === 1 || rem === 3 || rem === 6) return null;
+
   let bits = 0;
   let value = 0;
   const out: number[] = [];
-  for (let i = 0; i < cleaned.length; i += 1) {
-    const idx = BASE32_ALPHABET.indexOf(cleaned[i]!);
+  for (let i = 0; i < unpadded.length; i += 1) {
+    const idx = BASE32_ALPHABET.indexOf(unpadded[i]!);
     if (idx < 0) return null;
     value = (value << 5) | idx;
     bits += 5;
@@ -54,6 +73,9 @@ export function decodeBase32(input: string): Uint8Array | null {
       bits -= 8;
     }
   }
+  // RFC 4648 §3.5 canonical encoding: unused trailing bits in the final symbol must be 0.
+  if (bits > 0 && (value & ((1 << bits) - 1)) !== 0) return null;
+
   if (out.length < MIN_SECRET_BYTES) return null;
   return new Uint8Array(out);
 }
@@ -126,7 +148,12 @@ export function validateTotpSecret(input: string): TotpValidationResult {
     const issuerParam = parsed.searchParams.get("issuer")?.trim();
     if (issuerParam) issuer = issuerParam;
 
-    const rawLabel = decodeURIComponent(parsed.pathname.replace(/^\/+/, "")).trim();
+    let rawLabel: string;
+    try {
+      rawLabel = decodeURIComponent(parsed.pathname.replace(/^\/+/, "")).trim();
+    } catch {
+      return { ok: false, error: "invalid_totp_secret" };
+    }
     if (rawLabel.length > 0) {
       const colonIdx = rawLabel.indexOf(":");
       if (colonIdx > 0) {

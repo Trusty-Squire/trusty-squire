@@ -78,11 +78,20 @@ export class PrismaTotpReleaseApprovalStore implements TotpReleaseApprovalStore 
     return row === null ? null : toRecord(row);
   }
 
-  async approve(id: string, mandateId: string | null): Promise<TotpReleaseApproveResult> {
+  async approve(
+    id: string,
+    mandateId: string | null,
+    signingDeviceId: string | null = null,
+  ): Promise<TotpReleaseApproveResult> {
     const now = this.now();
     const claimed = await this.prisma.totpReleaseApproval.updateMany({
       where: { id, status: "pending", expires_at: { gt: now } },
-      data: { status: "approved", mandate_id: mandateId, approved_at: now },
+      data: {
+        status: "approved",
+        mandate_id: mandateId,
+        signing_device_id: signingDeviceId,
+        approved_at: now,
+      },
     });
     if (claimed.count === 1) return "approved";
     const current = await this.getById(id);
@@ -125,6 +134,13 @@ export class PrismaTotpReleaseApprovalStore implements TotpReleaseApprovalStore 
     if (current.status === "approved") return { kind: "expired", record: current };
     return { kind: "not_approved", record: current };
   }
+
+  async markDeliveryFailed(id: string, failureCode: string): Promise<void> {
+    await this.prisma.totpReleaseApproval.updateMany({
+      where: { id, status: { in: ["consumed", "approved"] } },
+      data: { status: "failed", failure_code: failureCode },
+    });
+  }
 }
 
 interface TotpReleaseApprovalRow {
@@ -141,6 +157,7 @@ interface TotpReleaseApprovalRow {
   status: string;
   failure_code: string | null;
   mandate_id: string | null;
+  signing_device_id: string | null;
   created_at: Date;
   expires_at: Date;
   approved_at: Date | null;
@@ -162,6 +179,7 @@ function toRecord(row: TotpReleaseApprovalRow): TotpReleaseApprovalRecord {
     status: row.status as TotpReleaseApprovalStatus,
     failureCode: row.failure_code,
     mandateId: row.mandate_id,
+    signingDeviceId: row.signing_device_id,
     createdAt: row.created_at,
     expiresAt: row.expires_at,
     approvedAt: row.approved_at,

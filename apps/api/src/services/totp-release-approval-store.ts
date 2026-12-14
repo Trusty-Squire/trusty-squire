@@ -32,6 +32,7 @@ export interface TotpReleaseApprovalRecord extends TotpReleaseApprovalInput {
   status: TotpReleaseApprovalStatus;
   failureCode: string | null;
   mandateId: string | null;
+  signingDeviceId: string | null;
   createdAt: Date;
   approvedAt: Date | null;
   deliveredAt: Date | null;
@@ -64,10 +65,16 @@ export interface TotpReleaseApprovalStore {
   restateReason(id: string, reason: string): Promise<TotpReleaseApprovalRecord | null>;
   getById(id: string): Promise<TotpReleaseApprovalRecord | null>;
   getByIdForAccount(id: string, accountId: string): Promise<TotpReleaseApprovalRecord | null>;
-  approve(id: string, mandateId: string | null): Promise<TotpReleaseApproveResult>;
+  approve(
+    id: string,
+    mandateId: string | null,
+    signingDeviceId?: string | null,
+  ): Promise<TotpReleaseApproveResult>;
   deny(id: string, now: Date): Promise<TotpReleaseDenyResult>;
   /** approved → consumed, exactly once. */
   claim(id: string, accountId: string): Promise<TotpReleaseClaimResult>;
+  /** Record a post-claim delivery failure so the approval does not appear consumed. */
+  markDeliveryFailed(id: string, failureCode: string): Promise<void>;
   expire(id: string, now: Date): Promise<TotpReleaseExpireResult>;
 }
 
@@ -85,6 +92,7 @@ export class InMemoryTotpReleaseApprovalStore implements TotpReleaseApprovalStor
       status: "pending",
       failureCode: null,
       mandateId: null,
+      signingDeviceId: null,
       createdAt: this.now(),
       approvedAt: null,
       deliveredAt: null,
@@ -127,7 +135,11 @@ export class InMemoryTotpReleaseApprovalStore implements TotpReleaseApprovalStor
     return record === undefined || record.accountId !== accountId ? null : cloneRecord(record);
   }
 
-  async approve(id: string, mandateId: string | null): Promise<TotpReleaseApproveResult> {
+  async approve(
+    id: string,
+    mandateId: string | null,
+    signingDeviceId: string | null = null,
+  ): Promise<TotpReleaseApproveResult> {
     const record = this.records.get(id);
     if (record === undefined) return "not_pending";
     if (record.status === "approved") return "already_approved";
@@ -136,6 +148,7 @@ export class InMemoryTotpReleaseApprovalStore implements TotpReleaseApprovalStor
     if (record.expiresAt <= now) return "expired";
     record.status = "approved";
     record.mandateId = mandateId;
+    record.signingDeviceId = signingDeviceId;
     record.approvedAt = now;
     return "approved";
   }
@@ -179,6 +192,14 @@ export class InMemoryTotpReleaseApprovalStore implements TotpReleaseApprovalStor
     record.status = "consumed";
     record.deliveredAt = now;
     return { kind: "claimed", record: cloneRecord(record) };
+  }
+
+  async markDeliveryFailed(id: string, failureCode: string): Promise<void> {
+    const record = this.records.get(id);
+    if (record === undefined) return;
+    if (record.status !== "consumed" && record.status !== "approved") return;
+    record.status = "failed";
+    record.failureCode = failureCode;
   }
 }
 

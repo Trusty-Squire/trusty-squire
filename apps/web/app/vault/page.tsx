@@ -2398,7 +2398,7 @@ function ManageTotpModal({
   const hasTotp = cred.has_totp === true;
   const [totpSecret, setTotpSecret] = useState("");
   const [requireVouchflow, setRequireVouchflow] = useState(
-    cred.require_vouchflow_for_2fa !== false,
+    hasTotp ? cred.require_vouchflow_for_2fa !== false : true,
   );
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);

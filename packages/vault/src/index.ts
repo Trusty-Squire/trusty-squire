@@ -18,7 +18,7 @@ export {
   attributedVaultAuditPayload,
   unattributedVaultAuditAttribution,
 } from "./types.js";
-export { CredentialSlotConflictError } from "./types.js";
+export { CredentialConcurrentModificationError, CredentialSlotConflictError } from "./types.js";
 
 export {
   CredentialVault,

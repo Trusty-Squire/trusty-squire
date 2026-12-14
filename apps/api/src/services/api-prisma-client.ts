@@ -67,6 +67,7 @@ interface TotpReleaseApprovalRow {
   status: string;
   failure_code: string | null;
   mandate_id: string | null;
+  signing_device_id: string | null;
   created_at: Date;
   expires_at: Date;
   approved_at: Date | null;

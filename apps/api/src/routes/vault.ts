@@ -19,6 +19,7 @@ import { z } from "zod";
 import { ulid } from "ulid";
 import type { FastifyPluginAsync, FastifyReply, FastifyRequest } from "fastify";
 import {
+  CredentialConcurrentModificationError,
   CredentialNotFoundError,
   FieldExistsError,
   RestoreConflictError,
@@ -31,6 +32,7 @@ import {
   VAULT_AUDIT_TYPES,
   type VaultAuditType,
 } from "@trusty-squire/vault";
+import { isUsernamePasswordCredential } from "./vault-access.js";
 import type { ApiDeps } from "../services/deps.js";
 import type { EmailForwarder } from "../services/email-forwarder.js";
 import { buildEmailForwarder } from "../services/webhook-forwarder.js";
@@ -589,46 +591,50 @@ export const registerVaultRoute: FastifyPluginAsync<{
         reply.code(404).send({ error: "credential_not_found" });
         return;
       }
-      const hadTotpBefore = hasTotpField(target.field_names);
-      const result = await opts.deps.vault.setField(
-        target.reference,
-        auth.account_id,
-        "totp_secret",
-        validated.normalized,
-      );
-      let requireVouchflowFor2fa =
-        typeof target.metadata.require_vouchflow_for_2fa === "boolean"
-          ? target.metadata.require_vouchflow_for_2fa
-          : true;
-      if (!hadTotpBefore) {
-        const nextPolicy = parsed.data.require_vouchflow_for_2fa ?? true;
-        const latest = await opts.deps.credentialStore.findActive(target.reference);
-        if (latest !== null) {
-          const updated = await opts.deps.credentialStore.updateMetadata(
-            target.reference,
-            {
-              label: latest.label,
-              allowed_hosts: latest.allowed_hosts,
-              metadata: latest.metadata,
-            },
-            {
-              metadata: {
-                ...latest.metadata,
-                require_vouchflow_for_2fa: nextPolicy,
-              },
-            },
-          );
-          if (updated === "updated") {
-            requireVouchflowFor2fa = nextPolicy;
-          }
-        }
+      if (!isUsernamePasswordCredential(target)) {
+        reply.code(400).send({ error: "unsupported_credential_type" });
+        return;
       }
-      return reply.code(200).send({
-        field_names: result.field_names,
-        rotated_at: result.rotated_at,
-        has_totp: true,
-        require_vouchflow_for_2fa: requireVouchflowFor2fa,
-      });
+      try {
+        // Commit the TOTP secret and initial Vouchflow policy atomically in one
+        // compare-and-swap write so a concurrent password rotation is preserved
+        // and seed + policy can never drift apart.
+        const result = await opts.deps.vault.setField(
+          target.reference,
+          auth.account_id,
+          "totp_secret",
+          validated.normalized,
+          {
+            updateMetadata: (currentMetadata, { hadTotpBefore }) => {
+              if (hadTotpBefore) return undefined;
+              return {
+                ...currentMetadata,
+                require_vouchflow_for_2fa: parsed.data.require_vouchflow_for_2fa ?? true,
+              };
+            },
+          },
+        );
+        const requireVouchflowFor2fa =
+          typeof result.metadata.require_vouchflow_for_2fa === "boolean"
+            ? result.metadata.require_vouchflow_for_2fa
+            : true;
+        return reply.code(200).send({
+          field_names: result.field_names,
+          rotated_at: result.rotated_at,
+          has_totp: true,
+          require_vouchflow_for_2fa: requireVouchflowFor2fa,
+        });
+      } catch (err) {
+        if (err instanceof CredentialNotFoundError) {
+          reply.code(404).send({ error: "credential_not_found" });
+          return;
+        }
+        if (err instanceof CredentialConcurrentModificationError) {
+          reply.code(409).send({ error: "credential_modified_concurrently" });
+          return;
+        }
+        throw err;
+      }
     },
   );
 
@@ -647,6 +653,10 @@ export const registerVaultRoute: FastifyPluginAsync<{
         reply.code(404).send({ error: "credential_not_found" });
         return;
       }
+      if (!isUsernamePasswordCredential(target)) {
+        reply.code(400).send({ error: "unsupported_credential_type" });
+        return;
+      }
       try {
         const result = await opts.deps.vault.removeFields(
           target.reference,
@@ -659,6 +669,14 @@ export const registerVaultRoute: FastifyPluginAsync<{
           has_totp: hasTotpField(result.field_names),
         });
       } catch (err) {
+        if (err instanceof CredentialNotFoundError) {
+          reply.code(404).send({ error: "credential_not_found" });
+          return;
+        }
+        if (err instanceof CredentialConcurrentModificationError) {
+          reply.code(409).send({ error: "credential_modified_concurrently" });
+          return;
+        }
         if (err instanceof Error && err.message.includes("cannot remove all fields")) {
           reply.code(400).send({ error: "cannot_remove_last_field" });
           return;

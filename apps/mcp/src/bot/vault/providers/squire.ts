@@ -481,6 +481,16 @@ export function createSquireVaultProvider(
         };
       }
 
+      if (typeof response.valid_until === "string" && response.valid_until.trim().length > 0) {
+        const validUntilMs = Date.parse(response.valid_until);
+        if (Number.isFinite(validUntilMs) && validUntilMs <= Date.now()) {
+          return {
+            status: "expired" as const,
+            reason: "Server-issued 2FA code expired before injection",
+          };
+        }
+      }
+
       const code = privateDecrypt(
         {
           key: privateKey,

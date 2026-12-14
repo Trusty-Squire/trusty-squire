@@ -548,6 +548,7 @@ model TotpReleaseApproval {
   status               String
   failure_code         String?
   mandate_id           String?
+  signing_device_id    String?
   created_at           DateTime  @default(now())
   expires_at           DateTime
   approved_at          DateTime?
