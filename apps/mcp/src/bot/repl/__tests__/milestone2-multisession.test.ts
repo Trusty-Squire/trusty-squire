@@ -2562,7 +2562,7 @@ describe("Milestone 2: CLI flag parsing for --profile and --ephemeral", () => {
         [process.env.TRUSTY_SQUIRE_PROFILE_DIR!, "home"],
         [resolveNamedProfileDir("work"), "work"],
         [resolveNamedProfileDir("office"), "office"],
-      ]) {
+      ] as const) {
         mkdirSync(dir, { recursive: true });
         writeFileSync(brokerAccountBindingPath(dir), JSON.stringify({ version: 1, accountId: id }));
         await storage.write({
