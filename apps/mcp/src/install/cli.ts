@@ -1130,7 +1130,6 @@ async function settleAlreadyConnected(
   if (args.forceRelogin || args.newProfile || (args.profileName && !accountId)) return false;
   const preflight = await checkAlreadyProvisioned(profileDir, accountId, args.profileName);
   if (preflight.kind === "ceremony") return false;
-  ui.divider();
   const settledAccount = preflight.session.account_id;
   await hydrateArgsFromStoredPreferences(args, settledAccount);
   await ensureConsentRecorded(
@@ -1139,40 +1138,30 @@ async function settleAlreadyConnected(
     settledAccount,
   );
   const providers = preflight.providers;
-  const reconnectGithub =
-    !args.profileName &&
-    providers !== null &&
-    !providers.includes("github") &&
-    (await offerGithubReloginIfDead(args));
-  if (!reconnectGithub) {
-    await writeCeremonyAgentConfigs(agentConfigs, preflight.session);
-    emitConnectStatus(args, {
-      outcome: {
-        kind: "provisioned",
-        account_id: preflight.session.account_id ?? "",
-        providers,
-      },
-      profileDir,
-      browser_location: { kind: "none" },
-    });
-    ui.success(
-      args.explicitProfileName
-        ? `Already connected (profile: ${args.explicitProfileName}).`
-        : alreadyConnectedMessage(providers, targetsLabel),
+  await writeCeremonyAgentConfigs(agentConfigs, preflight.session, { quiet: true });
+  emitConnectStatus(args, {
+    outcome: {
+      kind: "provisioned",
+      account_id: preflight.session.account_id ?? "",
+      providers,
+    },
+    profileDir,
+    browser_location: { kind: "none" },
+  });
+  ui.success(
+    args.explicitProfileName
+      ? `Already connected (profile: ${args.explicitProfileName}).`
+      : alreadyConnectedMessage(providers, targetsLabel),
+  );
+  printProviderState(providers);
+  if (!args.profileName && (providers === null || !providers.includes("google"))) {
+    ui.hint(
+      `Sites needing Google sign-in will prompt lazily via live-share ` +
+        `(or run ${ui.code("npx @trusty-squire/mcp connect --force-relogin")} to warm the bot browser).`,
     );
-    printProviderState(providers);
-    if (!args.profileName && (providers === null || !providers.includes("google"))) {
-      ui.hint(
-        `Sites needing Google sign-in will prompt lazily via live-share ` +
-          `(or run ${ui.code("npx @trusty-squire/mcp connect --force-relogin")} to warm the bot browser).`,
-      );
-    }
-    ui.hint(`Pass ${ui.code("--force-relogin")} to switch accounts.`);
-    return true;
   }
-  args.forceRelogin = true;
-  args.forceReloginProvider = "github";
-  return false;
+  ui.hint(`Pass ${ui.code("--force-relogin")} to switch accounts.`);
+  return true;
 }
 
 async function runConnectInstall(
@@ -1310,7 +1299,7 @@ async function runConnectInstall(
 
   printProviderState(providers);
 
-  await writeCeremonyAgentConfigs(agentConfigs, session);
+  await writeCeremonyAgentConfigs(agentConfigs, session, { quiet: true });
 
   const complete = decideConnectComplete(providers, args.forceReloginProvider, false);
   emitConnectStatus(args, {
@@ -1721,15 +1710,6 @@ async function checkAlreadyProvisioned(
   } catch {
     return { kind: "ceremony" };
   }
-}
-
-// Connect short-circuited (Google valid + bound) but the bot's GitHub session
-// is inactive. GitHub is optional; print a non-blocking hint instead of
-// prompting through Clack so `connect` never blocks on terminal Q&A.
-async function offerGithubReloginIfDead(_args: Argv): Promise<boolean> {
-  const reconnectHint = `run ${ui.code("npx @trusty-squire/mcp connect --force-relogin=github")} when a service needs GitHub`;
-  ui.hint(`GitHub session is not active — ${reconnectHint}.`);
-  return false;
 }
 
 function consentFromArgs(args: Argv): InstallConsent {

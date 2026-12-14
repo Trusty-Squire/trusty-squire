@@ -481,7 +481,6 @@ it("claims what the cookie store proves even when an old record names less", asy
   const output = await runConnect();
 
   expect(output).toContain("Already connected (google + github)");
-  expect(output).not.toContain("GitHub session is not active");
   expect(output).not.toContain("Opening the Trusty Squire install page");
   // The preflight writes nothing back: the record stays as it was.
   const after = JSON.parse(await fs.readFile(sessionPath, "utf8")) as {
@@ -506,12 +505,10 @@ it("claims a GitHub session from the rows Chrome actually persists", async () =>
   const output = await runConnect();
 
   expect(output).toContain("Already connected (google + github)");
-  expect(output).not.toContain("GitHub session is not active");
   expect(output).not.toContain("Opening the Trusty Squire install page");
 });
 
-// Signing out of GitHub removes those rows; the repair offer must come back.
-it("offers the GitHub repair once its persisted rows are gone", async () => {
+it("reports GitHub as disconnected once its persisted rows are gone", async () => {
   await listenIdentityBroker({ status: 200, body: gmailFeedFor("user@example.com") });
   await recordConnectedProviders(["google", "github"]);
   await writeProfileCookies(
@@ -523,7 +520,7 @@ it("offers the GitHub repair once its persisted rows are gone", async () => {
   const output = await runConnect();
 
   expect(output).toContain("Already connected (google)");
-  expect(output).toContain("GitHub session is not active");
+  expect(output).toContain("Provider sessions: Google connected; GitHub not connected");
 });
 
 // A cookie with no expiry is not a cookie that expired in 1601.
