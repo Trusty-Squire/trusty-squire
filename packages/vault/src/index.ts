@@ -72,3 +72,19 @@ export {
 } from "./in-memory-stores.js";
 
 export { decryptCard, encryptCard, type E2EBlob } from "./e2e.js";
+
+export {
+  TOTP_FIELD_NAMES,
+  decodeBase32,
+  generateTotp,
+  generateTotpCode,
+  hasTotpField,
+  isTotpFieldName,
+  parseTotpConfig,
+  validateTotpSecret,
+  type GeneratedTotp,
+  type ParsedTotpConfig,
+  type TotpAlgorithm,
+  type TotpFieldName,
+  type TotpValidationResult,
+} from "./totp.js";

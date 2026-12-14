@@ -549,6 +549,8 @@ const vaultOtpSchema = z
     sourceId: z.string().min(1).optional(),
     provider: z.string().min(1).optional(),
     account: z.string().min(1).optional(),
+    approvalId: z.string().min(1).max(64).optional(),
+    reason: z.string().min(1).max(200).optional(),
     gmail: gmailVerificationSchema.optional(),
     topOrigin: z.string().min(1),
     recipientFrameOrigin: z.string().min(1).optional(),
@@ -4685,6 +4687,10 @@ export class ReplBrokerBridge {
                       : await this.vault.resolveOtpSecret(parsed.sourceId, parsed.topOrigin, {
                           ...(parsed.provider !== undefined ? { provider: parsed.provider } : {}),
                           ...(parsed.account !== undefined ? { account: parsed.account } : {}),
+                          ...(parsed.approvalId !== undefined
+                            ? { approvalId: parsed.approvalId }
+                            : {}),
+                          ...(parsed.reason !== undefined ? { reason: parsed.reason } : {}),
                           signal: callSignal,
                         });
                   this.assertNotFenced(callSignal);
@@ -4707,6 +4713,15 @@ export class ReplBrokerBridge {
                       reason: otpRaw.reason ?? `OTP code is ${otpRaw.status}`,
                       ...(otpRaw.status === "ambiguous" && otpRaw.candidateCount !== undefined
                         ? { candidateCount: otpRaw.candidateCount }
+                        : {}),
+                      ...(otpRaw.status === "approval_pending"
+                        ? {
+                            approvalId: otpRaw.approvalId,
+                            approvalUrl: otpRaw.approvalUrl,
+                            ...(otpRaw.expiresAt !== undefined
+                              ? { expiresAt: otpRaw.expiresAt }
+                              : {}),
+                          }
                         : {}),
                     };
                   }
@@ -4810,10 +4825,13 @@ export class ReplBrokerBridge {
           ) {
             const unresolved = result as {
               injected: false;
-              status: "unavailable" | "expired" | "ambiguous";
+              status: "unavailable" | "expired" | "denied" | "ambiguous" | "approval_pending";
               code: string;
               reason: string;
               candidateCount?: number;
+              approvalId?: string;
+              approvalUrl?: string;
+              expiresAt?: string;
             };
             const receipt = recordReceipt("ok", {
               code: unresolved.code,
@@ -4827,6 +4845,15 @@ export class ReplBrokerBridge {
               reason: unresolved.reason,
               ...(unresolved.candidateCount !== undefined
                 ? { candidateCount: unresolved.candidateCount }
+                : {}),
+              ...(unresolved.approvalId !== undefined
+                ? { approvalId: unresolved.approvalId }
+                : {}),
+              ...(unresolved.approvalUrl !== undefined
+                ? { approvalUrl: unresolved.approvalUrl }
+                : {}),
+              ...(unresolved.expiresAt !== undefined
+                ? { expiresAt: unresolved.expiresAt }
                 : {}),
               receiptId: receipt.callId,
             });

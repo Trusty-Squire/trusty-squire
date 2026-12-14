@@ -12,6 +12,9 @@ export const CREDENTIAL_MUTATION_VOUCH_CONTEXT = "vault_credential_mutation";
 // Disclosure, not mutation: a fetch mandate is signed over its own context so
 // a mutation or payment assertion can never be replayed to reveal a secret.
 export const CREDENTIAL_FETCH_VOUCH_CONTEXT = "vault_credential_fetch";
+// Ephemeral TOTP code release: its own context so a payment, mutation, or fetch
+// mandate can never authorize releasing a 2FA code, and vice versa.
+export const TOTP_RELEASE_VOUCH_CONTEXT = "vault_totp_release";
 
 export type VouchMandateFailureCode =
   | "vouchflow_expected_audience_unset"

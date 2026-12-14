@@ -26,6 +26,7 @@ export interface CredentialMetadataChanges {
   label?: string;
   allowed_hosts?: HostListEdit;
   login_hosts?: HostListEdit;
+  require_vouchflow_for_2fa?: boolean;
 }
 
 export interface CredentialMutationMetadata {
@@ -33,6 +34,7 @@ export interface CredentialMutationMetadata {
   allowed_hosts: string[];
   login_hosts: string[];
   auth_strategy: string | null;
+  require_vouchflow_for_2fa?: boolean;
 }
 
 function applyListEdit(current: readonly string[], edit: HostListEdit, hosts: string[]): string[] {
@@ -52,6 +54,9 @@ export function editableMetadata(record: CredentialRecord): CredentialMutationMe
     login_hosts: loginHosts,
     auth_strategy:
       typeof record.metadata.auth_strategy === "string" ? record.metadata.auth_strategy : null,
+    ...(typeof record.metadata.require_vouchflow_for_2fa === "boolean"
+      ? { require_vouchflow_for_2fa: record.metadata.require_vouchflow_for_2fa }
+      : {}),
   };
 }
 
@@ -79,10 +84,17 @@ export function applyCredentialMetadataChanges(
   if (authStrategy === "username_password" && loginHosts.length === 0) {
     return { error: "login_hosts_required" };
   }
+  const nextRequireVouchflowFor2fa =
+    changes.require_vouchflow_for_2fa !== undefined
+      ? changes.require_vouchflow_for_2fa
+      : before.require_vouchflow_for_2fa;
   return {
     label: changes.label ?? before.label,
     allowed_hosts: allowedHosts,
     login_hosts: loginHosts,
     auth_strategy: authStrategy,
+    ...(nextRequireVouchflowFor2fa !== undefined
+      ? { require_vouchflow_for_2fa: nextRequireVouchflowFor2fa }
+      : {}),
   };
 }

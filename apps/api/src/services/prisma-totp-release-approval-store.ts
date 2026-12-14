@@ -1,0 +1,170 @@
+import { ulid } from "ulid";
+import type { ApiPrismaClient } from "./api-prisma-client.js";
+import type {
+  TotpReleaseApprovalInput,
+  TotpReleaseApprovalRecord,
+  TotpReleaseApprovalStatus,
+  TotpReleaseApprovalStore,
+  TotpReleaseApproveResult,
+  TotpReleaseClaimResult,
+  TotpReleaseDenyResult,
+  TotpReleaseExpireResult,
+} from "./totp-release-approval-store.js";
+
+export class PrismaTotpReleaseApprovalStore implements TotpReleaseApprovalStore {
+  constructor(
+    private readonly prisma: ApiPrismaClient,
+    private readonly now: () => Date = () => new Date(),
+  ) {}
+
+  async create(accountId: string, input: TotpReleaseApprovalInput): Promise<string> {
+    const row = await this.prisma.totpReleaseApproval.create({
+      data: {
+        id: ulid(),
+        account_id: accountId,
+        credential_reference: input.credentialReference,
+        credential_service: input.credentialService,
+        credential_label: input.credentialLabel,
+        target_host: input.targetHost,
+        nonce: input.nonce,
+        agent: input.agent,
+        reason: input.reason,
+        intent_hash: input.intentHash,
+        status: "pending",
+        expires_at: input.expiresAt,
+      },
+      select: { id: true },
+    });
+    return row.id;
+  }
+
+  async findReusablePending(
+    accountId: string,
+    intentHash: string,
+    now: Date,
+  ): Promise<TotpReleaseApprovalRecord | null> {
+    const row = await this.prisma.totpReleaseApproval.findFirst({
+      where: {
+        account_id: accountId,
+        intent_hash: intentHash,
+        status: "pending",
+        expires_at: { gt: now },
+      },
+      orderBy: { created_at: "desc" },
+    });
+    return row === null ? null : toRecord(row);
+  }
+
+  async restateReason(id: string, reason: string): Promise<TotpReleaseApprovalRecord | null> {
+    const updated = await this.prisma.totpReleaseApproval.updateMany({
+      where: { id, status: "pending" },
+      data: { reason },
+    });
+    return updated.count === 1 ? await this.getById(id) : null;
+  }
+
+  async getById(id: string): Promise<TotpReleaseApprovalRecord | null> {
+    const row = await this.prisma.totpReleaseApproval.findFirst({ where: { id } });
+    return row === null ? null : toRecord(row);
+  }
+
+  async getByIdForAccount(
+    id: string,
+    accountId: string,
+  ): Promise<TotpReleaseApprovalRecord | null> {
+    const row = await this.prisma.totpReleaseApproval.findFirst({
+      where: { id, account_id: accountId },
+    });
+    return row === null ? null : toRecord(row);
+  }
+
+  async approve(id: string, mandateId: string | null): Promise<TotpReleaseApproveResult> {
+    const now = this.now();
+    const claimed = await this.prisma.totpReleaseApproval.updateMany({
+      where: { id, status: "pending", expires_at: { gt: now } },
+      data: { status: "approved", mandate_id: mandateId, approved_at: now },
+    });
+    if (claimed.count === 1) return "approved";
+    const current = await this.getById(id);
+    if (current === null) return "not_pending";
+    if (current.status === "approved") return "already_approved";
+    if (current.status === "pending") return "expired";
+    return "not_pending";
+  }
+
+  async deny(id: string, now: Date): Promise<TotpReleaseDenyResult> {
+    const denied = await this.prisma.totpReleaseApproval.updateMany({
+      where: { id, status: "pending", expires_at: { gt: now } },
+      data: { status: "denied", failure_code: "denied_by_user" },
+    });
+    if (denied.count === 1) return "denied";
+    const current = await this.getById(id);
+    if (current === null) return "not_pending";
+    if (current.status === "denied") return "already_denied";
+    return current.status === "pending" ? "expired" : "not_pending";
+  }
+
+  async expire(id: string, now: Date): Promise<TotpReleaseExpireResult> {
+    const settled = await this.prisma.totpReleaseApproval.updateMany({
+      where: { id, status: { in: ["pending", "approved"] }, expires_at: { lte: now } },
+      data: { status: "failed", failure_code: "expired" },
+    });
+    return settled.count === 1 ? "expired" : "already_terminal";
+  }
+
+  async claim(id: string, accountId: string): Promise<TotpReleaseClaimResult> {
+    const now = this.now();
+    const claimed = await this.prisma.totpReleaseApproval.updateMany({
+      where: { id, account_id: accountId, status: "approved", expires_at: { gt: now } },
+      data: { status: "consumed", delivered_at: now },
+    });
+    const current = await this.getByIdForAccount(id, accountId);
+    if (current === null) return { kind: "not_found" };
+    if (claimed.count === 1) return { kind: "claimed", record: current };
+    if (current.status === "consumed") return { kind: "already_consumed", record: current };
+    if (current.status === "approved") return { kind: "expired", record: current };
+    return { kind: "not_approved", record: current };
+  }
+}
+
+interface TotpReleaseApprovalRow {
+  id: string;
+  account_id: string;
+  credential_reference: string;
+  credential_service: string | null;
+  credential_label: string;
+  target_host: string;
+  nonce: string;
+  agent: string;
+  reason: string | null;
+  intent_hash: string;
+  status: string;
+  failure_code: string | null;
+  mandate_id: string | null;
+  created_at: Date;
+  expires_at: Date;
+  approved_at: Date | null;
+  delivered_at: Date | null;
+}
+
+function toRecord(row: TotpReleaseApprovalRow): TotpReleaseApprovalRecord {
+  return {
+    id: row.id,
+    accountId: row.account_id,
+    credentialReference: row.credential_reference,
+    credentialService: row.credential_service,
+    credentialLabel: row.credential_label,
+    targetHost: row.target_host,
+    nonce: row.nonce,
+    agent: row.agent,
+    reason: row.reason ?? null,
+    intentHash: row.intent_hash,
+    status: row.status as TotpReleaseApprovalStatus,
+    failureCode: row.failure_code,
+    mandateId: row.mandate_id,
+    createdAt: row.created_at,
+    expiresAt: row.expires_at,
+    approvedAt: row.approved_at,
+    deliveredAt: row.delivered_at,
+  };
+}

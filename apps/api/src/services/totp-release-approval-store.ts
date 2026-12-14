@@ -1,0 +1,200 @@
+// Approval records for Vouchflow-gated server-derived TOTP release.
+//
+// Deliberately separate from CredentialMutationApproval and CredentialFetchApproval:
+// a signed mutation, payment, or reveal mandate has nowhere to land here, and
+// claiming this approval computes and releases ONLY one ephemeral TOTP code for
+// the bound (account, credential, target_host) — never the underlying seed.
+
+import { ulid } from "ulid";
+
+export type TotpReleaseApprovalStatus =
+  | "pending"
+  | "approved"
+  | "consumed"
+  | "denied"
+  | "failed";
+
+export interface TotpReleaseApprovalInput {
+  credentialReference: string;
+  credentialService: string | null;
+  credentialLabel: string;
+  targetHost: string;
+  nonce: string;
+  agent: string;
+  reason: string | null;
+  intentHash: string;
+  expiresAt: Date;
+}
+
+export interface TotpReleaseApprovalRecord extends TotpReleaseApprovalInput {
+  id: string;
+  accountId: string;
+  status: TotpReleaseApprovalStatus;
+  failureCode: string | null;
+  mandateId: string | null;
+  createdAt: Date;
+  approvedAt: Date | null;
+  deliveredAt: Date | null;
+}
+
+export type TotpReleaseApproveResult =
+  | "approved"
+  | "already_approved"
+  | "expired"
+  | "not_pending";
+
+export type TotpReleaseDenyResult = "denied" | "already_denied" | "expired" | "not_pending";
+
+export type TotpReleaseExpireResult = "expired" | "already_terminal";
+
+export type TotpReleaseClaimResult =
+  | { kind: "claimed"; record: TotpReleaseApprovalRecord }
+  | { kind: "not_found" }
+  | { kind: "not_approved"; record: TotpReleaseApprovalRecord }
+  | { kind: "already_consumed"; record: TotpReleaseApprovalRecord }
+  | { kind: "expired"; record: TotpReleaseApprovalRecord };
+
+export interface TotpReleaseApprovalStore {
+  create(accountId: string, input: TotpReleaseApprovalInput): Promise<string>;
+  findReusablePending(
+    accountId: string,
+    intentHash: string,
+    now: Date,
+  ): Promise<TotpReleaseApprovalRecord | null>;
+  restateReason(id: string, reason: string): Promise<TotpReleaseApprovalRecord | null>;
+  getById(id: string): Promise<TotpReleaseApprovalRecord | null>;
+  getByIdForAccount(id: string, accountId: string): Promise<TotpReleaseApprovalRecord | null>;
+  approve(id: string, mandateId: string | null): Promise<TotpReleaseApproveResult>;
+  deny(id: string, now: Date): Promise<TotpReleaseDenyResult>;
+  /** approved → consumed, exactly once. */
+  claim(id: string, accountId: string): Promise<TotpReleaseClaimResult>;
+  expire(id: string, now: Date): Promise<TotpReleaseExpireResult>;
+}
+
+export class InMemoryTotpReleaseApprovalStore implements TotpReleaseApprovalStore {
+  private readonly records = new Map<string, TotpReleaseApprovalRecord>();
+
+  constructor(private readonly now: () => Date = () => new Date()) {}
+
+  async create(accountId: string, input: TotpReleaseApprovalInput): Promise<string> {
+    const id = ulid();
+    this.records.set(id, {
+      id,
+      accountId,
+      ...cloneInput(input),
+      status: "pending",
+      failureCode: null,
+      mandateId: null,
+      createdAt: this.now(),
+      approvedAt: null,
+      deliveredAt: null,
+    });
+    return id;
+  }
+
+  async findReusablePending(
+    accountId: string,
+    intentHash: string,
+    now: Date,
+  ): Promise<TotpReleaseApprovalRecord | null> {
+    const record = [...this.records.values()].find(
+      (candidate) =>
+        candidate.accountId === accountId &&
+        candidate.intentHash === intentHash &&
+        candidate.status === "pending" &&
+        candidate.expiresAt > now,
+    );
+    return record === undefined ? null : cloneRecord(record);
+  }
+
+  async restateReason(id: string, reason: string): Promise<TotpReleaseApprovalRecord | null> {
+    const record = this.records.get(id);
+    if (record === undefined || record.status !== "pending") return null;
+    record.reason = reason;
+    return cloneRecord(record);
+  }
+
+  async getById(id: string): Promise<TotpReleaseApprovalRecord | null> {
+    const record = this.records.get(id);
+    return record === undefined ? null : cloneRecord(record);
+  }
+
+  async getByIdForAccount(
+    id: string,
+    accountId: string,
+  ): Promise<TotpReleaseApprovalRecord | null> {
+    const record = this.records.get(id);
+    return record === undefined || record.accountId !== accountId ? null : cloneRecord(record);
+  }
+
+  async approve(id: string, mandateId: string | null): Promise<TotpReleaseApproveResult> {
+    const record = this.records.get(id);
+    if (record === undefined) return "not_pending";
+    if (record.status === "approved") return "already_approved";
+    if (record.status !== "pending") return "not_pending";
+    const now = this.now();
+    if (record.expiresAt <= now) return "expired";
+    record.status = "approved";
+    record.mandateId = mandateId;
+    record.approvedAt = now;
+    return "approved";
+  }
+
+  async deny(id: string, now: Date): Promise<TotpReleaseDenyResult> {
+    const record = this.records.get(id);
+    if (record === undefined) return "not_pending";
+    if (record.status === "denied") return "already_denied";
+    if (record.status !== "pending") return "not_pending";
+    if (record.expiresAt <= now) return "expired";
+    record.status = "denied";
+    record.failureCode = "denied_by_user";
+    return "denied";
+  }
+
+  async expire(id: string, now: Date): Promise<TotpReleaseExpireResult> {
+    const record = this.records.get(id);
+    if (record === undefined) return "already_terminal";
+    if (record.status !== "pending" && record.status !== "approved") return "already_terminal";
+    if (record.expiresAt > now) return "already_terminal";
+    record.status = "failed";
+    record.failureCode = "expired";
+    return "expired";
+  }
+
+  async claim(id: string, accountId: string): Promise<TotpReleaseClaimResult> {
+    const record = this.records.get(id);
+    if (record === undefined || record.accountId !== accountId) {
+      return { kind: "not_found" };
+    }
+    if (record.status === "consumed") {
+      return { kind: "already_consumed", record: cloneRecord(record) };
+    }
+    if (record.status !== "approved") {
+      return { kind: "not_approved", record: cloneRecord(record) };
+    }
+    const now = this.now();
+    if (record.expiresAt <= now) {
+      return { kind: "expired", record: cloneRecord(record) };
+    }
+    record.status = "consumed";
+    record.deliveredAt = now;
+    return { kind: "claimed", record: cloneRecord(record) };
+  }
+}
+
+function cloneInput(input: TotpReleaseApprovalInput): TotpReleaseApprovalInput {
+  return {
+    ...input,
+    expiresAt: new Date(input.expiresAt),
+  };
+}
+
+function cloneRecord(record: TotpReleaseApprovalRecord): TotpReleaseApprovalRecord {
+  return {
+    ...record,
+    createdAt: new Date(record.createdAt),
+    expiresAt: new Date(record.expiresAt),
+    approvedAt: record.approvedAt === null ? null : new Date(record.approvedAt),
+    deliveredAt: record.deliveredAt === null ? null : new Date(record.deliveredAt),
+  };
+}

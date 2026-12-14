@@ -29,6 +29,7 @@ import { registerDecideRoute } from "./routes/decide.js";
 import { registerCredentialMutationRoutes } from "./routes/credential-mutations.js";
 import { registerCardMutationRoutes } from "./routes/card-mutations.js";
 import { registerCredentialFetchRoutes } from "./routes/credential-fetch.js";
+import { registerBrowserOtpRoutes } from "./routes/browser-otp.js";
 import { registerApprovalRoutes } from "./routes/approvals.js";
 import { registerVouchflowDeviceRoutes } from "./routes/vouchflow-devices.js";
 import { registerEgressRoutes } from "./routes/egress.js";
@@ -372,6 +373,12 @@ export async function buildServer(opts: BuildServerOpts = {}): Promise<FastifyIn
     deps,
     requireAgent: auth.requireAgent,
     ...(opts.proxyExecutor !== undefined ? { proxyExecutor: opts.proxyExecutor } : {}),
+  });
+  await fastify.register(registerBrowserOtpRoutes, {
+    deps,
+    requireAgent: auth.requireAgent,
+    requireAny: auth.requireAny,
+    ...(opts.vouchVerifier !== undefined ? { vouchVerifier: opts.vouchVerifier } : {}),
   });
   await fastify.register(registerDecideRoute, {
     deps,

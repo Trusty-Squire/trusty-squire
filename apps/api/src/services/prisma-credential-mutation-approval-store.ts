@@ -259,6 +259,9 @@ function editableMetadata(row: SafeCredentialRow): CredentialMutationMetadata {
     allowed_hosts: row.allowed_hosts,
     login_hosts: metadataStringArray(candidate.login_hosts),
     auth_strategy: typeof candidate.auth_strategy === "string" ? candidate.auth_strategy : null,
+    ...(typeof candidate.require_vouchflow_for_2fa === "boolean"
+      ? { require_vouchflow_for_2fa: candidate.require_vouchflow_for_2fa }
+      : {}),
   };
 }
 
@@ -266,11 +269,19 @@ function metadataAfterEdit(
   current: Record<string, unknown>,
   after: CredentialMutationMetadata,
 ): Record<string, unknown> {
-  const { auth_strategy: _authStrategy, login_hosts: _loginHosts, ...preserved } = current;
+  const {
+    auth_strategy: _authStrategy,
+    login_hosts: _loginHosts,
+    require_vouchflow_for_2fa: _requireVouchflowFor2fa,
+    ...preserved
+  } = current;
   return {
     ...preserved,
     login_hosts: after.login_hosts,
     ...(after.auth_strategy !== null ? { auth_strategy: after.auth_strategy } : {}),
+    ...(after.require_vouchflow_for_2fa !== undefined
+      ? { require_vouchflow_for_2fa: after.require_vouchflow_for_2fa }
+      : {}),
   };
 }
 
@@ -291,6 +302,7 @@ function sameMetadata(
   return (
     left.label === right.label &&
     left.auth_strategy === right.auth_strategy &&
+    left.require_vouchflow_for_2fa === right.require_vouchflow_for_2fa &&
     sameArray(left.allowed_hosts, right.allowed_hosts) &&
     sameArray(left.login_hosts, right.login_hosts)
   );
@@ -321,6 +333,10 @@ function metadata(value: unknown): CredentialMutationMetadata {
       candidate.auth_strategy === null ||
       typeof candidate.auth_strategy === "string"
     ) ||
+    !(
+      candidate.require_vouchflow_for_2fa === undefined ||
+      typeof candidate.require_vouchflow_for_2fa === "boolean"
+    ) ||
     !Array.isArray(candidate.allowed_hosts) ||
     !Array.isArray(candidate.login_hosts) ||
     !candidate.allowed_hosts.every((host) => typeof host === "string") ||
@@ -333,6 +349,9 @@ function metadata(value: unknown): CredentialMutationMetadata {
     allowed_hosts: candidate.allowed_hosts,
     login_hosts: candidate.login_hosts,
     auth_strategy: typeof candidate.auth_strategy === "string" ? candidate.auth_strategy : null,
+    ...(typeof candidate.require_vouchflow_for_2fa === "boolean"
+      ? { require_vouchflow_for_2fa: candidate.require_vouchflow_for_2fa }
+      : {}),
   };
 }
 

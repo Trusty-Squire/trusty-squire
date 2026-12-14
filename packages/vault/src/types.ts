@@ -203,6 +203,8 @@ export interface VaultAuditPayload {
   // Egress-grant lifecycle (grant_minted / grant_revoked events).
   grant_id?: string;
   revoke_attempt_nonce?: string;
+  // Server-derived TOTP release mode (metadata only — never a seed or code).
+  totp_mode?: "auto" | "vouchflow";
 }
 
 /** Complete new writes and make pre-attribution JSON rows legible on read. */
@@ -272,6 +274,10 @@ export const VAULT_AUDIT_TYPES = {
   // spend the referenced credential through the injecting proxy.
   grantMinted: "vault.grant_minted",
   grantRevoked: "vault.grant_revoked",
+  // Server-derived TOTP lifecycle (metadata only — never a seed or code).
+  totpReleased: "vault.totp_released",
+  totpUpdated: "vault.credential_totp_updated",
+  totpRemoved: "vault.credential_totp_removed",
 } as const;
 export type VaultAuditType = (typeof VAULT_AUDIT_TYPES)[keyof typeof VAULT_AUDIT_TYPES];
 

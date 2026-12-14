@@ -57,6 +57,7 @@ const metadataChanges = z
     label: credentialLabelSchema.optional(),
     allowed_hosts: allowedHostEdit.optional(),
     login_hosts: loginHostEdit.optional(),
+    require_vouchflow_for_2fa: z.boolean().optional(),
   })
   .strict()
   .refine((value) => Object.keys(value).length > 0, {
@@ -256,6 +257,9 @@ export const registerCredentialMutationRoutes: FastifyPluginAsync<{
             : {}),
           ...(parsed.data.changes.login_hosts !== undefined
             ? { login_hosts: parsed.data.changes.login_hosts }
+            : {}),
+          ...(parsed.data.changes.require_vouchflow_for_2fa !== undefined
+            ? { require_vouchflow_for_2fa: parsed.data.changes.require_vouchflow_for_2fa }
             : {}),
         });
         if ("error" in applied) {

@@ -63,5 +63,13 @@ export function credentialMetadataDiff(
       value: `${before.auth_strategy?.replaceAll("_", " ") ?? "none"} → ${after.auth_strategy?.replaceAll("_", " ") ?? "none"}`,
     });
   }
+  if (before.require_vouchflow_for_2fa !== after.require_vouchflow_for_2fa) {
+    const labelFor = (val: boolean | undefined) =>
+      val === false ? "Auto-fill" : "Require Vouchflow";
+    changes.push({
+      label: "2FA approval",
+      value: `${labelFor(before.require_vouchflow_for_2fa)} → ${labelFor(after.require_vouchflow_for_2fa)}`,
+    });
+  }
   return changes;
 }

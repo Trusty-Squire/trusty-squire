@@ -173,6 +173,7 @@ import type {
   VaultRequester,
 } from "./types.js";
 import { CredentialSlotConflictError, VAULT_AUDIT_TYPES } from "./types.js";
+import { isTotpFieldName } from "./totp-parse.js";
 
 // The audit `purpose` every approval-gated agent reveal is recorded under.
 // One constant so the API route, the vault, and the tests cannot drift.
@@ -776,6 +777,109 @@ export class CredentialVault implements VaultClient {
       ...(attribution !== undefined ? { attribution, purpose: attribution.purpose } : {}),
     });
     return { field_names: fieldNames };
+  }
+
+  // Web-only: add or overwrite one field (such as `totp_secret`) without
+  // requiring the caller to re-supply existing fields like `login`/`password`.
+  async setField(
+    reference: string,
+    accountId: string,
+    name: string,
+    value: string,
+    attribution?: VaultAuditAttribution,
+  ): Promise<{ field_names: string[]; rotated_at: string }> {
+    const fieldName = name.trim();
+    if (fieldName.length === 0) {
+      throw new Error("field name must not be empty");
+    }
+    const record = await this.deps.store.findActive(reference);
+    if (record === null || record.account_id !== accountId) {
+      throw new CredentialNotFoundError(reference);
+    }
+    const current = await this.decryptFields(record);
+    // When storing canonical `totp_secret`, clear any legacy TOTP aliases so
+    // only one seed exists on the credential.
+    const next: Record<string, string> = {};
+    for (const [k, v] of Object.entries(current)) {
+      if (isTotpFieldName(fieldName) && isTotpFieldName(k) && k !== fieldName) {
+        continue;
+      }
+      next[k] = v;
+    }
+    next[fieldName] = value;
+    const fieldNames = Object.keys(next);
+    const now = this.now();
+    const env = await this.encryptFields(reference, accountId, next);
+    await this.deps.store.replaceSecret(reference, {
+      ...env,
+      field_names: fieldNames,
+      rotatedAt: now,
+    });
+    await this.recordAudit(
+      accountId,
+      isTotpFieldName(fieldName) ? VAULT_AUDIT_TYPES.totpUpdated : VAULT_AUDIT_TYPES.rotated,
+      {
+        reference,
+        requester: "user",
+        label: record.label,
+        ...(attribution !== undefined ? { attribution, purpose: attribution.purpose } : {}),
+      },
+    );
+    return { field_names: fieldNames, rotated_at: now.toISOString() };
+  }
+
+  // Web-only: remove one or more named fields (e.g. TOTP seed) while keeping
+  // all remaining fields intact. Refuses if removal would leave zero fields.
+  async removeFields(
+    reference: string,
+    accountId: string,
+    names: readonly string[],
+    attribution?: VaultAuditAttribution,
+  ): Promise<{ field_names: string[]; removed: boolean; rotated_at: string | null }> {
+    const removeSet = new Set(names.map((n) => n.trim().toLowerCase()).filter(Boolean));
+    if (removeSet.size === 0) {
+      throw new Error("at least one field name is required");
+    }
+    const record = await this.deps.store.findActive(reference);
+    if (record === null || record.account_id !== accountId) {
+      throw new CredentialNotFoundError(reference);
+    }
+    const current = await this.decryptFields(record);
+    const remaining: Record<string, string> = {};
+    let removedAny = false;
+    for (const [k, v] of Object.entries(current)) {
+      if (removeSet.has(k.toLowerCase())) {
+        removedAny = true;
+      } else {
+        remaining[k] = v;
+      }
+    }
+    if (!removedAny) {
+      return { field_names: Object.keys(current), removed: false, rotated_at: null };
+    }
+    const fieldNames = Object.keys(remaining);
+    if (fieldNames.length === 0) {
+      throw new Error("cannot remove all fields from credential");
+    }
+    const now = this.now();
+    const env = await this.encryptFields(reference, accountId, remaining);
+    await this.deps.store.replaceSecret(reference, {
+      ...env,
+      field_names: fieldNames,
+      rotatedAt: now,
+    });
+    const allTotp = [...removeSet].every((n) => isTotpFieldName(n));
+    await this.recordAudit(
+      accountId,
+      allTotp ? VAULT_AUDIT_TYPES.totpRemoved : VAULT_AUDIT_TYPES.rotated,
+      {
+        reference,
+        requester: "user",
+        label: record.label,
+        ...(attribution !== undefined ? { attribution, purpose: attribution.purpose } : {}),
+      },
+    );
+    return { field_names: fieldNames, removed: true, rotated_at: now.toISOString() };
   }
 
   async retrieve(
