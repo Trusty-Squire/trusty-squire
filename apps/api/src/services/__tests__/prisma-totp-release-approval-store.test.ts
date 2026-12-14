@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { VAULT_AUDIT_TYPES, type VaultAuditEventInput } from "@trusty-squire/vault";
 import type { ApiPrismaClient } from "../api-prisma-client.js";
 import { PrismaTotpReleaseApprovalStore } from "../prisma-totp-release-approval-store.js";
 
@@ -46,6 +47,20 @@ function makeRow(overrides: Partial<MockTotpRow> = {}): MockTotpRow {
     ...overrides,
   };
 }
+
+const SAMPLE_SUCCESS_AUDIT: VaultAuditEventInput = {
+  account_id: "acct_1",
+  type: VAULT_AUDIT_TYPES.totpReleased,
+  payload: {
+    reference: "vault://acct_1/github/login",
+    requester: "agent",
+    purpose: "agent:browser_otp_vouchflow",
+    totp_mode: "vouchflow",
+    target_host: "github.com",
+    approval_id: "totp_appr_1",
+    outcome: "success",
+  },
+};
 
 describe("PrismaTotpReleaseApprovalStore", () => {
   it("expires stale claiming reservations past expires_at", async () => {
@@ -105,41 +120,98 @@ describe("PrismaTotpReleaseApprovalStore", () => {
     expect(stale.kind).toBe("expired");
   });
 
-  it("completeDelivery confirms the claiming row is still live and unexpired before marking consumed", async () => {
-    const row = makeRow({ status: "claiming" });
-    let capturedWhere: Record<string, unknown> | undefined;
+  it("commits the audit event and consumed transition atomically, rolling back on expiry or audit error", async () => {
+    let row = makeRow({ status: "claiming" });
+    let committedAudits: Array<Record<string, unknown>> = [];
+    let now = new Date("2026-12-14T10:04:00.000Z");
+    let onAuditCreate: (() => void) | null = null;
+
     const prisma = {
-      totpReleaseApproval: {
-        async updateMany(args: { where: Record<string, unknown>; data: Record<string, unknown> }) {
-          capturedWhere = args.where;
-          const cutoff = (args.where.expires_at as { gt: Date }).gt;
-          if (row.status === args.where.status && row.expires_at > cutoff) {
-            row.status = String(args.data.status);
-            row.delivered_at = args.data.delivered_at as Date;
-            return { count: 1 };
-          }
-          return { count: 0 };
-        },
+      async $transaction<T>(fn: (tx: ApiPrismaClient) => Promise<T>): Promise<T> {
+        // Snapshot row + audits so any thrown error rolls back just like Postgres.
+        const txRow: MockTotpRow = { ...row };
+        const txAudits: Array<Record<string, unknown>> = [...committedAudits];
+        const tx = {
+          totpReleaseApproval: {
+            async findFirst(args: { where: { id: string; status: string; expires_at: { gt: Date } } }) {
+              if (
+                txRow.id === args.where.id &&
+                txRow.status === args.where.status &&
+                txRow.expires_at > args.where.expires_at.gt
+              ) {
+                return { ...txRow };
+              }
+              return null;
+            },
+            async updateMany(args: {
+              where: { id: string; status: string; expires_at: { gt: Date } };
+              data: { status: string; delivered_at: Date };
+            }) {
+              if (
+                txRow.id === args.where.id &&
+                txRow.status === args.where.status &&
+                txRow.expires_at > args.where.expires_at.gt
+              ) {
+                txRow.status = args.data.status;
+                txRow.delivered_at = args.data.delivered_at;
+                return { count: 1 };
+              }
+              return { count: 0 };
+            },
+          },
+          vaultAuditEvent: {
+            async create(args: { data: Record<string, unknown> }) {
+              onAuditCreate?.();
+              txAudits.push(args.data);
+            },
+          },
+        } as unknown as ApiPrismaClient;
+        const result = await fn(tx);
+        row = txRow;
+        committedAudits = txAudits;
+        return result;
       },
     } as unknown as ApiPrismaClient;
 
-    const store = new PrismaTotpReleaseApprovalStore(prisma);
-    // After expiry -> refuses to finalize
-    const expiredOk = await store.completeDelivery(row.id, new Date("2026-12-14T10:06:00.000Z"));
-    expect(expiredOk).toBe(false);
-    expect(capturedWhere).toEqual({
-      id: row.id,
-      status: "claiming",
-      expires_at: { gt: new Date("2026-12-14T10:06:00.000Z") },
-    });
+    const store = new PrismaTotpReleaseApprovalStore(prisma, () => now);
+
+    // 1. Already expired before start -> no audit committed, returns false
+    now = new Date("2026-12-14T10:06:00.000Z");
+    expect(await store.completeDelivery(row.id, SAMPLE_SUCCESS_AUDIT)).toBe(false);
     expect(row.status).toBe("claiming");
     expect(row.delivered_at).toBeNull();
+    expect(committedAudits).toHaveLength(0);
 
-    // Before expiry -> finalizes once, second call returns false
-    const liveTime = new Date("2026-12-14T10:04:00.000Z");
-    expect(await store.completeDelivery(row.id, liveTime)).toBe(true);
+    // 2. Clock crosses expiry DURING the audit insert -> transaction rolls back audit too
+    now = new Date("2026-12-14T10:04:00.000Z");
+    onAuditCreate = () => {
+      now = new Date("2026-12-14T10:06:00.000Z");
+    };
+    expect(await store.completeDelivery(row.id, SAMPLE_SUCCESS_AUDIT)).toBe(false);
+    expect(row.status).toBe("claiming");
+    expect(row.delivered_at).toBeNull();
+    expect(committedAudits).toHaveLength(0);
+
+    // 3. Audit insert throws -> transaction rolls back and error propagates (fail-closed)
+    now = new Date("2026-12-14T10:04:00.000Z");
+    onAuditCreate = () => {
+      throw new Error("db audit failure");
+    };
+    await expect(store.completeDelivery(row.id, SAMPLE_SUCCESS_AUDIT)).rejects.toThrow(
+      "db audit failure",
+    );
+    expect(row.status).toBe("claiming");
+    expect(row.delivered_at).toBeNull();
+    expect(committedAudits).toHaveLength(0);
+
+    // 4. Live unexpired commit -> consumes row and commits exactly one audit event;
+    // second call returns false with no duplicate audit event.
+    onAuditCreate = null;
+    expect(await store.completeDelivery(row.id, SAMPLE_SUCCESS_AUDIT)).toBe(true);
     expect(row.status).toBe("consumed");
-    expect(row.delivered_at).toEqual(liveTime);
-    expect(await store.completeDelivery(row.id, liveTime)).toBe(false);
+    expect(row.delivered_at).toEqual(now);
+    expect(committedAudits).toHaveLength(1);
+    expect(await store.completeDelivery(row.id, SAMPLE_SUCCESS_AUDIT)).toBe(false);
+    expect(committedAudits).toHaveLength(1);
   });
 });

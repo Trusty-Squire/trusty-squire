@@ -26,6 +26,7 @@ import {
   generateTotp,
   hasTotpField,
   type CredentialRecord,
+  type VaultAuditEventInput,
 } from "@trusty-squire/vault";
 import type { ApiDeps } from "../services/deps.js";
 import { resolveCredentialForAccount } from "../services/credential-resolution.js";
@@ -314,54 +315,40 @@ export const registerBrowserOtpRoutes: FastifyPluginAsync<{
       reply.code(400).send({ error: "invalid_public_key" });
       return;
     }
+    const successAuditEvent: VaultAuditEventInput = {
+      account_id: accountId,
+      type: VAULT_AUDIT_TYPES.totpReleased,
+      payload: {
+        reference: selected.reference,
+        requester: "agent",
+        purpose: mode === "auto" ? "agent:browser_otp_auto" : "agent:browser_otp_vouchflow",
+        totp_mode: mode,
+        target_host: currentHost,
+        ...(service !== null ? { service } : {}),
+        label: selected.label,
+        ...(approval !== undefined ? { approval_id: approval.id } : {}),
+        ...(approval?.mandateId != null ? { mandate_id: approval.mandateId } : {}),
+        ...(approval?.signingDeviceId != null
+          ? { signing_device_id: approval.signingDeviceId }
+          : {}),
+        outcome: "success",
+      },
+    };
     if (approval !== undefined) {
-      const preAuditNow = opts.deps.now?.() ?? new Date();
-      if (approval.expiresAt <= preAuditNow) {
-        await settleExpiredIfNeeded(opts.deps, approval, preAuditNow);
-        reply.code(200).send({
-          status: "expired",
-          reference: selected.reference,
-          approval_id: approval.id,
-        });
-        return;
-      }
-    }
-    try {
-      await opts.deps.vaultAuditStore.record({
-        account_id: accountId,
-        type: VAULT_AUDIT_TYPES.totpReleased,
-        payload: {
-          reference: selected.reference,
-          requester: "agent",
-          purpose: mode === "auto" ? "agent:browser_otp_auto" : "agent:browser_otp_vouchflow",
-          totp_mode: mode,
-          target_host: currentHost,
-          ...(service !== null ? { service } : {}),
-          label: selected.label,
-          ...(approval !== undefined ? { approval_id: approval.id } : {}),
-          ...(approval?.mandateId != null ? { mandate_id: approval.mandateId } : {}),
-          ...(approval?.signingDeviceId != null
-            ? { signing_device_id: approval.signingDeviceId }
-            : {}),
-          outcome: "success",
-        },
-      });
-    } catch (err) {
-      if (approval !== undefined) {
+      // Commit the successful release audit event and claiming → consumed
+      // transition together so expiry or a failed transition leaves neither.
+      let finalized: boolean;
+      try {
+        finalized = await opts.deps.totpReleaseApprovalStore.completeDelivery(
+          approval.id,
+          successAuditEvent,
+        );
+      } catch (err) {
         await opts.deps.totpReleaseApprovalStore.markDeliveryFailed(approval.id, "audit_failed");
+        throw err;
       }
-      throw err;
-    }
-    // Only mark consumed + delivered_at AFTER the sealed response is ready AND
-    // the success audit has landed, and confirm the live claiming row was updated
-    // before returning any code.
-    if (approval !== undefined) {
-      const finalizeNow = opts.deps.now?.() ?? new Date();
-      const finalized = await opts.deps.totpReleaseApprovalStore.completeDelivery(
-        approval.id,
-        finalizeNow,
-      );
       if (!finalized) {
+        const finalizeNow = opts.deps.now?.() ?? new Date();
         const latest = await opts.deps.totpReleaseApprovalStore.getByIdForAccount(
           approval.id,
           accountId,
@@ -389,6 +376,8 @@ export const registerBrowserOtpRoutes: FastifyPluginAsync<{
         });
         return;
       }
+    } else {
+      await opts.deps.vaultAuditStore.record(successAuditEvent);
     }
     reply.code(200).send({
       status: "available",

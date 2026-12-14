@@ -1066,6 +1066,11 @@ describe("server-derived browser-otp & TOTP vault lifecycle", () => {
     expect(rec3?.status).toBe("failed");
     expect(rec3?.failureCode).toBe("expired");
     expect(rec3?.deliveredAt).toBeNull();
+    const audits3 = (await deps.vaultAuditStore.list(accountId)).filter(
+      (e) => e.payload.approval_id === id3,
+    );
+    expect(audits3.some((e) => e.payload.outcome === "success")).toBe(false);
+    expect(audits3.filter((e) => e.payload.outcome === "expired")).toHaveLength(1);
 
     // Case 4: Worker pauses during vault decryption until AFTER expiry (and a poller expires it
     // first); resuming worker neither logs a success audit nor returns a code.

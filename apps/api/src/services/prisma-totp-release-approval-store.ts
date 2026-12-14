@@ -1,4 +1,5 @@
 import { ulid } from "ulid";
+import { attributedVaultAuditPayload, type VaultAuditEventInput } from "@trusty-squire/vault";
 import type { ApiPrismaClient } from "./api-prisma-client.js";
 import type {
   TotpReleaseApprovalInput,
@@ -150,12 +151,50 @@ export class PrismaTotpReleaseApprovalStore implements TotpReleaseApprovalStore 
     return { kind: "not_approved", record: current };
   }
 
-  async completeDelivery(id: string, now: Date = this.now()): Promise<boolean> {
-    const updated = await this.prisma.totpReleaseApproval.updateMany({
-      where: { id, status: "claiming", expires_at: { gt: now } },
-      data: { status: "consumed", delivered_at: now },
-    });
-    return updated.count === 1;
+  async completeDelivery(
+    id: string,
+    auditEvent: VaultAuditEventInput,
+    now?: Date,
+  ): Promise<boolean> {
+    class DeliveryNotFinalizedError extends Error {}
+    try {
+      await this.prisma.$transaction(async (tx) => {
+        const startNow = now ?? this.now();
+        const existing = await tx.totpReleaseApproval.findFirst({
+          where: { id, status: "claiming", expires_at: { gt: startNow } },
+        });
+        if (existing === null) {
+          throw new DeliveryNotFinalizedError();
+        }
+        const eventId = auditEvent.idempotency_key ?? ulid();
+        const attributed = attributedVaultAuditPayload(
+          auditEvent.payload,
+          auditEvent.type,
+          eventId,
+        );
+        await tx.vaultAuditEvent.create({
+          data: {
+            id: eventId,
+            account_id: auditEvent.account_id,
+            type: auditEvent.type,
+            payload: attributed as unknown as Record<string, unknown>,
+          },
+        });
+        const commitNow = now ?? this.now();
+        const updated = await tx.totpReleaseApproval.updateMany({
+          where: { id, status: "claiming", expires_at: { gt: commitNow } },
+          data: { status: "consumed", delivered_at: commitNow },
+        });
+        if (updated.count !== 1) {
+          // Throw inside $transaction so the vaultAuditEvent insert rolls back too.
+          throw new DeliveryNotFinalizedError();
+        }
+      });
+      return true;
+    } catch (err) {
+      if (err instanceof DeliveryNotFinalizedError) return false;
+      throw err;
+    }
   }
 
   async markDeliveryFailed(id: string, failureCode: string): Promise<void> {

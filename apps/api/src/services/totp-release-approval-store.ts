@@ -6,6 +6,11 @@
 // the bound (account, credential, target_host) — never the underlying seed.
 
 import { ulid } from "ulid";
+import {
+  InMemoryVaultAuditStore,
+  type VaultAuditEventInput,
+  type VaultAuditStore,
+} from "@trusty-squire/vault";
 
 export type TotpReleaseApprovalStatus =
   | "pending"
@@ -75,10 +80,17 @@ export interface TotpReleaseApprovalStore {
   /** Atomically reserve approved → claiming, exactly once (does not set deliveredAt). */
   claim(id: string, accountId: string): Promise<TotpReleaseClaimResult>;
   /**
-   * Finalize claiming → consumed after sealed code is ready and success audit has landed.
-   * Returns true only when this call updated the live (unexpired) claiming row.
+   * Atomically finalize claiming → consumed AND persist the successful release
+   * audit event together. Returns true only when the live unexpired claiming row
+   * updated and the audit event committed; if expiry or another transition
+   * occurs before commit, neither the consumed transition nor the success audit
+   * event is committed.
    */
-  completeDelivery(id: string, now?: Date): Promise<boolean>;
+  completeDelivery(
+    id: string,
+    auditEvent: VaultAuditEventInput,
+    now?: Date,
+  ): Promise<boolean>;
   /** Record a post-claim delivery failure so the approval never appears consumed. */
   markDeliveryFailed(id: string, failureCode: string): Promise<void>;
   expire(id: string, now: Date): Promise<TotpReleaseExpireResult>;
@@ -87,7 +99,11 @@ export interface TotpReleaseApprovalStore {
 export class InMemoryTotpReleaseApprovalStore implements TotpReleaseApprovalStore {
   private readonly records = new Map<string, TotpReleaseApprovalRecord>();
 
-  constructor(private readonly now: () => Date = () => new Date()) {}
+  constructor(
+    private readonly now: () => Date = () => new Date(),
+    private readonly vaultAuditStore?: VaultAuditStore,
+    private readonly inMemoryAuditStore?: InMemoryVaultAuditStore,
+  ) {}
 
   async create(accountId: string, input: TotpReleaseApprovalInput): Promise<string> {
     const id = ulid();
@@ -211,13 +227,34 @@ export class InMemoryTotpReleaseApprovalStore implements TotpReleaseApprovalStor
     return { kind: "claimed", record: cloneRecord(record) };
   }
 
-  async completeDelivery(id: string, now: Date = this.now()): Promise<boolean> {
+  async completeDelivery(
+    id: string,
+    auditEvent: VaultAuditEventInput,
+    now?: Date,
+  ): Promise<boolean> {
     const record = this.records.get(id);
-    if (record === undefined || record.status !== "claiming" || record.expiresAt <= now) {
+    const startNow = now ?? this.now();
+    if (record === undefined || record.status !== "claiming" || record.expiresAt <= startNow) {
       return false;
     }
-    record.status = "consumed";
-    record.deliveredAt = now;
+    const eventId = auditEvent.idempotency_key ?? ulid();
+    if (this.vaultAuditStore !== undefined) {
+      await this.vaultAuditStore.record({ ...auditEvent, idempotency_key: eventId });
+    }
+    // Re-check reservation status and live clock after the async audit write so
+    // an expiry or concurrent transition rolls back the audit event just like
+    // Prisma's transaction rollback.
+    const commitNow = now ?? this.now();
+    const current = this.records.get(id);
+    if (current === undefined || current.status !== "claiming" || current.expiresAt <= commitNow) {
+      if (this.inMemoryAuditStore !== undefined) {
+        const idx = this.inMemoryAuditStore.events.findIndex((e) => e.id === eventId);
+        if (idx !== -1) this.inMemoryAuditStore.events.splice(idx, 1);
+      }
+      return false;
+    }
+    current.status = "consumed";
+    current.deliveredAt = commitNow;
     return true;
   }
 

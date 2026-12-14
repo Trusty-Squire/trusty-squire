@@ -396,6 +396,10 @@ export function buildInMemoryDeps(opts: BuildInMemoryDepsOpts): ApiDeps {
     );
     totpReleaseApprovalStore = new InMemoryTotpReleaseApprovalStore(
       opts.now ?? (() => new Date()),
+      vaultAuditStore,
+      persistedVaultAuditStore instanceof InMemoryVaultAuditStore
+        ? persistedVaultAuditStore
+        : undefined,
     );
   }
   const paymentAuditStore: PaymentAuditStore =
