@@ -27,7 +27,6 @@ import {
   EditIcon,
   EyeIcon,
   OnePasswordIcon,
-  VerifyIcon,
 } from "../components/ConsoleIcons";
 import { Modal } from "../components/Modal";
 import { TotpInput } from "../components/TotpInput";
@@ -1034,8 +1033,6 @@ function CredentialOverflowMenu({
   onShow,
   onCopy,
   onEdit,
-  onManageTotp,
-  hasTotp = false,
   onDelete,
 }: {
   label: string;
@@ -1047,8 +1044,6 @@ function CredentialOverflowMenu({
   onShow: () => void;
   onCopy: () => void;
   onEdit: () => void;
-  onManageTotp?: () => void;
-  hasTotp?: boolean;
   onDelete: () => void;
 }) {
   const [open, setOpen] = useState(false);
@@ -1229,25 +1224,10 @@ function CredentialOverflowMenu({
             <EditIcon size={14} />
             <span>Edit</span>
           </button>
-          {onManageTotp !== undefined && (
-            <button
-              ref={(el) => {
-                itemRefs.current[3] = el;
-              }}
-              type="button"
-              role="menuitem"
-              className={styles.credMenuItem}
-              disabled={disabled}
-              onClick={() => run(onManageTotp)}
-            >
-              <VerifyIcon size={14} />
-              <span>{hasTotp ? "Manage 2FA" : "Add 2FA"}</span>
-            </button>
-          )}
           <div className={styles.credMenuDiv} role="separator" />
           <button
             ref={(el) => {
-              itemRefs.current[onManageTotp !== undefined ? 4 : 3] = el;
+              itemRefs.current[3] = el;
             }}
             type="button"
             role="menuitem"
@@ -1767,12 +1747,6 @@ function SingleCredentialRow({
             onShow={() => void actions.onShow()}
             onCopy={() => void actions.onCopy()}
             onEdit={() => void actions.onEdit()}
-            {...(cred.auth_strategy === "username_password" || cred.has_totp === true
-              ? {
-                  onManageTotp: () => actions.setManagingTotp(true),
-                  hasTotp: cred.has_totp === true,
-                }
-              : {})}
             onDelete={() => actions.setConfirmDelete(true)}
           />
         </div>
@@ -1803,6 +1777,21 @@ function SingleCredentialRow({
             {usageSummaryLong}
             {lastUsedText !== null ? ` · ${lastUsedText}` : ""}
           </span>
+          {(cred.auth_strategy === "username_password" || cred.has_totp === true) && (
+            <>
+              <span className={styles.credDetailK}>2FA</span>
+              <span className={styles.credDetailV}>
+                <button
+                  type="button"
+                  className={styles.credDetailAction}
+                  disabled={actions.busyAction !== null}
+                  onClick={() => actions.setManagingTotp(true)}
+                >
+                  {cred.has_totp === true ? "Manage 2FA" : "Add 2FA"}
+                </button>
+              </span>
+            </>
+          )}
         </div>
       )}
 
@@ -2015,6 +2004,21 @@ function GroupedSubRow({
               </>
             )}
             <span>{compactUsage}</span>
+            {(cred.auth_strategy === "username_password" || cred.has_totp === true) && (
+              <>
+                <span className={styles.credMetaSep} aria-hidden="true">
+                  ·
+                </span>
+                <button
+                  type="button"
+                  className={styles.credDetailAction}
+                  disabled={actions.busyAction !== null}
+                  onClick={() => actions.setManagingTotp(true)}
+                >
+                  {cred.has_totp === true ? "Manage 2FA" : "Add 2FA"}
+                </button>
+              </>
+            )}
           </span>
         </div>
         <CredentialOverflowMenu
@@ -2027,12 +2031,6 @@ function GroupedSubRow({
           onShow={() => void actions.onShow()}
           onCopy={() => void actions.onCopy()}
           onEdit={() => void actions.onEdit()}
-          {...(cred.auth_strategy === "username_password" || cred.has_totp === true
-            ? {
-                onManageTotp: () => actions.setManagingTotp(true),
-                hasTotp: cred.has_totp === true,
-              }
-            : {})}
           onDelete={() => actions.setConfirmDelete(true)}
         />
       </div>

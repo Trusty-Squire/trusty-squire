@@ -1651,6 +1651,35 @@
   overflow-wrap: anywhere;
 }
 
+.credDetailAction {
+  appearance: none;
+  background: transparent;
+  border: none;
+  padding: 0;
+  font-family: var(--c-font-sans);
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--c-ink);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  cursor: pointer;
+}
+
+.credDetailAction:hover {
+  color: var(--c-ink-secondary);
+}
+
+.credDetailAction:focus-visible {
+  outline: 2px solid var(--c-ink);
+  outline-offset: 2px;
+  border-radius: 4px;
+}
+
+.credDetailAction:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
 /* Expanded multi-key recessed shelf */
 .credShelf {
   background: var(--c-surface-shelf);

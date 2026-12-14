@@ -962,15 +962,22 @@ export const registerVaultRoute: FastifyPluginAsync<{
       });
       return;
     }
-    const purged = await opts.deps.vault.purgeAccount(auth.account_id);
-    const machine_tokens_deleted = await opts.deps.machineTokenStore.deleteByAccount(
+    const { purged, machine_tokens_deleted } = await withInMemoryCredentialLock(
+      opts.deps.credentialStore,
       auth.account_id,
+      async () => {
+        const purgedResult = await opts.deps.vault.purgeAccount(auth.account_id);
+        const machineTokensDeleted = await opts.deps.machineTokenStore.deleteByAccount(
+          auth.account_id,
+        );
+        // Revoke the acting session explicitly so the kill is immediate in any
+        // store; deleting the account row then cascade-removes all remaining
+        // web/agent sessions (FK onDelete: Cascade) in Postgres.
+        await opts.deps.sessionStore.revoke(auth.jwt_id, "account_deleted");
+        await opts.deps.accountStore.deleteAccount(auth.account_id);
+        return { purged: purgedResult, machine_tokens_deleted: machineTokensDeleted };
+      },
     );
-    // Revoke the acting session explicitly so the kill is immediate in any
-    // store; deleting the account row then cascade-removes all remaining
-    // web/agent sessions (FK onDelete: Cascade) in Postgres.
-    await opts.deps.sessionStore.revoke(auth.jwt_id, "account_deleted");
-    await opts.deps.accountStore.deleteAccount(auth.account_id);
     clearSessionCookie(reply);
     return reply.code(200).send({ ...purged, machine_tokens_deleted, account_deleted: true });
   });

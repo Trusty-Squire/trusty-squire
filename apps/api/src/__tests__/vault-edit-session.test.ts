@@ -1018,6 +1018,70 @@ describe("single-ceremony edit_token and unified PATCH /v1/vault/credentials/:id
     expect(revealedRetry.fields).toEqual({ password: "retried-value" });
   });
 
+  it("coordinates account deletion with an in-memory Edit so purge leaves Activity empty", async () => {
+    const cred = await createCred(cookie, {
+      service: "lulu.com",
+      label: "default",
+      fields: { password: "initial-value" },
+      observed_hosts: ["lulu.com"],
+    });
+
+    const opened = await completeFetchApproval({ cookie }, cred.reference);
+    const origRecord = deps.vaultAuditStore.record.bind(deps.vaultAuditStore);
+    let editAuditEntered!: () => void;
+    let releaseEditAudit!: () => void;
+    const editAuditReady = new Promise<void>((resolve) => {
+      editAuditEntered = resolve;
+    });
+    const editAuditGate = new Promise<void>((resolve) => {
+      releaseEditAudit = resolve;
+    });
+
+    let interceptedEdit = false;
+    const recordSpy = vi.spyOn(deps.vaultAuditStore, "record").mockImplementation(async (event) => {
+      if (!interceptedEdit && event.payload.approval_id === opened.approvalId) {
+        interceptedEdit = true;
+        editAuditEntered();
+        await editAuditGate;
+      }
+      return await origRecord(event);
+    });
+
+    // 1. Start Edit and pause at its Activity write.
+    const editPromise = server.inject({
+      method: "PATCH",
+      url: `/v1/vault/credentials/${cred.id}`,
+      headers: { cookie, "content-type": "application/json" },
+      payload: {
+        edit_token: opened.editToken,
+        label: "prod",
+        fields: { password: "edited-value" },
+      },
+    });
+    await editAuditReady;
+
+    // 2. Delete the account concurrently while Edit is paused at Activity.
+    const deletePromise = server.inject({
+      method: "DELETE",
+      url: "/v1/vault/account",
+      headers: { cookie, "content-type": "application/json" },
+      payload: { confirm: true },
+    });
+    await new Promise((resolve) => setTimeout(resolve, 25));
+
+    // 3. Resume Edit and wait for both to finish.
+    releaseEditAudit();
+    const [editRes, deleteRes] = await Promise.all([editPromise, deletePromise]);
+    recordSpy.mockRestore();
+
+    expect(deleteRes.statusCode).toBe(200);
+    expect([200, 404, 409]).toContain(editRes.statusCode);
+
+    // 4. After account deletion completes, both credentials and Activity MUST be empty.
+    expect(await deps.credentialStore.listByAccountIncludingDeleted(accountId)).toHaveLength(0);
+    expect(await deps.vaultAuditStore.list(accountId)).toHaveLength(0);
+  });
+
   it("preserves untouched existing field names with surrounding whitespace during unified Edit", async () => {
     const cred = await createCred(cookie, {
       service: "LegacySvc",

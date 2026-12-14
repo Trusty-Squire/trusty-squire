@@ -287,9 +287,16 @@ describe("VaultPage Add 2FA modal default policy", () => {
 
     render(<VaultPage />);
 
+    // Row overflow menu stays strictly 4 verbs even on logins; 2FA management lives in the row detail.
     const actionsBtn = await screen.findByRole("button", { name: "Actions for github.com" });
     fireEvent.click(actionsBtn);
-    const add2faBtn = await screen.findByRole("menuitem", { name: "Add 2FA" });
+    const menuItems = screen.getAllByRole("menuitem").map((el) => el.textContent?.trim());
+    expect(menuItems).toEqual(["Show", "Copy", "Edit", "Delete"]);
+    fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" });
+
+    // Expand the login row and open Add 2FA from its detail drawer.
+    fireEvent.click(screen.getByRole("button", { name: /^github\.com/i }));
+    const add2faBtn = await screen.findByRole("button", { name: "Add 2FA" });
     fireEvent.click(add2faBtn);
 
     const checkbox = (await screen.findByRole("checkbox")) as HTMLInputElement;

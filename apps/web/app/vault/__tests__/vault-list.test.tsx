@@ -1565,4 +1565,84 @@ describe("vault console v4 — Payment Cards, Credentials & Approvals", () => {
     expect(screen.getByText("Service")).toBeTruthy();
     expect(screen.getAllByText(longName)).toHaveLength(2);
   });
+
+  it("keeps single and grouped login menus strictly to Show, Copy, Edit, and Delete while keeping 2FA management accessible", async () => {
+    const singleLogin = {
+      ...SAMPLE_CRED,
+      id: "cred_login_single",
+      reference: "vault://acct_1/sub_1/lulu",
+      service: "lulu.com",
+      label: "default",
+      field_names: ["username", "password"],
+      type: "username_password",
+      auth_strategy: "username_password",
+      allowed_hosts: [],
+      login_hosts: ["lulu.com"],
+      has_totp: false,
+      require_vouchflow_for_2fa: false,
+      favicon_domain: "lulu.com",
+    };
+    const groupedLoginNo2fa = {
+      ...singleLogin,
+      id: "cred_gh_personal",
+      reference: "vault://acct_1/sub_1/gh_personal",
+      service: "github.com",
+      label: "personal",
+      login_hosts: ["github.com"],
+      favicon_domain: "github.com",
+    };
+    const groupedLoginWith2fa = {
+      ...groupedLoginNo2fa,
+      id: "cred_gh_work",
+      reference: "vault://acct_1/sub_1/gh_work",
+      label: "work",
+      field_names: ["username", "password", "totp_secret"],
+      has_totp: true,
+      require_vouchflow_for_2fa: true,
+    };
+
+    mockLists([], [singleLogin, groupedLoginNo2fa, groupedLoginWith2fa]);
+    render(<VaultPage />);
+
+    const user = userEvent.setup();
+    const singleActionsBtn = await screen.findByRole("button", { name: "Actions for lulu.com" });
+
+    // 1. Single login overflow menu has strictly 4 verbs (no Add 2FA / Manage 2FA menuitem).
+    await user.click(singleActionsBtn);
+    expect(
+      within(screen.getByRole("menu"))
+        .getAllByRole("menuitem")
+        .map((el) => el.textContent?.trim()),
+    ).toEqual(["Show", "Copy", "Edit", "Delete"]);
+    await user.keyboard("{Escape}");
+
+    // Expanding the single login row exposes Add 2FA and opens ManageTotpModal.
+    await user.click(screen.getByRole("button", { name: /^lulu\.com/i }));
+    await user.click(screen.getByRole("button", { name: "Add 2FA" }));
+    expect(screen.getByRole("dialog", { name: "Add 2FA · lulu.com" })).toBeTruthy();
+    await user.click(screen.getByRole("button", { name: "Cancel" }));
+
+    // 2. Grouped login rows (both without 2FA and with 2FA enabled) keep strictly 4 verbs in their menus.
+    await user.click(screen.getByRole("button", { name: /^github\.com.*2 keys/i }));
+
+    await user.click(screen.getByRole("button", { name: "Actions for github.com (personal)" }));
+    expect(
+      within(screen.getByRole("menu"))
+        .getAllByRole("menuitem")
+        .map((el) => el.textContent?.trim()),
+    ).toEqual(["Show", "Copy", "Edit", "Delete"]);
+    await user.keyboard("{Escape}");
+
+    await user.click(screen.getByRole("button", { name: "Actions for github.com (work)" }));
+    expect(
+      within(screen.getByRole("menu"))
+        .getAllByRole("menuitem")
+        .map((el) => el.textContent?.trim()),
+    ).toEqual(["Show", "Copy", "Edit", "Delete"]);
+    await user.keyboard("{Escape}");
+
+    // Manage 2FA remains directly accessible on the 2FA-enabled grouped login row.
+    await user.click(screen.getByRole("button", { name: "Manage 2FA" }));
+    expect(screen.getByRole("dialog", { name: "Manage 2FA · github.com" })).toBeTruthy();
+  });
 });
