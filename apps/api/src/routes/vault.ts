@@ -650,8 +650,9 @@ export const registerVaultRoute: FastifyPluginAsync<{
       };
 
       // Commit fields, metadata, and the attributed Activity event atomically:
-      // Prisma uses one DB transaction; in-memory rolls back BOTH secret
-      // envelope and metadata if the audit write or any step fails.
+      // Prisma uses one DB transaction; the in-memory path stages credential
+      // mutations until the Activity write succeeds so failed or overlapping
+      // Saves never leak uncommitted state or corrupt rollback snapshots.
       let metadataWritten = false;
       let secretWritten = false;
       try {
@@ -689,6 +690,10 @@ export const registerVaultRoute: FastifyPluginAsync<{
           }
           notifyVaultAuditAfterCommit(opts.deps.vaultAuditStore, auditEvent);
         } else {
+          // Record Activity before mutating the in-memory store so an audit
+          // outage or overlapping Save never exposes uncommitted edits.
+          await opts.deps.vaultAuditStore.record(auditEvent);
+
           if (metadataChanged && nextMetadataObject !== undefined) {
             const updated = await opts.deps.credentialStore.updateMetadata(
               target.reference,
@@ -720,8 +725,6 @@ export const registerVaultRoute: FastifyPluginAsync<{
             await opts.deps.credentialStore.replaceSecret(target.reference, secretUpdate);
             secretWritten = true;
           }
-
-          await opts.deps.vaultAuditStore.record(auditEvent);
         }
 
         opts.deps.credentialEditTokens.commitSuccess(editTokenPayload.tokenId, editTokenPayload.exp);

@@ -595,6 +595,108 @@ describe("single-ceremony edit_token and unified PATCH /v1/vault/credentials/:id
     expect(revealed.fields).toEqual({ password: "save-2-value" });
   });
 
+  it("leaves the original credential intact when two overlapping Saves both fail at Activity write", async () => {
+    const cred = await createCred(cookie, {
+      service: "lulu.com",
+      label: "default",
+      fields: { password: "initial-value" },
+      observed_hosts: ["lulu.com"],
+    });
+
+    const opened1 = await completeFetchApproval({ cookie }, cred.reference);
+    const opened2 = await completeFetchApproval({ cookie }, cred.reference);
+
+    const origRecord = deps.vaultAuditStore.record.bind(deps.vaultAuditStore);
+    let rejectFirstAudit!: (err: Error) => void;
+    let rejectSecondAudit!: (err: Error) => void;
+    let firstAuditEntered!: () => void;
+    let secondAuditEntered!: () => void;
+    const firstAuditReady = new Promise<void>((resolve) => {
+      firstAuditEntered = resolve;
+    });
+    const secondAuditReady = new Promise<void>((resolve) => {
+      secondAuditEntered = resolve;
+    });
+
+    let interceptedFirst = false;
+    let interceptedSecond = false;
+    const spy = vi.spyOn(deps.vaultAuditStore, "record").mockImplementation(async (event) => {
+      if (!interceptedFirst && event.payload.approval_id === opened1.approvalId) {
+        interceptedFirst = true;
+        firstAuditEntered();
+        return await new Promise<void>((_, reject) => {
+          rejectFirstAudit = reject;
+        });
+      }
+      if (!interceptedSecond && event.payload.approval_id === opened2.approvalId) {
+        interceptedSecond = true;
+        secondAuditEntered();
+        return await new Promise<void>((_, reject) => {
+          rejectSecondAudit = reject;
+        });
+      }
+      return await origRecord(event);
+    });
+
+    // 1. Start Save 1 and pause at its Activity write.
+    const save1Promise = server.inject({
+      method: "PATCH",
+      url: `/v1/vault/credentials/${cred.id}`,
+      headers: { cookie, "content-type": "application/json" },
+      payload: {
+        edit_token: opened1.editToken,
+        label: "save-1-label",
+        fields: { password: "save-1-value" },
+      },
+    });
+    await firstAuditReady;
+
+    // 2. Start Save 2 while Save 1 is paused and pause Save 2 at its Activity write.
+    const save2Promise = server.inject({
+      method: "PATCH",
+      url: `/v1/vault/credentials/${cred.id}`,
+      headers: { cookie, "content-type": "application/json" },
+      payload: {
+        edit_token: opened2.editToken,
+        label: "save-2-label",
+        fields: { password: "save-2-value" },
+      },
+    });
+    await secondAuditReady;
+
+    // 3. Fail the earlier Save, then fail the later Save; both return 500.
+    rejectFirstAudit(new Error("simulated_audit_failure_1"));
+    const save1 = await save1Promise;
+    expect(save1.statusCode).toBe(500);
+
+    rejectSecondAudit(new Error("simulated_audit_failure_2"));
+    const save2 = await save2Promise;
+    expect(save2.statusCode).toBe(500);
+    spy.mockRestore();
+
+    // 4. Neither failed Save may remain in the Vault.
+    const stored = await deps.credentialStore.findActive(cred.reference);
+    expect(stored?.label).toBe("default");
+    expect(stored?.rotated_at).toBeNull();
+    const revealed = await completeFetchApproval({ cookie }, cred.reference);
+    expect(revealed.fields).toEqual({ password: "initial-value" });
+
+    // 5. Retrying with an aborted edit_token succeeds cleanly once Activity recovers.
+    const retrySave = await server.inject({
+      method: "PATCH",
+      url: `/v1/vault/credentials/${cred.id}`,
+      headers: { cookie, "content-type": "application/json" },
+      payload: {
+        edit_token: opened1.editToken,
+        label: "retry-label",
+        fields: { password: "retry-value" },
+      },
+    });
+    expect(retrySave.statusCode).toBe(200);
+    const afterRetry = await completeFetchApproval({ cookie }, cred.reference);
+    expect(afterRetry.fields).toEqual({ password: "retry-value" });
+  });
+
   it("preserves untouched existing field names with surrounding whitespace during unified Edit", async () => {
     const cred = await createCred(cookie, {
       service: "LegacySvc",
