@@ -1,5 +1,9 @@
 # Changelog — @trusty-squire/mcp
 
+## 1.4.1-rc.9 (2026-12-14)
+
+- Keep mobile live shares visible across viewport resizes and main-frame navigations without blanking to black, keep focused inputs scrolled above the mobile keyboard, and reject gestures or end mouse drags when a frame goes stale (#1310).
+
 ## 1.4.1-rc.8 (2026-12-13)
 
 - Support `TRUSTY_SQUIRE_PROFILE=<name>` to pin a process (CLI, relay, MCP server, broker daemon, and client) to a named profile and its bound account, refusing to fall back to the default profile when unbound or missing (#1306).
