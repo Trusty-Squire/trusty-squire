@@ -525,4 +525,95 @@ describe("single-ceremony edit_token and unified PATCH /v1/vault/credentials/:id
     expect(editAudit).toBeDefined();
     expect(editAudit?.payload.signing_device_id).toBe(OWNER_SIGNING_DEVICE_ID);
   });
+
+  it("does not erase a newer Save that returned 200 when an overlapping Save fails at Activity write", async () => {
+    const cred = await createCred(cookie, {
+      service: "lulu.com",
+      label: "default",
+      fields: { password: "initial-value" },
+      observed_hosts: ["lulu.com"],
+    });
+
+    const opened1 = await completeFetchApproval({ cookie }, cred.reference);
+    const opened2 = await completeFetchApproval({ cookie }, cred.reference);
+
+    const origRecord = deps.vaultAuditStore.record.bind(deps.vaultAuditStore);
+    let rejectFirstAudit!: (err: Error) => void;
+    let firstAuditEntered!: () => void;
+    const firstAuditReady = new Promise<void>((resolve) => {
+      firstAuditEntered = resolve;
+    });
+
+    let interceptedFirst = false;
+    const spy = vi.spyOn(deps.vaultAuditStore, "record").mockImplementation(async (event) => {
+      if (!interceptedFirst && event.payload.approval_id === opened1.approvalId) {
+        interceptedFirst = true;
+        firstAuditEntered();
+        return await new Promise<void>((_, reject) => {
+          rejectFirstAudit = reject;
+        });
+      }
+      return await origRecord(event);
+    });
+
+    // 1. Start Save 1 and pause inside its Activity write.
+    const save1Promise = server.inject({
+      method: "PATCH",
+      url: `/v1/vault/credentials/${cred.id}`,
+      headers: { cookie, "content-type": "application/json" },
+      payload: {
+        edit_token: opened1.editToken,
+        label: "save-1-label",
+        fields: { password: "save-1-value" },
+      },
+    });
+    await firstAuditReady;
+
+    // 2. While Save 1 is paused, Save 2 commits and returns 200.
+    const save2 = await server.inject({
+      method: "PATCH",
+      url: `/v1/vault/credentials/${cred.id}`,
+      headers: { cookie, "content-type": "application/json" },
+      payload: {
+        edit_token: opened2.editToken,
+        label: "save-2-label",
+        fields: { password: "save-2-value" },
+      },
+    });
+    expect(save2.statusCode).toBe(200);
+
+    // 3. Fail Save 1's paused Activity write -> Save 1 returns 500.
+    rejectFirstAudit(new Error("simulated_audit_failure_after_overlap"));
+    const save1 = await save1Promise;
+    expect(save1.statusCode).toBe(500);
+    spy.mockRestore();
+
+    // 4. Save 2's committed value and metadata MUST still be intact!
+    const stored = await deps.credentialStore.findActive(cred.reference);
+    expect(stored?.label).toBe("save-2-label");
+    const revealed = await completeFetchApproval({ cookie }, cred.reference);
+    expect(revealed.fields).toEqual({ password: "save-2-value" });
+  });
+
+  it("preserves untouched existing field names with surrounding whitespace during unified Edit", async () => {
+    const cred = await createCred(cookie, {
+      service: "LegacySvc",
+      fields: { " padded_key ": "secret-1" },
+    });
+
+    const opened = await completeFetchApproval({ cookie }, cred.reference);
+    const patch = await server.inject({
+      method: "PATCH",
+      url: `/v1/vault/credentials/${cred.id}`,
+      headers: { cookie, "content-type": "application/json" },
+      payload: {
+        edit_token: opened.editToken,
+        fields: { " padded_key ": "secret-2", extra_key: "secret-3" },
+      },
+    });
+    expect(patch.statusCode).toBe(200);
+
+    const revealed = await completeFetchApproval({ cookie }, cred.reference);
+    expect(revealed.fields).toEqual({ " padded_key ": "secret-2", extra_key: "secret-3" });
+  });
 });

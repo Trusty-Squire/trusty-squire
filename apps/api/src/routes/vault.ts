@@ -191,10 +191,13 @@ function hasOwnProtoKey(rawBody: unknown): boolean {
   return Object.prototype.hasOwnProperty.call(rawFields, "__proto__");
 }
 
-function normalizeEditFields(b: {
-  value?: string | undefined;
-  fields?: Record<string, string> | undefined;
-}): { ok: true; fields: Record<string, string>; fieldNames: string[] } | { ok: false; error: string } {
+function normalizeEditFields(
+  b: {
+    value?: string | undefined;
+    fields?: Record<string, string> | undefined;
+  },
+  existingFieldNames: ReadonlySet<string>,
+): { ok: true; fields: Record<string, string>; fieldNames: string[] } | { ok: false; error: string } {
   if (b.fields === undefined) {
     const out = Object.create(null) as Record<string, string>;
     out.value = b.value!;
@@ -202,12 +205,18 @@ function normalizeEditFields(b: {
   }
   // Null-prototype map prevents prototype-property collisions while checking
   // keys; reject "__proto__" explicitly so it is never silently dropped on
-  // decrypt (coerceFieldMap) or Zod parsing.
+  // decrypt (coerceFieldMap) or Zod parsing. Untouched pre-existing field
+  // names are preserved verbatim (including surrounding whitespace or >120
+  // chars); newly added or renamed fields are trimmed and length-bounded.
   const normalized = Object.create(null) as Record<string, string>;
   const fieldNames: string[] = [];
   for (const [rawName, val] of Object.entries(b.fields)) {
-    const name = rawName.trim();
-    if (name.length === 0 || name.length > 120 || name === "__proto__") {
+    const preservedExisting = existingFieldNames.has(rawName);
+    const name = preservedExisting ? rawName : rawName.trim();
+    if (name === "__proto__") {
+      return { ok: false, error: "invalid_field_name" };
+    }
+    if (!preservedExisting && (name.length === 0 || name.length > 120)) {
       return { ok: false, error: "invalid_field_name" };
     }
     if (Object.prototype.hasOwnProperty.call(normalized, name)) {
@@ -505,7 +514,7 @@ export const registerVaultRoute: FastifyPluginAsync<{
       let normalizedFields: Record<string, string> | null = null;
       let normalizedFieldNames: string[] | null = null;
       if (hasFieldsInput) {
-        const checked = normalizeEditFields(data);
+        const checked = normalizeEditFields(data, new Set(target.field_names));
         if (!checked.ok) {
           reply.code(400).send({ error: checked.error });
           return;
@@ -727,17 +736,30 @@ export const registerVaultRoute: FastifyPluginAsync<{
           field_names: secretUpdate !== undefined ? secretUpdate.field_names : target.field_names,
         });
       } catch (err) {
-        if (secretWritten) {
-          // Restore exact original envelope (including null rotated_at when never rotated).
-          await opts.deps.credentialStore
-            .replaceSecret(target.reference, {
-              ciphertext: target.ciphertext,
-              encrypted_dek: target.encrypted_dek,
-              account_kek_blob: target.account_kek_blob,
-              field_names: target.field_names,
-              rotatedAt: target.rotated_at as unknown as Date,
-            })
-            .catch(() => undefined);
+        if (secretWritten && secretUpdate !== undefined) {
+          // Only roll back the secret envelope if this failed Save's envelope
+          // is still the active version; a concurrent Save that already
+          // returned 200 wrote its own fresh envelope and must not be erased.
+          const current = await opts.deps.credentialStore
+            .findActive(target.reference)
+            .catch(() => null);
+          const stillCurrent =
+            current !== null &&
+            current.ciphertext.equals(secretUpdate.ciphertext) &&
+            current.encrypted_dek.equals(secretUpdate.encrypted_dek) &&
+            current.account_kek_blob.equals(secretUpdate.account_kek_blob);
+          if (stillCurrent) {
+            // Restore exact original envelope (including null rotated_at when never rotated).
+            await opts.deps.credentialStore
+              .replaceSecret(target.reference, {
+                ciphertext: target.ciphertext,
+                encrypted_dek: target.encrypted_dek,
+                account_kek_blob: target.account_kek_blob,
+                field_names: target.field_names,
+                rotatedAt: target.rotated_at as unknown as Date,
+              })
+              .catch(() => undefined);
+          }
         }
         if (metadataWritten && nextMetadataObject !== undefined) {
           await opts.deps.credentialStore

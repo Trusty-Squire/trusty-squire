@@ -1118,6 +1118,76 @@ describe("vault console v4 — Payment Cards, Credentials & Approvals", () => {
     expect(mandate.signPayload).toHaveBeenCalledTimes(1);
   });
 
+  it("preserves untouched existing field names with surrounding whitespace on a label-only Save", async () => {
+    const paddedCred = {
+      ...SAMPLE_CRED,
+      id: "cred_padded",
+      reference: "vault://acct/sub/cred_padded",
+      service: "LegacySvc",
+      label: "default",
+      field_names: [" padded_key "],
+    };
+    api.apiGet.mockImplementation((path: string) => {
+      if (path === "/v1/status") return Promise.resolve({ billing_enabled: false });
+      if (path === "/v1/auth/whoami") {
+        return Promise.resolve({
+          signed_in: true,
+          email: "u@e.test",
+          display_name: "U",
+          identities: ["google"],
+        });
+      }
+      if (path === "/v1/vault/credentials") return Promise.resolve({ credentials: [paddedCred] });
+      if (path === "/v1/vault/e2e") return Promise.resolve([]);
+      if (path.startsWith("/v1/vault/audit")) return Promise.resolve({ events: [], next_before: null });
+      if (path === "/v1/vault/fetch-approvals/fa_pad/ceremony") {
+        return Promise.resolve({ payload: { purpose: "credential.reveal" }, payload_sha256: "abc" });
+      }
+      if (path === "/v1/vault/fetch-approvals/fa_pad") {
+        return Promise.resolve({
+          status: "consumed",
+          fields: { " padded_key ": "sk_keep_verbatim" },
+          edit_token: "cet1.pad_token",
+        });
+      }
+      return Promise.reject(new Error(`unexpected GET ${path}`));
+    });
+    api.apiPost.mockImplementation((path: string) => {
+      if (path === "/v1/vault/fetch-approvals") return Promise.resolve({ approval_id: "fa_pad" });
+      if (path === "/v1/vault/fetch-approvals/fa_pad/approve") {
+        return Promise.resolve({ status: "approved" });
+      }
+      return Promise.reject(new Error(`unexpected POST ${path}`));
+    });
+    api.apiPatch.mockResolvedValue({
+      id: "cred_padded",
+      label: "prod",
+      allowed_hosts: ["api.openai.com"],
+      login_hosts: [],
+      field_names: [" padded_key "],
+    });
+
+    render(<VaultPage />);
+    const trigger = await screen.findByRole("button", { name: "Actions for LegacySvc" });
+    const user = userEvent.setup();
+    await user.click(trigger);
+    await user.click(screen.getByRole("menuitem", { name: "Edit" }));
+
+    const dialog = await screen.findByRole("dialog", { name: "Edit LegacySvc" });
+    const labelInput = within(dialog).getByLabelText("Label");
+    await user.clear(labelInput);
+    await user.type(labelInput, "prod");
+    await user.click(within(dialog).getByRole("button", { name: "Save" }));
+
+    await waitFor(() =>
+      expect(api.apiPatch).toHaveBeenCalledWith("/v1/vault/credentials/cred_padded", {
+        edit_token: "cet1.pad_token",
+        label: "prod",
+      }),
+    );
+    expect(mandate.signPayload).toHaveBeenCalledTimes(1);
+  });
+
   it.each(["/vault", "/agents", "/billing"])("renders %s with the daylight console and account links", async (path) => {
     api.apiGet.mockResolvedValue({ billing_enabled: true });
     nav.pathname = path;

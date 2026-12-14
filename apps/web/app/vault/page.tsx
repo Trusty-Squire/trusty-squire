@@ -2049,6 +2049,7 @@ interface EditFieldRow {
   name: string;
   value: string;
   touched: boolean;
+  originalName?: string;
 }
 
 interface EditFieldsValidation {
@@ -2079,8 +2080,9 @@ function validateEditFieldRows(
   });
 
   for (const row of activeRows) {
-    const trimmedName = row.name.trim();
-    const hasName = trimmedName.length > 0;
+    const untouchedExisting = row.originalName !== undefined && row.name === row.originalName;
+    const effectiveName = untouchedExisting ? row.name : row.name.trim();
+    const hasName = effectiveName.length > 0;
     const hasValue = row.value.length > 0;
     if (!hasName && !hasValue) continue;
     populatedCount += 1;
@@ -2093,13 +2095,13 @@ function validateEditFieldRows(
       continue;
     }
 
-    if (trimmedName === "__proto__") {
+    if (effectiveName === "__proto__") {
       invalidNameIds.add(row.id);
       if (hardError === null) hardError = 'Field name "__proto__" is not allowed.';
       continue;
     }
 
-    if (trimmedName.length > 120) {
+    if (!untouchedExisting && effectiveName.length > 120) {
       invalidNameIds.add(row.id);
       if (hardError === null) hardError = "Field name must be 120 characters or fewer.";
       continue;
@@ -2109,17 +2111,17 @@ function validateEditFieldRows(
       if (showAllHalfFilled || row.touched) {
         invalidValueIds.add(row.id);
       }
-      if (softError === null) softError = `Enter a value for "${trimmedName}".`;
+      if (softError === null) softError = `Enter a value for "${effectiveName}".`;
       continue;
     }
 
-    if (seen.has(trimmedName)) {
+    if (seen.has(effectiveName)) {
       invalidNameIds.add(row.id);
-      if (hardError === null) hardError = `Duplicate field "${trimmedName}".`;
+      if (hardError === null) hardError = `Duplicate field "${effectiveName}".`;
       continue;
     }
-    seen.add(trimmedName);
-    entries.push([trimmedName, row.value]);
+    seen.add(effectiveName);
+    entries.push([effectiveName, row.value]);
   }
 
   if (populatedCount === 0) {
@@ -2197,6 +2199,7 @@ function EditCredentialModal({
       name,
       value,
       touched: true,
+      originalName: name,
     }));
     existing.push({ id: "init-trailing", name: "", value: "", touched: false });
     return existing;
