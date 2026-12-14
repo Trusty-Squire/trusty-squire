@@ -94,6 +94,10 @@ export function resolveServerLaunch(): { command: string; args: string[] } {
   return { command: "npx", args: ["-y", "@trusty-squire/mcp@latest", "server"] };
 }
 
+interface AgentConfigWriteOptions {
+  quiet?: boolean;
+}
+
 // Tokens themselves are NOT in the env — the MCP server reads them from the
 // account's 0600 JSON session file, which keeps them out of any child-process
 // listing or shell history.
@@ -101,6 +105,7 @@ export async function writeAgentConfig(
   plan: AgentConfigPlan,
   session: SessionData,
   noRegistry: boolean,
+  { quiet }: AgentConfigWriteOptions = {},
 ): Promise<void> {
   const signal = currentCeremonyWriteSignal() ?? getSessionWriteSignal(session);
   throwIfWriteAborted(signal);
@@ -128,16 +133,18 @@ export async function writeAgentConfig(
     ...(plan.configPath !== undefined ? { configPath: plan.configPath } : {}),
     ...(signal !== undefined ? { signal } : {}),
   });
-  ui.success(
-    `Wrote ${agent.display_name} MCP config at ${ui.code(plan.configPath ?? agent.config_path())}`,
-  );
+  if (!quiet) {
+    ui.success(
+      `Wrote ${agent.display_name} MCP config at ${ui.code(plan.configPath ?? agent.config_path())}`,
+    );
+  }
   throwIfWriteAborted(signal);
   // Claude Code: also pre-allow the safe credential tools so the agent
   // isn't prompted on every use_credential / list / poll / store call.
   if (plan.target === "claude-code") {
     try {
       const settingsPath = await writeClaudeCodePermissions(signal);
-      ui.hint(`  Pre-allowed credential tools in ${ui.code(settingsPath)}`);
+      if (!quiet) ui.hint(`  Pre-allowed credential tools in ${ui.code(settingsPath)}`);
     } catch (error) {
       if (signal?.aborted) throw error;
       ui.hint("  Couldn't write .claude/settings.json permissions (non-fatal)");
@@ -155,17 +162,11 @@ export async function writeAgentConfig(
   if (shouldWriteSkill) {
     try {
       const installedSkillPath = await writeAgentSkill(plan.target, plan.skillPath, signal);
-      ui.hint(`  Installed Trusty Squire skill at ${ui.code(installedSkillPath)}`);
+      if (!quiet) ui.hint(`  Installed Trusty Squire skill at ${ui.code(installedSkillPath)}`);
     } catch (error) {
       if (signal?.aborted) throw error;
       ui.hint(`  Couldn't install Trusty Squire skill for ${agent.display_name} (non-fatal)`);
     }
-  }
-  if (noRegistry) {
-    ui.hint(
-      "  Skill registry disabled — signups are driven fresh by your agent each time " +
-        "(no shared skill replay).",
-    );
   }
 }
 
@@ -213,6 +214,7 @@ export async function storeTwoCaptchaKey(key: string, session: SessionData): Pro
 export async function writeCeremonyAgentConfigs(
   configs: readonly AgentConfigPlan[],
   session: SessionData,
+  options?: AgentConfigWriteOptions,
 ): Promise<void> {
   const signal = currentCeremonyWriteSignal() ?? getSessionWriteSignal(session);
   for (const config of configs) {
@@ -242,7 +244,7 @@ export async function writeCeremonyAgentConfigs(
         continue;
       }
     }
-    await writeAgentConfig(config, session, session.consent_skillify_telemetry !== true);
+    await writeAgentConfig(config, session, session.consent_skillify_telemetry !== true, options);
   }
 }
 

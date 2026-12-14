@@ -22,6 +22,7 @@ import { promises as fs } from "node:fs";
 import { createServer } from "node:net";
 import os from "node:os";
 import path from "node:path";
+import { stripVTControlCharacters } from "node:util";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { confirm } from "@clack/prompts";
 import { parse as parseJsonc } from "jsonc-parser";
@@ -1336,7 +1337,28 @@ describe("connect --target=<agent> writes a valid config", () => {
     }
   });
 
-  it("replaces stale GitHub TTY reconnect prompt with a non-blocking hint", async () => {
+  it.each([false, true])("refreshes detected harnesses quietly (warnings: %s)", async (withWarnings) => {
+    const targets = ["claude-code", "cursor", "codex", "goose", "hermes", "opencode"] as const;
+    const settingsPath = path.join(tmpHome, ".claude", "settings.json");
+    const bundledSkill = await fs.readFile(bundledSkillPath(), "utf8");
+    for (const target of targets) {
+      const skillPath = AGENTS[target].skill_path();
+      await fs.mkdir(path.dirname(skillPath), { recursive: true });
+      if (withWarnings && target === "hermes") {
+        await fs.mkdir(skillPath);
+      } else {
+        await fs.writeFile(skillPath, "outdated skill");
+      }
+    }
+    await fs.writeFile(AGENTS.goose.config_path(), "{}\n");
+    const otherProfile = path.join(tmpHome, "other-profile");
+    if (withWarnings) {
+      await fs.mkdir(settingsPath);
+      await AGENTS.cursor.writeConfig({
+        ...resolveServerLaunch(),
+        env: { TRUSTY_SQUIRE_PROFILE_DIR: otherProfile },
+      });
+    }
     await rebindBrokerProfileAccount(process.env.TRUSTY_SQUIRE_PROFILE_DIR!, "acct_tty_hint");
     const storage = await openSessionStorage();
     await storage.write({
@@ -1345,7 +1367,7 @@ describe("connect --target=<agent> writes a valid config", () => {
       machine_token: "tsm_existing",
       agent_session_token: "ts_existing_valid",
       account_id: "acct_tty_hint",
-      consent_skillify_telemetry: true,
+      consent_skillify_telemetry: false,
       consent_operator_inbox_otp: true,
     });
     const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
@@ -1356,11 +1378,13 @@ describe("connect --target=<agent> writes a valid config", () => {
     vi.mocked(confirm).mockClear();
     const origIsTTY = process.stdout.isTTY;
     Object.defineProperty(process.stdout, "isTTY", { value: true, configurable: true });
-    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const stderr: string[] = [];
+    const warn = vi.spyOn(console, "warn").mockImplementation((message) => {
+      stderr.push(String(message));
+    });
     try {
       await connect({
         command: "connect",
-        target: "claude-code",
         apiBase: "https://test.invalid",
         skipBrowser: false,
         forceRelogin: false,
@@ -1368,11 +1392,46 @@ describe("connect --target=<agent> writes a valid config", () => {
         noInteractive: false,
       });
       expect(confirm).not.toHaveBeenCalled();
-      expect(warn.mock.calls.flat().join("\n")).toContain("--force-relogin=github");
     } finally {
       Object.defineProperty(process.stdout, "isTTY", { value: origIsTTY, configurable: true });
       fetchSpy.mockRestore();
       warn.mockRestore();
+    }
+
+    const refreshed = targets.filter((target) => !withWarnings || target !== "cursor");
+    const names = refreshed.map((target) => AGENTS[target].display_name).join(", ");
+    expect(stripVTControlCharacters(stderr.join("\n")).trim().split("\n")).toEqual([
+      "Trusty Squire",
+      "",
+      ...(withWarnings
+        ? [
+            "ℹ Preserving existing Cursor binding; pass --target=cursor to reconfigure it.",
+            "  Couldn't write .claude/settings.json permissions (non-fatal)",
+            "  Couldn't install Trusty Squire skill for Hermes (non-fatal)",
+          ]
+        : []),
+      `✓ Already connected (google). ${names} config refreshed.`,
+      "  Provider sessions: Google connected; GitHub not connected",
+      "Pass --force-relogin to switch accounts.",
+    ]);
+    for (const target of refreshed) {
+      expectSquireConfig(await readSquireConfig(target), target, false, "acct_tty_hint");
+      if (!withWarnings || target !== "hermes") {
+        expect(await fs.readFile(AGENTS[target].skill_path(), "utf8")).toBe(bundledSkill);
+      }
+    }
+    if (withWarnings) {
+      expect(await AGENTS.cursor.readConfigEnv()).toEqual({
+        TRUSTY_SQUIRE_PROFILE_DIR: otherProfile,
+      });
+      expect(await fs.readFile(AGENTS.cursor.skill_path(), "utf8")).toBe("outdated skill");
+    } else {
+      const settings = JSON.parse(await fs.readFile(settingsPath, "utf8"));
+      expect(settings.permissions.allow).toEqual([
+        "mcp__squire__use_credential",
+        "mcp__squire__list_credentials",
+        "mcp__squire__store_credential",
+      ]);
     }
   });
 
@@ -1599,6 +1658,7 @@ describe("connect --target=<agent> writes a valid config", () => {
       .mockResolvedValueOnce(false) // registryEnabled = false (opt out)
       .mockResolvedValueOnce(true) // consentOperatorInboxOtp = true
       .mockResolvedValueOnce(true); // Save these settings? = true
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
     try {
       await settings({
         command: "settings",
@@ -1609,7 +1669,12 @@ describe("connect --target=<agent> writes a valid config", () => {
         noRegistry: false,
         noInteractive: false,
       });
+      const output = warn.mock.calls.flat().join("\n");
+      expect(output).toContain("Wrote Claude Code MCP config");
+      expect(output).toContain("Installed Trusty Squire skill");
+      expect(output).not.toContain("Skill registry disabled");
     } finally {
+      warn.mockRestore();
       Object.defineProperty(process.stdin, "isTTY", { value: origStdinTTY, configurable: true });
       fetchSpy.mockRestore();
     }
