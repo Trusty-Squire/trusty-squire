@@ -7,7 +7,7 @@
 import { createRequire } from "node:module";
 import { performance } from "node:perf_hooks";
 import type { Writable } from "node:stream";
-import Fastify, { type FastifyInstance } from "fastify";
+import Fastify, { type FastifyInstance, type FastifyRequest } from "fastify";
 import fastifyCookie from "@fastify/cookie";
 import { startMetricsServer } from "./metrics-server.js";
 import { makeAuthMiddleware } from "./auth/middleware.js";
@@ -174,6 +174,9 @@ export async function buildServer(opts: BuildServerOpts = {}): Promise<FastifyIn
   const billingEnabled =
     process.env.BILLING_ENABLED === "true" || process.env.BILLING_ENABLED === "1";
 
+  const redactTakeoverCapInUrl = (rawUrl: string): string =>
+    rawUrl.replace(/([?&]k=)[^&]+/g, "$1[redacted]");
+
   const logger =
     opts.logStream === undefined &&
     (process.env.VITEST === "true" || process.env.NODE_ENV === "test")
@@ -181,6 +184,19 @@ export async function buildServer(opts: BuildServerOpts = {}): Promise<FastifyIn
       : {
           level: opts.logStream === undefined ? (process.env.LOG_LEVEL ?? "info") : "debug",
           redact: { paths: [...SECRET_REDACT_PATHS], censor: "[redacted]" },
+          serializers: {
+            req(request: FastifyRequest) {
+              return {
+                method: request.method,
+                url: redactTakeoverCapInUrl(request.url),
+                hostname: request.hostname,
+                remoteAddress: request.ip,
+                ...(request.socket?.remotePort !== undefined
+                  ? { remotePort: request.socket.remotePort }
+                  : {}),
+              };
+            },
+          },
           ...(opts.logStream !== undefined ? { stream: opts.logStream } : {}),
         };
   const fastify = Fastify({ logger });
@@ -257,6 +273,11 @@ export async function buildServer(opts: BuildServerOpts = {}): Promise<FastifyIn
   });
   const notifyEmailForwarder = opts.emailForwarder ?? deps.emailForwarder;
   const pwaBaseUrl = defaultPwaBaseUrl();
+  const takeoverCapabilitySecret =
+    process.env.TAKEOVER_CAPABILITY_SECRET !== undefined &&
+    process.env.TAKEOVER_CAPABILITY_SECRET.length > 0
+      ? process.env.TAKEOVER_CAPABILITY_SECRET
+      : deps.sessionSecret;
   await fastify.register(registerNotifyRoute, {
     requireAgent: auth.requireAgent,
     deps: {
@@ -264,6 +285,7 @@ export async function buildServer(opts: BuildServerOpts = {}): Promise<FastifyIn
       machineTokenStore: deps.machineTokenStore,
       humanTakeoverStore: deps.humanTakeoverStore,
       relayBaseUrl: pwaBaseUrl,
+      takeoverCapabilitySecret,
       ...(notifyEmailForwarder !== undefined ? { emailForwarder: notifyEmailForwarder } : {}),
       ...(deps.now !== undefined ? { now: deps.now } : {}),
     },
@@ -272,6 +294,7 @@ export async function buildServer(opts: BuildServerOpts = {}): Promise<FastifyIn
     humanTakeoverStore: deps.humanTakeoverStore,
     machineTokenStore: deps.machineTokenStore,
     webBaseUrl: pwaBaseUrl,
+    capabilitySecret: takeoverCapabilitySecret,
     ...(deps.now !== undefined ? { now: deps.now } : {}),
   });
   await fastify.register(registerOperatorOtpRoute, {

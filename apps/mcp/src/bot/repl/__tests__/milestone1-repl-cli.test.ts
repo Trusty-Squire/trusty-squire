@@ -1014,6 +1014,84 @@ describe("Milestone 1: capability negotiation, repl MCP tool, CLI, and WAL downg
     expect(closingTurn.ok).toBe(true);
     expect(closingTurn.closed).toBe(true);
     expect(closeCreateCalls).toBe(1);
+
+    // 6. `close: true` MUST skip teardown when a live share-backed CAPTCHA
+    //    `needs_owner_action` is active, preserving the session and Telegram link,
+    //    while surfacing `detail`, `kind`, and `frameHost`.
+    let closeSkippedCalls = 0;
+    let shareActive = true;
+    const shareUrl = "https://trustysquire.ai/t/attempt_live_captcha_123";
+    const captchaCloseRuntime = new ReplToolRuntime({
+      ...delayedTransport,
+      openReplSession: async () => ({
+        sessionId: "sess_captcha_preserve",
+        observation: {
+          driver: "squirewright",
+          status: "needs_owner_action",
+          needsOwnerAction: {
+            status: "needs_owner_action",
+            reason: "captcha_challenge_wall",
+            kind: "hcaptcha",
+            detail: "vision_unreadable",
+            frameHost: "newassets.hcaptcha.com",
+            shareUrl,
+          },
+        },
+      }),
+      rpc: async (req) => {
+        if (req.method === "page.shareStatus") {
+          return {
+            rpcVersion: 1 as const,
+            ok: true,
+            result: { active: shareActive, shareUrl },
+            receipt: {
+              version: 1,
+              callId: "rc_share_status",
+              method: "page.shareStatus",
+              status: "ok",
+              principal: { agentId: "a", clientId: "c" },
+              startedAt: 0,
+              finishedAt: 0,
+            },
+          };
+        }
+        return await forwarder.rpc(req);
+      },
+      closeReplSession: async () => {
+        closeSkippedCalls += 1;
+        return { closed: true };
+      },
+    });
+    cleanups.push(() => captchaCloseRuntime.closeAll());
+
+    const preserved = await captchaCloseRuntime.execute({
+      url: "https://accounts.shopify.com/lookup",
+      code: "return 'hit_captcha';",
+      close: true,
+    });
+    expect(preserved.ok).toBe(true);
+    expect(preserved.closed).toBe(false);
+    expect(closeSkippedCalls).toBe(0);
+    expect(preserved.status).toBe("needs_owner_action");
+    expect(preserved.needsOwnerAction).toMatchObject({
+      status: "needs_owner_action",
+      reason: "captcha_challenge_wall",
+      kind: "hcaptcha",
+      detail: "vision_unreadable",
+      frameHost: "newassets.hcaptcha.com",
+      shareUrl,
+    });
+
+    // Once the live share has already ended (`active: false`), `close: true` proceeds normally.
+    shareActive = false;
+    const closedAfterShareEnded = await captchaCloseRuntime.execute({
+      url: "https://accounts.shopify.com/lookup",
+      code: "return 'after_share_ended';",
+      close: true,
+    });
+    expect(closedAfterShareEnded.ok).toBe(true);
+    expect(closedAfterShareEnded.closed).toBe(true);
+    expect(closeSkippedCalls).toBe(1);
   });
 
   it("enforces timeout, crash recovery, and output truncation via the repl MCP tool", async () => {

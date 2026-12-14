@@ -73,12 +73,54 @@ export function isRecaptchaCheckboxFrameUrl(rawUrl: string): boolean {
   }
 }
 
+function extractHcaptchaFrameParam(url: URL): string | null {
+  const fromSearch = url.searchParams.get("frame")?.trim().toLowerCase();
+  if (fromSearch !== undefined && fromSearch.length > 0) return fromSearch;
+  const hash = url.hash.startsWith("#") ? url.hash.slice(1) : url.hash;
+  if (hash.length === 0) return null;
+  const fromHash = new URLSearchParams(hash).get("frame")?.trim().toLowerCase();
+  return fromHash !== undefined && fromHash.length > 0 ? fromHash : null;
+}
+
+/**
+ * Passive background/auxiliary CAPTCHA frames (score-mode / invisible anchors,
+ * Cloudflare Turnstile companion telemetry frames) that are neither clickable
+ * checkbox widgets nor hard interactive challenge walls.
+ */
+export function isPassiveCaptchaAnchorFrameUrl(rawUrl: string): boolean {
+  if (!isCaptchaFrameUrl(rawUrl)) return false;
+  try {
+    const url = new URL(rawUrl);
+    if (
+      /^\/recaptcha\/(?:api2|enterprise)\/anchor\/?$/i.test(url.pathname) &&
+      url.searchParams.get("size")?.toLowerCase() === "invisible"
+    ) {
+      return true;
+    }
+    if (/hcaptcha/i.test(url.hostname) && extractHcaptchaFrameParam(url) === "checkbox-invisible") {
+      return true;
+    }
+    if (
+      /(?:^|\.)challenges\.cloudflare\.com$/i.test(url.hostname) &&
+      /^\/cdn-cgi\/challenge-platform\/(?:h\/[a-z0-9_-]+\/)?(?:cmg|pat)(?:\/|$)/i.test(url.pathname)
+    ) {
+      return true;
+    }
+  } catch {
+    return false;
+  }
+  return false;
+}
+
 export function captchaWidgetKindForFrameUrl(rawUrl: string): CaptchaKind | null {
   if (isRecaptchaCheckboxFrameUrl(rawUrl)) return "recaptcha";
   if (!isCaptchaFrameUrl(rawUrl)) return null;
   try {
     const url = new URL(rawUrl);
     if (/hcaptcha/i.test(url.hostname)) {
+      const frameParam = extractHcaptchaFrameParam(url);
+      if (frameParam === "checkbox") return "hcaptcha";
+      if (frameParam === "challenge" || frameParam === "checkbox-invisible") return null;
       return /challenge/i.test(`${url.pathname}${url.search}${url.hash}`) ? null : "hcaptcha";
     }
     if (/(?:^|\.)challenges\.cloudflare\.com$/i.test(url.hostname)) {
@@ -96,8 +138,11 @@ export function captchaVisionProviderForFrameUrl(rawUrl: string): CaptchaVisionP
   try {
     const url = new URL(rawUrl);
     if (/^\/recaptcha\/(?:api2|enterprise)\/bframe\/?$/.test(url.pathname)) return "recaptcha";
-    if (/hcaptcha/i.test(url.hostname) && /challenge/i.test(`${url.pathname}${url.search}${url.hash}`)) {
-      return "hcaptcha";
+    if (/hcaptcha/i.test(url.hostname)) {
+      const frameParam = extractHcaptchaFrameParam(url);
+      if (frameParam === "challenge") return "hcaptcha";
+      if (frameParam === "checkbox" || frameParam === "checkbox-invisible") return null;
+      if (/challenge/i.test(`${url.pathname}${url.search}${url.hash}`)) return "hcaptcha";
     }
   } catch {
     return null;
@@ -120,6 +165,8 @@ export interface CaptchaFrameClassification {
   visionProvider?: CaptchaVisionProvider | null;
   /** Frame may host a slider / press-and-hold gate (probed, never treated as a wall). */
   sliderHost?: boolean;
+  /** Passive background/auxiliary frame (invisible anchor, Turnstile companion); never a wall. */
+  passiveAnchor?: boolean;
 }
 
 export interface DetectedCaptchaWidget {
@@ -298,6 +345,7 @@ function defaultClassifyFrameUrl(url: string): CaptchaFrameClassification {
     checkboxKind: captchaWidgetKindForFrameUrl(url),
     visionProvider: captchaVisionProviderForFrameUrl(url),
     sliderHost: isSliderHostFrameUrl(url),
+    passiveAnchor: isPassiveCaptchaAnchorFrameUrl(url),
   };
 }
 
@@ -323,6 +371,7 @@ export function detectTier1CaptchaWidgets(
       continue;
     }
     if (!c.isCaptcha) continue;
+    if (c.passiveAnchor === true) continue;
     if (c.checkboxKind !== null) {
       checkboxWidgets.push({ kind: c.checkboxKind, frame });
     } else if (c.visionProvider) {

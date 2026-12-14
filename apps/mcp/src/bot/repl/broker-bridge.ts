@@ -1405,6 +1405,17 @@ function captchaServiceName(pageUrl: string): string {
   return "a sign-up";
 }
 
+/** Extract only the lowercase hostname from a URL for scrubbed diagnostic logging. */
+function scrubHostFromUrl(rawUrl: string | undefined): string | undefined {
+  if (rawUrl === undefined || rawUrl.length === 0) return undefined;
+  try {
+    const host = new URL(rawUrl).hostname.toLowerCase();
+    return host.length > 0 ? host : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 /**
  * Privileged broker-side RPC dispatcher for an unprivileged REPL worker.
  */
@@ -1652,9 +1663,30 @@ export class ReplBrokerBridge {
    */
   async escalateCaptchaOwnerAction(
     handle: PageHandle & { readonly docGen: DocumentGeneration },
-    captcha: { readonly kind: string; readonly reason: string; readonly pageUrl: string },
+    captcha: {
+      readonly kind: string;
+      readonly reason: string;
+      readonly pageUrl: string;
+      readonly detail?: string;
+      readonly frameUrl?: string;
+      readonly attempts?: number;
+    },
     signal: AbortSignal,
   ): Promise<{ shareUrl?: string; expiresAt?: string; relayUrl?: string; attemptId?: string }> {
+    const scrubbedDetail =
+      captcha.detail !== undefined
+        ? this.authority.ceremonyGate.scrubValue(captcha.detail)
+        : undefined;
+    const frameHost = scrubHostFromUrl(captcha.frameUrl);
+    const pageHost = scrubHostFromUrl(captcha.pageUrl);
+    process.stderr.write(
+      `[browser-broker] captcha escalate session=${this.sessionId} kind=${captcha.kind} reason=${captcha.reason}` +
+        (scrubbedDetail !== undefined ? ` detail=${scrubbedDetail}` : "") +
+        (captcha.attempts !== undefined ? ` attempts=${captcha.attempts}` : "") +
+        (frameHost !== undefined ? ` frameHost=${frameHost}` : "") +
+        (pageHost !== undefined ? ` pageHost=${pageHost}` : "") +
+        "\n",
+    );
     let shared: LiveShareStarted | undefined;
     let relayUrl: string | undefined;
     let attemptId: string | undefined;
@@ -2646,6 +2678,9 @@ export class ReplBrokerBridge {
         code?: string;
         message?: string;
         reason?: string;
+        kind?: string;
+        detail?: string;
+        frameHost?: string;
         shareUrl?: string;
         approvalKind?: BrokerCallReceipt["approvalKind"];
         approvalExpiresAt?: string;
@@ -2694,6 +2729,16 @@ export class ReplBrokerBridge {
         extra?.reason !== undefined
           ? this.authority.ceremonyGate.scrubValue(extra.reason)
           : undefined;
+      const scrubbedKind =
+        extra?.kind !== undefined ? this.authority.ceremonyGate.scrubValue(extra.kind) : undefined;
+      const scrubbedDetail =
+        extra?.detail !== undefined
+          ? this.authority.ceremonyGate.scrubValue(extra.detail)
+          : undefined;
+      const scrubbedFrameHost =
+        extra?.frameHost !== undefined
+          ? this.authority.ceremonyGate.scrubValue(extra.frameHost)
+          : undefined;
       const receipt: BrokerCallReceipt = {
         version: 1,
         callId,
@@ -2729,6 +2774,9 @@ export class ReplBrokerBridge {
         ...(scrubbedCode !== undefined ? { code: scrubbedCode } : {}),
         ...(scrubbedMessage !== undefined ? { message: scrubbedMessage } : {}),
         ...(scrubbedReason !== undefined ? { reason: scrubbedReason } : {}),
+        ...(scrubbedKind !== undefined ? { kind: scrubbedKind } : {}),
+        ...(scrubbedDetail !== undefined ? { detail: scrubbedDetail } : {}),
+        ...(scrubbedFrameHost !== undefined ? { frameHost: scrubbedFrameHost } : {}),
         ...(extra?.shareUrl !== undefined ? { shareUrl: extra.shareUrl } : {}),
       };
       this.receipts.push(receipt);
@@ -3077,9 +3125,17 @@ export class ReplBrokerBridge {
                     navCaptchaChallenge = scrubCaptchaVisionChallenge(captcha.challenge);
                   }
                   if (captcha.status === "needs_owner_action") {
+                    const frameHost = scrubHostFromUrl(captcha.frameUrl);
                     const escalation = await this.escalateCaptchaOwnerAction(
                       updated.handle,
-                      { kind: captcha.kind, reason: captcha.reason, pageUrl: updated.url },
+                      {
+                        kind: captcha.kind,
+                        reason: captcha.reason,
+                        pageUrl: updated.url,
+                        frameUrl: captcha.frameUrl,
+                        attempts: captcha.attempts,
+                        ...(captcha.detail !== undefined ? { detail: captcha.detail } : {}),
+                      },
                       signal,
                     );
                     return {
@@ -3087,8 +3143,10 @@ export class ReplBrokerBridge {
                       status: "needs_owner_action" as const,
                       reason: captcha.reason,
                       kind: captcha.kind,
+                      ...(captcha.detail !== undefined ? { detail: captcha.detail } : {}),
                       attempts: captcha.attempts,
                       frameUrl: scrubPlannerVisibleUrl(captcha.frameUrl, true),
+                      ...(frameHost !== undefined ? { frameHost } : {}),
                       contextId: updated.handle.contextId,
                       pageId: updated.handle.pageId,
                       docGen: updated.handle.docGen,
@@ -3133,8 +3191,10 @@ export class ReplBrokerBridge {
               status: "needs_owner_action";
               reason: string;
               kind: string;
+              detail?: string;
               attempts: number;
               frameUrl: string;
+              frameHost?: string;
               contextId: string;
               pageId: string;
               docGen: number;
@@ -3147,14 +3207,19 @@ export class ReplBrokerBridge {
               code: "needs_owner_action",
               reason: ownerAction.reason,
               message: ownerAction.reason,
+              kind: ownerAction.kind,
+              ...(ownerAction.detail !== undefined ? { detail: ownerAction.detail } : {}),
+              ...(ownerAction.frameHost !== undefined ? { frameHost: ownerAction.frameHost } : {}),
               ...(ownerAction.shareUrl !== undefined ? { shareUrl: ownerAction.shareUrl } : {}),
             });
             const payload = this.authority.ceremonyGate.scrubValue({
               status: "needs_owner_action" as const,
               reason: ownerAction.reason,
               kind: ownerAction.kind,
+              ...(ownerAction.detail !== undefined ? { detail: ownerAction.detail } : {}),
               attempts: ownerAction.attempts,
               frameUrl: ownerAction.frameUrl,
+              ...(ownerAction.frameHost !== undefined ? { frameHost: ownerAction.frameHost } : {}),
               contextId: ownerAction.contextId,
               pageId: ownerAction.pageId,
               docGen: ownerAction.docGen,
@@ -3293,9 +3358,17 @@ export class ReplBrokerBridge {
                     clickCaptchaChallenge = scrubCaptchaVisionChallenge(captcha.challenge);
                   }
                   if (captcha.status === "needs_owner_action") {
+                    const frameHost = scrubHostFromUrl(captcha.frameUrl);
                     const escalation = await this.escalateCaptchaOwnerAction(
                       live.handle,
-                      { kind: captcha.kind, reason: captcha.reason, pageUrl: live.url },
+                      {
+                        kind: captcha.kind,
+                        reason: captcha.reason,
+                        pageUrl: live.url,
+                        frameUrl: captcha.frameUrl,
+                        attempts: captcha.attempts,
+                        ...(captcha.detail !== undefined ? { detail: captcha.detail } : {}),
+                      },
                       signal,
                     );
                     return {
@@ -3303,8 +3376,10 @@ export class ReplBrokerBridge {
                       status: "needs_owner_action" as const,
                       reason: captcha.reason,
                       kind: captcha.kind,
+                      ...(captcha.detail !== undefined ? { detail: captcha.detail } : {}),
                       attempts: captcha.attempts,
                       frameUrl: scrubPlannerVisibleUrl(captcha.frameUrl, true),
+                      ...(frameHost !== undefined ? { frameHost } : {}),
                       contextId: live.handle.contextId,
                       pageId: live.handle.pageId,
                       docGen: live.handle.docGen,
@@ -3354,8 +3429,10 @@ export class ReplBrokerBridge {
               status: "needs_owner_action";
               reason: string;
               kind: string;
+              detail?: string;
               attempts: number;
               frameUrl: string;
+              frameHost?: string;
               contextId: string;
               pageId: string;
               docGen: number;
@@ -3368,14 +3445,19 @@ export class ReplBrokerBridge {
               code: "needs_owner_action",
               reason: ownerAction.reason,
               message: ownerAction.reason,
+              kind: ownerAction.kind,
+              ...(ownerAction.detail !== undefined ? { detail: ownerAction.detail } : {}),
+              ...(ownerAction.frameHost !== undefined ? { frameHost: ownerAction.frameHost } : {}),
               ...(ownerAction.shareUrl !== undefined ? { shareUrl: ownerAction.shareUrl } : {}),
             });
             const payload = this.authority.ceremonyGate.scrubValue({
               status: "needs_owner_action" as const,
               reason: ownerAction.reason,
               kind: ownerAction.kind,
+              ...(ownerAction.detail !== undefined ? { detail: ownerAction.detail } : {}),
               attempts: ownerAction.attempts,
               frameUrl: ownerAction.frameUrl,
+              ...(ownerAction.frameHost !== undefined ? { frameHost: ownerAction.frameHost } : {}),
               contextId: ownerAction.contextId,
               pageId: ownerAction.pageId,
               docGen: ownerAction.docGen,
@@ -3713,12 +3795,28 @@ export class ReplBrokerBridge {
                   const escalationKey = `${handle.pageId}:${String(handle.docGen)}`;
                   if (captcha?.status === "needs_owner_action" && !this.observeCaptchaEscalations.has(escalationKey)) {
                     this.observeCaptchaEscalations.add(escalationKey);
+                    const frameHost = scrubHostFromUrl(captcha.frameUrl);
                     const escalation = await this.escalateCaptchaOwnerAction(
                       handle,
-                      { kind: captcha.kind, reason: captcha.reason, pageUrl: pageInfo.url },
+                      {
+                        kind: captcha.kind,
+                        reason: captcha.reason,
+                        pageUrl: pageInfo.url,
+                        frameUrl: captcha.frameUrl,
+                        attempts: captcha.attempts,
+                        ...(captcha.detail !== undefined ? { detail: captcha.detail } : {}),
+                      },
                       signal,
                     );
-                    captchaOwnerAction = { status: "needs_owner_action", reason: captcha.reason, kind: captcha.kind, ...escalation };
+                    captchaOwnerAction = {
+                      status: "needs_owner_action",
+                      reason: captcha.reason,
+                      kind: captcha.kind,
+                      ...(captcha.detail !== undefined ? { detail: captcha.detail } : {}),
+                      attempts: captcha.attempts,
+                      ...(frameHost !== undefined ? { frameHost } : {}),
+                      ...escalation,
+                    };
                   }
                 }
               }

@@ -201,6 +201,33 @@ export class BrokerTakeoverCoordinator {
     };
   }
 
+  private async revokeAttempt(
+    api: TakeoverApiAdapter,
+    attemptId: string,
+    sessionId: string,
+    reason: string,
+  ): Promise<void> {
+    process.stderr.write(
+      `[browser-broker] revoked takeover ${attemptId} reason=${reason} session=${sessionId}\n`,
+    );
+    await api.revokeTakeover(attemptId, sessionId).catch(() => undefined);
+  }
+
+  getActiveForSession(sessionId: string): {
+    readonly attemptId?: string;
+    readonly expiresAtMs: number;
+    readonly expiresAt: string;
+  } | null {
+    this.pruneExpired();
+    const entry = this.activeBySession.get(sessionId);
+    if (entry === undefined || entry.completed || entry.starting) return null;
+    return {
+      ...(entry.attemptId !== undefined ? { attemptId: entry.attemptId } : {}),
+      expiresAtMs: entry.expiresAtMs,
+      expiresAt: entry.expiresAt,
+    };
+  }
+
   private pruneExpired(): void {
     const nowMs = this.now();
     for (const [key, entry] of this.activeByKey.entries()) {
@@ -283,9 +310,12 @@ export class BrokerTakeoverCoordinator {
               if (this.isEntryEnded(existing)) {
                 // Best-effort cleanup if the server reserved `clientAttemptId`
                 // before the HTTP transport errored.
-                await upgradeApi
-                  .revokeTakeover(clientAttemptId, existing.ownerSessionId)
-                  .catch(() => undefined);
+                await this.revokeAttempt(
+                  upgradeApi,
+                  clientAttemptId,
+                  existing.ownerSessionId,
+                  "takeover_ended_during_upgrade_notify",
+                );
                 return false;
               }
               throw error;
@@ -294,13 +324,19 @@ export class BrokerTakeoverCoordinator {
               // Owner handed back while notification was pending — revoke the
               // reserved attempt (and our clientAttemptId if distinct) so a
               // dead handoff link can never be redeemed.
-              await upgradeApi
-                .revokeTakeover(res.attempt_id, existing.ownerSessionId)
-                .catch(() => undefined);
+              await this.revokeAttempt(
+                upgradeApi,
+                res.attempt_id,
+                existing.ownerSessionId,
+                "takeover_ended_during_upgrade_notify",
+              );
               if (res.attempt_id !== clientAttemptId) {
-                await upgradeApi
-                  .revokeTakeover(clientAttemptId, existing.ownerSessionId)
-                  .catch(() => undefined);
+                await this.revokeAttempt(
+                  upgradeApi,
+                  clientAttemptId,
+                  existing.ownerSessionId,
+                  "takeover_ended_during_upgrade_notify",
+                );
               }
               return false;
             }
@@ -379,7 +415,9 @@ export class BrokerTakeoverCoordinator {
 
     const prevForSession = this.activeBySession.get(req.sessionId);
     if (prevForSession !== undefined && prevForSession.key !== key && !prevForSession.completed) {
-      await this.completeForSession(req.sessionId, { revoke: true }).catch(() => undefined);
+      await this.completeForSession(req.sessionId, { revoke: true, reason: "replaced" }).catch(
+        () => undefined,
+      );
     }
 
     const entry: ActiveCoalescedTakeover = {
@@ -440,13 +478,19 @@ export class BrokerTakeoverCoordinator {
           .then(
             async (res) => {
               if (this.isEntryEnded(entry)) {
-                await initialApi
-                  .revokeTakeover(res.attempt_id, entry.ownerSessionId)
-                  .catch(() => undefined);
+                await this.revokeAttempt(
+                  initialApi,
+                  res.attempt_id,
+                  entry.ownerSessionId,
+                  "takeover_ended_during_notify",
+                );
                 if (res.attempt_id !== clientAttemptId) {
-                  await initialApi
-                    .revokeTakeover(clientAttemptId, entry.ownerSessionId)
-                    .catch(() => undefined);
+                  await this.revokeAttempt(
+                    initialApi,
+                    clientAttemptId,
+                    entry.ownerSessionId,
+                    "takeover_ended_during_notify",
+                  );
                 }
                 return null;
               }
@@ -454,9 +498,12 @@ export class BrokerTakeoverCoordinator {
             },
             async (error) => {
               if (this.isEntryEnded(entry)) {
-                await initialApi
-                  .revokeTakeover(clientAttemptId, entry.ownerSessionId)
-                  .catch(() => undefined);
+                await this.revokeAttempt(
+                  initialApi,
+                  clientAttemptId,
+                  entry.ownerSessionId,
+                  "takeover_ended_during_notify",
+                );
                 return null;
               }
               throw error;
@@ -617,7 +664,7 @@ export class BrokerTakeoverCoordinator {
 
   async completeForSession(
     sessionId: string,
-    options: { readonly revoke?: boolean } = {},
+    options: { readonly revoke?: boolean; readonly reason?: string } = {},
   ): Promise<void> {
     const entry = this.activeBySession.get(sessionId);
     if (entry === undefined || entry.starting) return;
@@ -630,11 +677,10 @@ export class BrokerTakeoverCoordinator {
     for (const wake of entry.waiters) wake();
     entry.waiters.clear();
     if (options.revoke !== false) {
+      const reason = options.reason ?? "unspecified";
       const revokes: Array<Promise<void>> = [];
       if (entry.api !== null && entry.attemptId !== undefined) {
-        revokes.push(
-          entry.api.revokeTakeover(entry.attemptId, entry.ownerSessionId).catch(() => undefined),
-        );
+        revokes.push(this.revokeAttempt(entry.api, entry.attemptId, entry.ownerSessionId, reason));
       }
       if (
         entry.pendingNotifyApi !== null &&
@@ -642,9 +688,12 @@ export class BrokerTakeoverCoordinator {
         entry.pendingAttemptId !== entry.attemptId
       ) {
         revokes.push(
-          entry.pendingNotifyApi
-            .revokeTakeover(entry.pendingAttemptId, entry.ownerSessionId)
-            .catch(() => undefined),
+          this.revokeAttempt(
+            entry.pendingNotifyApi,
+            entry.pendingAttemptId,
+            entry.ownerSessionId,
+            reason,
+          ),
         );
       }
       if (revokes.length > 0) {

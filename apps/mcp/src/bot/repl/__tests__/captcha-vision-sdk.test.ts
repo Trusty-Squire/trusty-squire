@@ -167,14 +167,39 @@ describe("vision CAPTCHA broker + SDK wiring", () => {
     expect(tileTarget.frame?.frameUrl).not.toContain("SITEKEY");
     expect(mock.hookCalls.at(-1)).toEqual({ screenshotsBlocked: false, lastClick: target });
 
-    const fenced = await broker.rpc(
-      principal,
-      { rpcVersion: 1, sessionId, method: "page.click", params: { target, preRevealFence: true } },
-      "req_click_fenced",
-    );
-    expect(mock.hookCalls.at(-1)?.screenshotsBlocked).toBe(true);
-    expect((fenced.result as { status?: string; reason?: string }).status).toBe("needs_owner_action");
-    expect((fenced.result as { captchaVisionChallenge?: unknown }).captchaVisionChallenge).toBeUndefined();
+    const stderrSpy = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+    try {
+      const fenced = await broker.rpc(
+        principal,
+        { rpcVersion: 1, sessionId, method: "page.click", params: { target, preRevealFence: true } },
+        "req_click_fenced",
+      );
+      expect(mock.hookCalls.at(-1)?.screenshotsBlocked).toBe(true);
+      expect(fenced.result).toMatchObject({
+        status: "needs_owner_action",
+        reason: "captcha_challenge_wall",
+        kind: "image_grid",
+        detail: "restricted_mode_active",
+        frameHost: "www.google.com",
+      });
+      expect((fenced.result as { captchaVisionChallenge?: unknown }).captchaVisionChallenge).toBeUndefined();
+      expect(fenced.receipt).toMatchObject({
+        status: "needs_owner_action",
+        reason: "captcha_challenge_wall",
+        kind: "image_grid",
+        detail: "restricted_mode_active",
+        frameHost: "www.google.com",
+      });
+      const logged = stderrSpy.mock.calls.map(([chunk]) => String(chunk)).join("");
+      expect(logged).toContain("captcha escalate");
+      expect(logged).toContain("kind=image_grid");
+      expect(logged).toContain("reason=captcha_challenge_wall");
+      expect(logged).toContain("detail=restricted_mode_active");
+      expect(logged).toContain("frameHost=www.google.com");
+      expect(logged).not.toContain("SITEKEY");
+    } finally {
+      stderrSpy.mockRestore();
+    }
   });
 
   it("page.observe retries a Turnstile checkbox that rendered after landing", async () => {

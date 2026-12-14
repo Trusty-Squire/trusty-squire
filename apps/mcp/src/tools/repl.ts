@@ -148,9 +148,27 @@ function landingOwnerAction(
     (typeof needsUser?.share_url === "string" && needsUser.share_url.length > 0
       ? needsUser.share_url
       : undefined);
+  const kind =
+    (typeof direct?.kind === "string" && direct.kind.length > 0 ? direct.kind : undefined) ??
+    (typeof needsUser?.kind === "string" && needsUser.kind.length > 0 ? needsUser.kind : undefined);
+  const detail =
+    (typeof direct?.detail === "string" && direct.detail.length > 0 ? direct.detail : undefined) ??
+    (typeof needsUser?.detail === "string" && needsUser.detail.length > 0
+      ? needsUser.detail
+      : undefined);
+  const frameHost =
+    (typeof direct?.frameHost === "string" && direct.frameHost.length > 0
+      ? direct.frameHost
+      : undefined) ??
+    (typeof needsUser?.frame_host === "string" && needsUser.frame_host.length > 0
+      ? needsUser.frame_host
+      : undefined);
   return {
     status: "needs_owner_action",
     reason,
+    ...(kind !== undefined ? { kind } : {}),
+    ...(detail !== undefined ? { detail } : {}),
+    ...(frameHost !== undefined ? { frameHost } : {}),
     ...(shareUrl !== undefined ? { shareUrl } : {}),
     receiptId,
   };
@@ -180,6 +198,9 @@ function extractNeedsOwnerAction(
       const action: NeedsOwnerActionStatus = {
         status: "needs_owner_action",
         reason: r.reason ?? r.message ?? "owner_action_required",
+        ...(r.kind !== undefined ? { kind: r.kind } : {}),
+        ...(r.detail !== undefined ? { detail: r.detail } : {}),
+        ...(r.frameHost !== undefined ? { frameHost: r.frameHost } : {}),
         ...(r.shareUrl !== undefined ? { shareUrl: r.shareUrl } : {}),
         receiptId: r.callId,
       };
@@ -202,6 +223,11 @@ function extractNeedsOwnerAction(
     return {
       status: "needs_owner_action",
       reason: typeof value.reason === "string" ? value.reason : "owner_action_required",
+      ...(typeof value.kind === "string" && value.kind.length > 0 ? { kind: value.kind } : {}),
+      ...(typeof value.detail === "string" && value.detail.length > 0 ? { detail: value.detail } : {}),
+      ...(typeof value.frameHost === "string" && value.frameHost.length > 0
+        ? { frameHost: value.frameHost }
+        : {}),
       ...(typeof value.shareUrl === "string" ? { shareUrl: value.shareUrl } : {}),
       receiptId:
         typeof value.receiptId === "string"
@@ -469,12 +495,64 @@ export class ReplToolRuntime {
       ctx.signal?.removeEventListener("abort", onAbort);
     }
 
-    // 4. Optional teardown when caller passed `close: true`. Keep both the
+    // 4. Compute owner-action status BEFORE optional `close: true` teardown so
+    //    a live share-backed escalation (e.g. CAPTCHA handoff) is never revoked
+    //    milliseconds after notifying the owner.
+    let closed = false;
+    let sessionExpired = false;
+    let closeError: { readonly code: string; readonly message: string } | undefined;
+    const receipts = [...preTurnReceipts, ...turn.receipts];
+    let needsOwnerAction = extractNeedsOwnerAction(turn.value, receipts, openOwnerAction);
+    // Linkless owner action (e.g. vault_locked) still pending if the reported
+    // share link turns out to be dead.
+    const linklessFallback = extractNeedsOwnerAction(turn.value, receipts, openOwnerAction, true);
+    if (
+      needsOwnerAction !== undefined &&
+      needsOwnerAction.shareUrl !== undefined &&
+      sessionId.length > 0 &&
+      this.transport.rpc !== undefined
+    ) {
+      try {
+        const statusReply = await this.transport.rpc(
+          { sessionId, method: "page.shareStatus", params: {} },
+          `${requestId}:share-status`,
+          ctx.signal,
+        );
+        // A share that ended, or was replaced by one with a different link,
+        // leaves the reported link dead.
+        if (
+          statusReply.ok &&
+          isRecord(statusReply.result) &&
+          (statusReply.result.active === false ||
+            (typeof statusReply.result.shareUrl === "string" &&
+              statusReply.result.shareUrl !== needsOwnerAction.shareUrl))
+        ) {
+          needsOwnerAction = linklessFallback;
+        } else if (!statusReply.ok && statusReply.error?.code === "stale_lease") {
+          needsOwnerAction = undefined;
+          sessionExpired = true;
+          closed = true;
+        }
+      } catch (err) {
+        if (err instanceof BrokerRefusal && err.code === "stale_lease") {
+          needsOwnerAction = undefined;
+          sessionExpired = true;
+          closed = true;
+        }
+      }
+      if (sessionExpired) {
+        this.hostPromises.delete(sessionId);
+        await host.close().catch(() => undefined);
+      }
+    }
+
+    // 5. Optional teardown when caller passed `close: true`, skipped if a live
+    //    share-backed owner handoff is active on this session. Keep both the
     //    closing marker and host entry in place until worker + broker teardown
     //    settle so an overlapping turn cannot spawn another worker during close.
-    let closed = false;
-    let closeError: { readonly code: string; readonly message: string } | undefined;
-    if (args.close === true) {
+    const preserveLiveShareHandoff =
+      needsOwnerAction !== undefined && needsOwnerAction.shareUrl !== undefined;
+    if (args.close === true && !closed && !preserveLiveShareHandoff) {
       this.closingSessions.add(sessionId);
       try {
         await host.close().catch(() => undefined);
@@ -514,53 +592,6 @@ export class ReplToolRuntime {
       } finally {
         this.hostPromises.delete(sessionId);
         this.closingSessions.delete(sessionId);
-      }
-    }
-
-    let sessionExpired = false;
-    const receipts = [...preTurnReceipts, ...turn.receipts];
-    let needsOwnerAction = extractNeedsOwnerAction(turn.value, receipts, openOwnerAction);
-    // Linkless owner action (e.g. vault_locked) still pending if the reported
-    // share link turns out to be dead.
-    const linklessFallback = extractNeedsOwnerAction(turn.value, receipts, openOwnerAction, true);
-    if (
-      !closed &&
-      needsOwnerAction !== undefined &&
-      needsOwnerAction.shareUrl !== undefined &&
-      sessionId.length > 0 &&
-      this.transport.rpc !== undefined
-    ) {
-      try {
-        const statusReply = await this.transport.rpc(
-          { sessionId, method: "page.shareStatus", params: {} },
-          `${requestId}:share-status`,
-          ctx.signal,
-        );
-        // A share that ended, or was replaced by one with a different link,
-        // leaves the reported link dead.
-        if (
-          statusReply.ok &&
-          isRecord(statusReply.result) &&
-          (statusReply.result.active === false ||
-            (typeof statusReply.result.shareUrl === "string" &&
-              statusReply.result.shareUrl !== needsOwnerAction.shareUrl))
-        ) {
-          needsOwnerAction = linklessFallback;
-        } else if (!statusReply.ok && statusReply.error?.code === "stale_lease") {
-          needsOwnerAction = undefined;
-          sessionExpired = true;
-          closed = true;
-        }
-      } catch (err) {
-        if (err instanceof BrokerRefusal && err.code === "stale_lease") {
-          needsOwnerAction = undefined;
-          sessionExpired = true;
-          closed = true;
-        }
-      }
-      if (sessionExpired) {
-        this.hostPromises.delete(sessionId);
-        await host.close().catch(() => undefined);
       }
     }
     if (closed || sessionExpired) this.profiles.delete(sessionId);
