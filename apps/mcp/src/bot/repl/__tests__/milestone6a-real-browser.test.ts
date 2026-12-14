@@ -8,6 +8,7 @@ import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import { WebSocket } from "ws";
 import {
   openSession,
   supportsBrokerClientSdkV1,
@@ -196,16 +197,27 @@ describe.runIf(CHROME_BINARY !== null)(
     });
 
     it("escalates mid-flow CAPTCHA challenge wall after click to needs_owner_action + session-bound page.share() + handback + fresh observe", async () => {
+      let resolveChallengeHit!: () => void;
+      const challengeResolvedByOwner = new Promise<void>((resolve) => {
+        resolveChallengeHit = resolve;
+      });
       const server = await startServer((req, res) => {
+        if (req.url === "/challenge-resolved") {
+          resolveChallengeHit();
+          res.writeHead(204);
+          res.end();
+          return;
+        }
         if (req.url === "/captcha-wall") {
           res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
           res.end(`<!doctype html><html><body><div>Select all traffic lights</div></body></html>`);
           return;
         }
         res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
-        res.end(`<!doctype html><html><body>
+        res.end(`<!doctype html><html><body style="margin:0">
           <h1>Sign Up</h1>
           <button id="signup-btn">Sign Up</button>
+          <button id="owner-solve-btn" style="display:none;position:fixed;left:0;top:0;width:240px;height:140px;z-index:9999">Verify Human</button>
           <div id="mount"></div>
           <script>
             document.getElementById("signup-btn").addEventListener("click", () => {
@@ -215,19 +227,26 @@ describe.runIf(CHROME_BINARY !== null)(
               f.style.width = "320px";
               f.style.height = "240px";
               document.getElementById("mount").appendChild(f);
+              document.getElementById("owner-solve-btn").style.display = "block";
             });
             window.__resolveChallenge = () => {
               document.getElementById("challenge-frame")?.remove();
+              document.getElementById("owner-solve-btn").style.display = "none";
               const done = document.createElement("button");
               done.id = "post-captcha-continue";
               done.textContent = "Continue to Dashboard";
               document.getElementById("mount").appendChild(done);
+              void fetch("/challenge-resolved");
             };
+            document.getElementById("owner-solve-btn").addEventListener("click", () => {
+              window.__resolveChallenge();
+            });
           </script>
         </body></html>`);
       });
       cleanups.push(() => server.close());
 
+      let gatewayPort = 0;
       const broker = new OperatorBroker({
         registryBaseUrl: "https://registry.trustysquire.test",
         squirewrightHeadless: true,
@@ -237,10 +256,13 @@ describe.runIf(CHROME_BINARY !== null)(
             checkboxKind: null,
           }),
         },
-        shareTunnelFactory: async () => ({
-          url: "https://share.trustysquire.test/live/cap-1",
-          close: async () => undefined,
-        }),
+        shareTunnelFactory: async (port) => {
+          gatewayPort = port;
+          return {
+            url: "https://share.trustysquire.test/live/cap-1",
+            close: async () => undefined,
+          };
+        },
       });
       cleanups.push(() => broker.shutdown());
 
@@ -273,10 +295,61 @@ describe.runIf(CHROME_BINARY !== null)(
       const shared = await session.share({ reason: "Solve mid-flow signup CAPTCHA" });
       expect(shared.ok).toBe(true);
       expect(shared.receipt.status).toBe("needs_owner_action");
-      expect(String(shared.result?.shareUrl)).toMatch(/^https:\/\/share\.trustysquire\.test\/s\//);
+      const shareUrl = String(shared.result?.shareUrl);
+      expect(shareUrl).toMatch(/^https:\/\/share\.trustysquire\.test\/s\//);
+      expect(gatewayPort).toBeGreaterThan(0);
 
-      // Simulate owner solving the CAPTCHA wall in the browser.
-      await session.rpc("page.evaluate", { expression: "window.__resolveChallenge()" });
+      // While human holds control during takeover share, agent page.evaluate MUST fail closed.
+      const blockedEval = await session.rpc("page.evaluate", {
+        expression: "window.__resolveChallenge()",
+      });
+      expect(blockedEval.ok).toBe(false);
+      expect(blockedEval.error?.code).toBe("human_control_active");
+
+      // Owner redeems the single-use ticket through ShareGateway and resolves the CAPTCHA via live-share input.
+      const parsedShareUrl = new URL(shareUrl);
+      const localShareUrl = `http://127.0.0.1:${gatewayPort}${parsedShareUrl.pathname}`;
+      const ticketRes = await fetch(localShareUrl);
+      expect(ticketRes.status).toBe(200);
+      const shareCookie = (ticketRes.headers.get("set-cookie") ?? "").split(";")[0]!;
+      expect(shareCookie).toContain("ts_share_session=");
+      const viewerWs = new WebSocket(`ws://127.0.0.1:${gatewayPort}${parsedShareUrl.pathname}stream`, {
+        headers: {
+          cookie: shareCookie,
+          origin: parsedShareUrl.origin,
+        },
+      });
+      cleanups.push(async () => {
+        try {
+          viewerWs.close();
+        } catch {
+          // Ignore close errors.
+        }
+      });
+      const firstFrameReady = new Promise<void>((resolve, reject) => {
+        viewerWs.once("error", reject);
+        viewerWs.on("message", (raw) => {
+          try {
+            const msg = JSON.parse(String(raw)) as { type?: string };
+            if (msg.type === "frame") resolve();
+          } catch {
+            // Ignore non-JSON messages.
+          }
+        });
+      });
+      await new Promise<void>((resolve, reject) => {
+        viewerWs.once("open", () => resolve());
+        viewerWs.once("error", reject);
+      });
+      await firstFrameReady;
+      viewerWs.send(JSON.stringify({ type: "pointer", phase: "down", button: "left", x: 0.08, y: 0.08 }));
+      viewerWs.send(JSON.stringify({ type: "pointer", phase: "up", button: "left", x: 0.08, y: 0.08 }));
+      await Promise.race([
+        challengeResolvedByOwner,
+        new Promise<never>((_, reject) =>
+          setTimeout(() => reject(new Error("Owner live-share click did not resolve CAPTCHA")), 5_000),
+        ),
+      ]);
 
       const stopped = await session.stopShare();
       expect(stopped.ok).toBe(true);

@@ -830,7 +830,10 @@ describe.skipIf(!CHROMIUM_EXECUTABLE)(
         forwarder = new OperatorForwarder(socketPath, testGuard);
         replRuntime = new ReplToolRuntime(forwarder);
 
-        // 1. Open session on /login, start page.share, connect real WebSocket viewer, then run vault.login.
+        // 1. Open session on /login, start page.share, connect real WebSocket viewer via
+        //    ShareGateway's single-use cookie + Origin handshake, verify same-session vault.login
+        //    refuses fail-closed during human takeover, and verify an exclusive ceremony on
+        //    another session immediately closes the active viewer before secret fill.
         const loginUrl = `${fixtureOrigin}/login`;
         const opened = await replRuntime.execute({
           ephemeral: true,
@@ -839,9 +842,19 @@ describe.skipIf(!CHROMIUM_EXECUTABLE)(
         });
         expect(opened.ok).toBe(true);
         const shareUrl = opened.needsOwnerAction!.shareUrl!;
-        const wsUrl = shareUrl.replace(/^http:/, "ws:") + "stream";
+        const ticketRes = await fetch(shareUrl);
+        expect(ticketRes.status).toBe(200);
+        const shareCookie = (ticketRes.headers.get("set-cookie") ?? "").split(";")[0]!;
+        expect(shareCookie).toContain("ts_share_session=");
+        expect((await fetch(shareUrl)).status).toBe(410);
 
-        const viewer = new WebSocket(wsUrl);
+        const wsUrl = shareUrl.replace(/^http:/, "ws:") + "stream";
+        const viewer = new WebSocket(wsUrl, {
+          headers: {
+            cookie: shareCookie,
+            origin: new URL(shareUrl).origin,
+          },
+        });
         let viewerClosed = false;
         const viewerClosedPromise = new Promise<void>((resolveClose) => {
           viewer.once("close", () => {
@@ -858,9 +871,33 @@ describe.skipIf(!CHROMIUM_EXECUTABLE)(
           viewer.once("message", () => resolveMsg());
         });
 
-        // Start a secret-bearing vault.login ceremony: active viewer MUST be ended before fill!
-        const loginTurn = await replRuntime.execute({
+        // Same-session vault.login during active human takeover MUST refuse fail-closed.
+        const sameSessionLogin = await replRuntime.execute({
           sessionId: opened.sessionId!,
+          code: `
+            const h = await page.handle();
+            return await vault.login({
+              contextId: h.contextId,
+              pageId: h.pageId,
+              docGen: h.docGen,
+              credentialId: "cred_login",
+              topOrigin: ${JSON.stringify(fixtureOrigin)},
+              fields: {
+                usernameTarget: { kind: "selector", selector: "#user" },
+                passwordTarget: { kind: "selector", selector: "#pass" },
+              },
+            });
+          `,
+        });
+        expect(sameSessionLogin.ok).toBe(false);
+        expect(sameSessionLogin.error?.code).toBe("human_control_active");
+        expect(viewerClosed).toBe(false);
+
+        // Start a secret-bearing vault.login ceremony on another session: broker-wide
+        // ceremonyGate MUST end the active live-share viewer before secret fill!
+        const loginTurn = await replRuntime.execute({
+          ephemeral: true,
+          url: loginUrl,
           code: `
             const h = await page.handle();
             const res = await vault.login({
@@ -884,6 +921,11 @@ describe.skipIf(!CHROMIUM_EXECUTABLE)(
           new Promise<void>((r) => setTimeout(r, 3_000)),
         ]);
         expect(viewerClosed).toBe(true);
+        await replRuntime.execute({
+          sessionId: opened.sessionId!,
+          code: "return true;",
+          close: true,
+        });
 
         // 2. Tunnel loss on an ephemeral session releases the share pin so idle expiry reaps the broker session.
         tunnelAlive = true;
@@ -928,10 +970,15 @@ describe.skipIf(!CHROMIUM_EXECUTABLE)(
         if (existsSync(DIST_BIN)) {
           const dyingTunnelSocket = join(workRoot, "broker-dying-tunnel.sock");
           let dyingTunnelAlive = true;
+          let dyingTunnelLaunches = 0;
           const dyingBroker = new OperatorBroker({
             registryBaseUrl: "https://registry.m2.test",
             profilesRootDir,
             shareTunnelFactory: async (port) => {
+              dyingTunnelLaunches += 1;
+              if (dyingTunnelLaunches > 1) {
+                throw new Error("tunnel_recovery_unavailable");
+              }
               dyingTunnelAlive = true;
               setTimeout(() => {
                 dyingTunnelAlive = false;
@@ -993,10 +1040,15 @@ describe.skipIf(!CHROMIUM_EXECUTABLE)(
           resetBrokerBrowserCustodyForTest(expiringCustody);
           const expiringSocket = join(workRoot, "broker-expiring-share.sock");
           let expiringTunnelAlive = true;
+          let expiringTunnelLaunches = 0;
           const expiringBroker = new OperatorBroker({
             registryBaseUrl: "https://registry.m2.test",
             profilesRootDir: join(workRoot, "expiring-profiles"),
             shareTunnelFactory: async (port) => {
+              expiringTunnelLaunches += 1;
+              if (expiringTunnelLaunches > 1) {
+                throw new Error("tunnel_recovery_unavailable");
+              }
               expiringTunnelAlive = true;
               setTimeout(() => {
                 expiringTunnelAlive = false;

@@ -1270,6 +1270,38 @@ describe("Model B Phase 1 — Live share security, popup adoption, cookie journa
     // The recovered ticket URL opens cleanly while the dead token returns 404.
     expect((await fetch(started.url)).status).toBe(404);
     expect((await fetch(recoveredUrls[0]!)).status).toBe(200);
+
+    // 3. When tunnel recovery returns an already-dead tunnel (`alive() === false`),
+    //    ShareGateway rejects it and notifies `onTunnelDied` instead of looping.
+    let deadLoopAlive = true;
+    const deadLoopGateway = new ShareGateway({
+      tunnelFactory: async (port) => ({
+        url: `http://127.0.0.1:${port}`,
+        alive: () => deadLoopAlive,
+        close: async () => undefined,
+      }),
+    });
+    cleanups.push(() => deadLoopGateway.close());
+    let deadLoopDied = 0;
+    const deadLoopProvider = createSquirewrightLiveShareProvider(fake.driver, {
+      gateway: deadLoopGateway,
+      onTunnelDied: () => {
+        deadLoopDied += 1;
+      },
+    });
+    cleanups.push(async () => {
+      await deadLoopProvider.stopShare();
+    });
+    await deadLoopProvider.startShare({
+      handle: {
+        contextId: asOpaqueContextId("c-rec"),
+        pageId,
+        docGen: asDocumentGeneration(1),
+      },
+    });
+    deadLoopAlive = false;
+    await vi.waitFor(() => expect(deadLoopDied).toBe(1), { timeout: 2_000 });
+    expect(deadLoopProvider.isShareLive?.()).toBe(false);
   });
 
   it("discards queued input from a replaced socket, drops stale popup fallback frames, and follows the popup opener chain", async () => {
