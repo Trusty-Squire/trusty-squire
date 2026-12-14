@@ -27,6 +27,10 @@ import {
 } from "../../request-cancellation.js";
 import { readGmailVerification, type GmailVerificationReader } from "../../gmail-verification.js";
 import {
+  readGoogleProfileIdentity,
+  type GoogleProfileLookup,
+} from "../../google-profile-identity.js";
+import {
   buildProfileProviderIdentities,
   discoverGitHubAccounts,
   discoverGoogleAccounts,
@@ -3790,6 +3794,50 @@ export class SquirewrightDriver implements ReplDriverBackend {
       github: gh.github,
       activeGitHubUsername: gh.activeGitHubUsername,
     };
+  }
+
+  /** Broker-only Google profile reader for `page.fillIdentity`. Fetches the
+   * account's My Account pages in a private background tab bound to the
+   * profile's cookie jar; values never leave the broker. */
+  async readGoogleProfileIdentity(
+    account: DiscoveredGoogleAccount,
+    signal?: AbortSignal,
+    options?: {
+      readonly myAccountOrigin?: string;
+      readonly budgetMs?: number;
+      readonly perRequestTimeoutMs?: number;
+    },
+  ): Promise<GoogleProfileLookup> {
+    const budgetMs = Math.max(100, options?.budgetMs ?? 10_000);
+    const perRequestTimeoutMs = Math.max(100, options?.perRequestTimeoutMs ?? 5_000);
+    const expiresAt = Date.now() + budgetMs;
+    const deadline = signal
+      ? AbortSignal.any([signal, AbortSignal.timeout(budgetMs)])
+      : AbortSignal.timeout(budgetMs);
+    const tab = await this.newPage({ background: true });
+    const handle = { contextId: tab.handle.contextId, pageId: tab.handle.pageId };
+    try {
+      return await withOperatorRequestContext(deadline, () =>
+        readGoogleProfileIdentity(
+          async (url) => {
+            const remainingMs = expiresAt - Date.now();
+            if (deadline.aborted || remainingMs <= 0) return null;
+            return await this.fetchText(handle, url, Math.min(perRequestTimeoutMs, remainingMs));
+          },
+          account,
+          {
+            ...(options?.myAccountOrigin !== undefined
+              ? { myAccountOrigin: options.myAccountOrigin }
+              : {}),
+            signal: deadline,
+          },
+        ),
+      );
+    } catch {
+      return { status: "unavailable", reason: "profile_unreadable" };
+    } finally {
+      await this.closePage(handle).catch(() => undefined);
+    }
   }
 
   /** Broker-only reader. A background tab in the profile's default context

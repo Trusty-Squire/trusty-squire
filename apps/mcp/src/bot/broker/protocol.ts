@@ -390,6 +390,7 @@ export type BrokerRpcMethod =
   | "page.navigate"
   | "page.click"
   | "page.type"
+  | "page.fillIdentity"
   | "page.select"
   | "page.press"
   | "page.scroll"

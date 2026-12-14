@@ -58,6 +58,11 @@ import {
 import { captureHostHints } from "../vault/capture-hosts.js";
 import { BrokerRefusal } from "../broker/refusal.js";
 import {
+  GOOGLE_IDENTITY_FIELDS,
+  googleIdentityFillOutcome,
+  type GoogleProfileLookup,
+} from "../google-profile-identity.js";
+import {
   verificationSite,
   type GmailVerificationOptions,
   type GmailVerificationReader,
@@ -290,6 +295,14 @@ export interface ReplBrokerBridgeOptions {
     contextId: OpaqueContextId;
     read: (signal: AbortSignal) => Promise<ProfileProviderIdentities>;
   };
+  /** Broker-only Google profile resolver for `page.fillIdentity`. */
+  googleProfile?: {
+    contextId: OpaqueContextId;
+    resolve: (
+      request: { readonly account?: string },
+      signal: AbortSignal,
+    ) => Promise<GoogleProfileLookup>;
+  };
   liveShare?: ReplLiveShareProvider;
   /** Optional human/agent share input arbitration hook (reuses `withAgentShareControl`). */
   withAgentAction?: <T>(action: () => Promise<T>, signal?: AbortSignal) => Promise<T>;
@@ -379,6 +392,19 @@ const typeSchema = z
     target: opaqueDriverTargetSchema,
     text: z.string(),
     sealed: z.boolean().optional(),
+  })
+  .strict();
+const fillIdentitySchema = z
+  .object({
+    ...pageScopedBase,
+    target: opaqueDriverTargetSchema,
+    field: z.enum(GOOGLE_IDENTITY_FIELDS),
+    /** Caller-supplied value; always wins over the Google profile. */
+    value: z.string().min(1).max(500).optional(),
+    /** Google account email to read; defaults to the account the signup uses. */
+    account: z.string().min(3).max(320).optional(),
+    /** Choose the value in a `<select>` instead of typing it. */
+    select: z.boolean().optional(),
   })
   .strict();
 const selectSchema = z
@@ -1390,6 +1416,7 @@ export class ReplBrokerBridge {
   private readonly vault: ReplVaultProvider;
   private readonly gmail: ReplBrokerBridgeOptions["gmail"];
   private readonly identities: ReplBrokerBridgeOptions["identities"];
+  private readonly googleProfile: ReplBrokerBridgeOptions["googleProfile"];
   private readonly liveShare?: ReplLiveShareProvider;
   private readonly withAgentAction?: <T>(
     action: () => Promise<T>,
@@ -1975,6 +2002,7 @@ export class ReplBrokerBridge {
     this.vault = options.vault;
     this.gmail = options.gmail;
     this.identities = options.identities;
+    this.googleProfile = options.googleProfile;
     if (options.liveShare !== undefined) this.liveShare = options.liveShare;
     if (options.withAgentAction !== undefined) this.withAgentAction = options.withAgentAction;
     if (options.notifyHeightenedAuth !== undefined) {
@@ -2730,6 +2758,7 @@ export class ReplBrokerBridge {
         method === "page.navigate" ||
         method === "page.click" ||
         method === "page.type" ||
+        method === "page.fillIdentity" ||
         method === "page.select" ||
         method === "page.press" ||
         method === "page.scroll" ||
@@ -3394,6 +3423,80 @@ export class ReplBrokerBridge {
                 ceremonyEpochBefore: epochBefore,
               });
               return { typed: true };
+            },
+            { serialize: true, signal: callSignal },
+          );
+          break;
+        }
+
+        case "page.fillIdentity": {
+          const parsed = fillIdentitySchema.parse(rawParams);
+          if (parsed.value !== undefined && containsForbiddenCardToken(parsed.value)) {
+            throw new BrokerRefusal(
+              "forbidden_card_token",
+              "Per-digit and raw card tokens ({{pan:N}}, {{cvv:N}}) are disallowed in vNext REPL; use vault.pay()",
+            );
+          }
+          result = await this.authority.executeFencedRpc(
+            this.principal,
+            this.sessionId,
+            async (signal) => {
+              const epochBefore = this.authority.ceremonyGate.ceremonyEpoch;
+              this.assertNotFenced(signal);
+              const { pageInfo, handle } = await this.resolveAndBindPage(parsed);
+              this.assertNotFenced(signal);
+              receiptContextId = handle.contextId;
+              receiptPageId = handle.pageId;
+              receiptDocGen = handle.docGen;
+              let value: string;
+              let source: "caller" | "google_profile";
+              if (parsed.value !== undefined) {
+                value = parsed.value;
+                source = "caller";
+              } else {
+                const lookup: GoogleProfileLookup =
+                  this.googleProfile === undefined ||
+                  handle.contextId !== this.googleProfile.contextId
+                    ? { status: "unavailable", reason: "ephemeral_context" }
+                    : await this.googleProfile.resolve(
+                        parsed.account !== undefined ? { account: parsed.account } : {},
+                        signal,
+                      );
+                this.assertNotFenced(signal);
+                const outcome = googleIdentityFillOutcome(lookup, parsed.field);
+                if (outcome.kind === "needs_value") {
+                  return { status: "needs_value", field: parsed.field, reason: outcome.reason };
+                }
+                value = outcome.value;
+                source = "google_profile";
+              }
+              const target = normalizeTarget(parsed.target);
+              try {
+                await this.runAgentBrowserAction(async () => {
+                  if (parsed.select === true) {
+                    await this.driver.select(target, value, handle);
+                  } else {
+                    await this.driver.type(target, value, false, handle);
+                  }
+                }, signal);
+              } catch (err) {
+                // Never let a profile value escape through an error message.
+                if (
+                  source === "google_profile" &&
+                  err instanceof Error &&
+                  err.message.includes(value)
+                ) {
+                  const redacted = err.message.split(value).join("[redacted]");
+                  throw err instanceof BrokerRefusal
+                    ? new BrokerRefusal(err.code, redacted)
+                    : new Error(redacted);
+                }
+                throw err;
+              }
+              await this.revalidateLiveDelivery(handle, pageInfo.origin, {
+                ceremonyEpochBefore: epochBefore,
+              });
+              return { status: "filled", field: parsed.field, source };
             },
             { serialize: true, signal: callSignal },
           );

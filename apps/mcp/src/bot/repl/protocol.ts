@@ -125,6 +125,7 @@ export const replRpcMethodSchema: z.ZodType<BrokerRpcMethod> = z.enum([
   "page.navigate",
   "page.click",
   "page.type",
+  "page.fillIdentity",
   "page.select",
   "page.press",
   "page.scroll",
