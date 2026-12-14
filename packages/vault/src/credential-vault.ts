@@ -174,7 +174,12 @@ import type {
   VaultAuditType,
   VaultRequester,
 } from "./types.js";
-import { CredentialSlotConflictError, VAULT_AUDIT_TYPES } from "./types.js";
+import {
+  CredentialConcurrentModificationError,
+  CredentialSlotConflictError,
+  VAULT_AUDIT_TYPES,
+} from "./types.js";
+import { isTotpFieldName } from "./totp-parse.js";
 
 // The audit `purpose` every approval-gated agent reveal is recorded under.
 // One constant so the API route, the vault, and the tests cannot drift.
@@ -833,6 +838,174 @@ export class CredentialVault implements VaultClient {
       ...(attribution !== undefined ? { attribution, purpose: attribution.purpose } : {}),
     });
     return { field_names: fieldNames };
+  }
+
+  // Web-only: add or overwrite one field (such as `totp_secret`) without
+  // requiring the caller to re-supply existing fields like `login`/`password`.
+  // Uses optimistic compare-and-swap so a concurrent password rotation is
+  // preserved rather than overwritten, and commits optional metadata updates
+  // (such as initial `require_vouchflow_for_2fa`) in the same atomic write.
+  async setField(
+    reference: string,
+    accountId: string,
+    name: string,
+    value: string,
+    optionsOrAttribution?:
+      | VaultAuditAttribution
+      | {
+          attribution?: VaultAuditAttribution;
+          updateMetadata?: (
+            currentMetadata: Record<string, unknown>,
+            context: { hadTotpBefore: boolean; fieldNames: string[] },
+          ) => Record<string, unknown> | undefined;
+        },
+  ): Promise<{ field_names: string[]; rotated_at: string; metadata: Record<string, unknown> }> {
+    const fieldName = name.trim();
+    if (fieldName.length === 0) {
+      throw new Error("field name must not be empty");
+    }
+    const opts =
+      optionsOrAttribution !== undefined && "purpose" in optionsOrAttribution
+        ? { attribution: optionsOrAttribution }
+        : (optionsOrAttribution ?? {});
+    const maxAttempts = 4;
+    for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+      const record = await this.deps.store.findActive(reference);
+      if (record === null || record.account_id !== accountId) {
+        throw new CredentialNotFoundError(reference);
+      }
+      const hadTotpBefore = record.field_names.some((f) => isTotpFieldName(f));
+      const current = await this.decryptFields(record);
+      // When storing canonical `totp_secret`, clear any legacy TOTP aliases so
+      // only one seed exists on the credential.
+      const next: Record<string, string> = {};
+      for (const [k, v] of Object.entries(current)) {
+        if (isTotpFieldName(fieldName) && isTotpFieldName(k) && k !== fieldName) {
+          continue;
+        }
+        next[k] = v;
+      }
+      next[fieldName] = value;
+      const fieldNames = Object.keys(next);
+      const nextMetadata = opts.updateMetadata?.(record.metadata, {
+        hadTotpBefore,
+        fieldNames,
+      });
+      const now = this.now();
+      const env = await this.encryptFields(reference, accountId, next);
+      if (typeof this.deps.store.replaceSecretIfUnchanged === "function") {
+        const status = await this.deps.store.replaceSecretIfUnchanged(
+          reference,
+          {
+            ciphertext: record.ciphertext,
+            ...(nextMetadata !== undefined ? { metadata: record.metadata } : {}),
+          },
+          {
+            ...env,
+            field_names: fieldNames,
+            rotatedAt: now,
+            ...(nextMetadata !== undefined ? { metadata: nextMetadata } : {}),
+          },
+        );
+        if (status === "conflict") continue;
+      } else {
+        await this.deps.store.replaceSecret(reference, {
+          ...env,
+          field_names: fieldNames,
+          rotatedAt: now,
+        });
+      }
+      await this.recordAudit(
+        accountId,
+        isTotpFieldName(fieldName) ? VAULT_AUDIT_TYPES.totpUpdated : VAULT_AUDIT_TYPES.rotated,
+        {
+          reference,
+          requester: "user",
+          label: record.label,
+          ...(opts.attribution !== undefined
+            ? { attribution: opts.attribution, purpose: opts.attribution.purpose }
+            : {}),
+        },
+      );
+      return {
+        field_names: fieldNames,
+        rotated_at: now.toISOString(),
+        metadata: nextMetadata ?? record.metadata,
+      };
+    }
+    throw new CredentialConcurrentModificationError(reference);
+  }
+
+  // Web-only: remove one or more named fields (e.g. TOTP seed) while keeping
+  // all remaining fields intact. Uses compare-and-swap to preserve concurrent
+  // password rotations and refuses if removal would leave zero fields.
+  async removeFields(
+    reference: string,
+    accountId: string,
+    names: readonly string[],
+    attribution?: VaultAuditAttribution,
+  ): Promise<{ field_names: string[]; removed: boolean; rotated_at: string | null }> {
+    const removeSet = new Set(names.map((n) => n.trim().toLowerCase()).filter(Boolean));
+    if (removeSet.size === 0) {
+      throw new Error("at least one field name is required");
+    }
+    const maxAttempts = 4;
+    for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+      const record = await this.deps.store.findActive(reference);
+      if (record === null || record.account_id !== accountId) {
+        throw new CredentialNotFoundError(reference);
+      }
+      const current = await this.decryptFields(record);
+      const remaining: Record<string, string> = {};
+      let removedAny = false;
+      for (const [k, v] of Object.entries(current)) {
+        if (removeSet.has(k.toLowerCase())) {
+          removedAny = true;
+        } else {
+          remaining[k] = v;
+        }
+      }
+      if (!removedAny) {
+        return { field_names: Object.keys(current), removed: false, rotated_at: null };
+      }
+      const fieldNames = Object.keys(remaining);
+      if (fieldNames.length === 0) {
+        throw new Error("cannot remove all fields from credential");
+      }
+      const now = this.now();
+      const env = await this.encryptFields(reference, accountId, remaining);
+      if (typeof this.deps.store.replaceSecretIfUnchanged === "function") {
+        const status = await this.deps.store.replaceSecretIfUnchanged(
+          reference,
+          { ciphertext: record.ciphertext },
+          {
+            ...env,
+            field_names: fieldNames,
+            rotatedAt: now,
+          },
+        );
+        if (status === "conflict") continue;
+      } else {
+        await this.deps.store.replaceSecret(reference, {
+          ...env,
+          field_names: fieldNames,
+          rotatedAt: now,
+        });
+      }
+      const allTotp = [...removeSet].every((n) => isTotpFieldName(n));
+      await this.recordAudit(
+        accountId,
+        allTotp ? VAULT_AUDIT_TYPES.totpRemoved : VAULT_AUDIT_TYPES.rotated,
+        {
+          reference,
+          requester: "user",
+          label: record.label,
+          ...(attribution !== undefined ? { attribution, purpose: attribution.purpose } : {}),
+        },
+      );
+      return { field_names: fieldNames, removed: true, rotated_at: now.toISOString() };
+    }
+    throw new CredentialConcurrentModificationError(reference);
   }
 
   async retrieve(

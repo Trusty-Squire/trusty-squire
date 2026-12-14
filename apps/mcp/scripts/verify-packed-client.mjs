@@ -333,24 +333,28 @@ const mockApiServer = http.createServer((req, res) => {
     );
     return;
   }
-  if (req.url === "/v1/vault/browser-fill" && req.method === "POST") {
+  if (req.url === "/v1/vault/browser-otp" && req.method === "POST") {
     const chunks = [];
     req.on("data", (c) => chunks.push(c));
     req.on("end", () => {
       const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+      const code = generateTotpCode(TOTP_SEED);
       const encrypted = publicEncrypt(
         {
           key: body.encrypted_response_public_key,
           padding: constants.RSA_PKCS1_OAEP_PADDING,
           oaepHash: "sha256",
         },
-        Buffer.from(TOTP_SEED, "utf8"),
+        Buffer.from(code, "utf8"),
       ).toString("base64");
       res.writeHead(200, { "content-type": "application/json" });
       res.end(
         JSON.stringify({
+          status: "available",
           reference: "vault://acct_packed/totp/1",
-          encrypted_fields: { totp_secret: encrypted },
+          encrypted_code: encrypted,
+          valid_until: new Date(Date.now() + 30_000).toISOString(),
+          period: 30,
         }),
       );
     });

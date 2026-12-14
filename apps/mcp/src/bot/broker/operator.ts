@@ -6,7 +6,12 @@ import {
   type ExternalBrowserCellHandle,
 } from "./custody.js";
 import { z } from "zod";
-import { ApiCallError, ApiClient, type ApiClientConfig } from "../../api-client.js";
+import {
+  ApiCallError,
+  ApiClient,
+  parseAccountPreferencesResponse,
+  type ApiClientConfig,
+} from "../../api-client.js";
 import { setServingAccountId } from "../../session-guard.js";
 import { BrokerAuthority, type BrokerPrincipal } from "./authority.js";
 import type { CeremonyGate } from "./ceremony-gate.js";
@@ -516,6 +521,10 @@ export class OperatorBroker implements BrokerTransportPort {
   private readonly vaultFetchPolicyLoadError?: BrokerRefusal;
   private readonly apis = new Map<string, Map<string, ApiClient>>();
   private readonly observedAccountProxy = new Map<string, boolean>();
+  private readonly observedAccountInboxOtp = new Map<
+    string,
+    { allowed: boolean; revision: number }
+  >();
   private readonly replBridges = new Map<string, ReplBridgeEntry>();
   private readonly requestControllers = new Map<
     string,
@@ -1520,6 +1529,39 @@ export class OperatorBroker implements BrokerTransportPort {
     }
   }
 
+  private async isAccountInboxOtpAllowed(
+    api: ApiClient | null,
+    accountId: string | undefined,
+    signal: AbortSignal,
+  ): Promise<boolean> {
+    const cacheKey = accountId ?? "__default__";
+    if (api === null || typeof api.getAccountPreferences !== "function") {
+      return this.observedAccountInboxOtp.get(cacheKey)?.allowed !== false;
+    }
+    try {
+      const rawResponse: unknown = await api.getAccountPreferences({ signal, timeoutMs: 3_000 });
+      const parsed = parseAccountPreferencesResponse(rawResponse);
+      const { consent_operator_inbox_otp: allowed, revision } = parsed.preferences;
+      const latest = this.observedAccountInboxOtp.get(cacheKey);
+      if (latest !== undefined && revision < latest.revision) {
+        return latest.allowed;
+      }
+      if (latest !== undefined && revision === latest.revision && latest.allowed === false) {
+        return false;
+      }
+      this.observedAccountInboxOtp.set(cacheKey, { allowed, revision });
+      return allowed;
+    } catch {
+      if (signal.aborted) {
+        throw signal.reason;
+      }
+      if (this.observedAccountInboxOtp.get(cacheKey)?.allowed === false) {
+        return false;
+      }
+      return true;
+    }
+  }
+
   private async openSquirewrightSession(
     principal: BrokerPrincipal,
     input: z.infer<typeof openSchema>,
@@ -2035,6 +2077,14 @@ export class OperatorBroker implements BrokerTransportPort {
         };
 
         const readSessionGmail: GmailVerificationReader = async (kind, origin, options, signal) => {
+          const inboxOtpAllowed = await this.isAccountInboxOtpAllowed(
+            sessionApi,
+            sessionAccountId ?? undefined,
+            signal,
+          );
+          if (!inboxOtpAllowed) {
+            return { status: "disabled" };
+          }
           let effectiveOptions = options;
           if (
             options.accounts === undefined &&

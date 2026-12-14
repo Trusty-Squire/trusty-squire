@@ -59,7 +59,8 @@ export const playbooksTool: Tool<z.infer<typeof actions>> = {
       return {
         ok: false,
         error: "consent_required",
-        message: "Enable registry sharing via npx @trusty-squire/mcp settings.",
+        message:
+          "Enable Playbook publishing in https://trustysquire.ai/vault/settings (or run npx @trusty-squire/mcp settings).",
       };
     }
     const snippet = args.action === "publish" ? inspectSnippet(args.code) : undefined;

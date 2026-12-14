@@ -18,11 +18,7 @@ import {
 } from "./bot/request-cancellation.js";
 import { buildToolRegistry, findTool } from "./tools/index.js";
 import { inputJsonSchema } from "./tools/input-json-schema.js";
-import {
-  ReplToolRuntime,
-  type ReplCapableForwarder,
-  type ReplToolInput,
-} from "./tools/repl.js";
+import { ReplToolRuntime, type ReplCapableForwarder, type ReplToolInput } from "./tools/repl.js";
 import type { WireReplWorkerHostOptions } from "./bot/repl/worker-host.js";
 import type { SessionData } from "./session.js";
 import {
@@ -225,7 +221,9 @@ export async function buildServer(
     const replProfile = replArgs === undefined ? undefined : replRuntime.profileFor(replArgs);
     const accountProfile = replProfile?.accountProfile ?? profile;
     const guard =
-      accountProfile === profile ? sessionGuard : (guardForProfile?.(accountProfile) ?? sessionGuard);
+      accountProfile === profile
+        ? sessionGuard
+        : (guardForProfile?.(accountProfile) ?? sessionGuard);
     if (guard !== undefined) {
       const report = await guard.inspect();
       if (report.problem !== null) {
@@ -285,11 +283,13 @@ export async function buildServer(
           : withOperatorRequestContext(
               composed.signal,
               async () =>
-                await withServingAccountId(accountId, async () =>
-                  await tool.handler(parsed.data, callApi, {
-                    signal: composed.signal,
-                    notifyUser,
-                  }),
+                await withServingAccountId(
+                  accountId,
+                  async () =>
+                    await tool.handler(parsed.data, callApi, {
+                      signal: composed.signal,
+                      notifyUser,
+                    }),
                 ),
               undefined,
               { operationId },
@@ -361,7 +361,49 @@ function hasImagePayload(
   return typeof rec.mime_type === "string" && typeof rec.data_base64 === "string";
 }
 
-function toolResultContent(result: unknown) {
+// A captcha challenge carries a cropped PNG the agent must see: attach it as an
+// image block and drop its base64 from the JSON (also from a copy the snippet
+// returned in `value`).
+function withoutChallengeImage(value: unknown): unknown {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return value;
+  const rec = value as Record<string, unknown>;
+  const challenge = rec.captchaVisionChallenge;
+  if (typeof challenge !== "object" || challenge === null) return value;
+  const { image, ...rest } = challenge as Record<string, unknown>;
+  if (typeof image !== "object" || image === null) return value;
+  const imageMeta = { ...(image as Record<string, unknown>) };
+  delete imageMeta.base64;
+  return { ...rec, captchaVisionChallenge: { ...rest, image: imageMeta } };
+}
+
+export function toolResultContent(result: unknown) {
+  const challengeImage =
+    typeof result === "object" && result !== null
+      ? (
+          (result as Record<string, unknown>).captchaVisionChallenge as
+            | { image?: { base64?: unknown; mimeType?: unknown } }
+            | undefined
+        )?.image
+      : undefined;
+  if (typeof challengeImage?.base64 === "string" && challengeImage.base64.length > 0) {
+    const stripped = withoutChallengeImage(result) as Record<string, unknown>;
+    const meta =
+      "value" in stripped
+        ? { ...stripped, value: withoutChallengeImage(stripped.value) }
+        : stripped;
+    return {
+      structuredContent: meta,
+      content: [
+        { type: "text" as const, text: compactToolResultText(meta) },
+        {
+          type: "image" as const,
+          data: challengeImage.base64,
+          mimeType:
+            typeof challengeImage.mimeType === "string" ? challengeImage.mimeType : "image/png",
+        },
+      ],
+    };
+  }
   if (hasImagePayload(result)) {
     const { image, ...meta } = result;
     return {

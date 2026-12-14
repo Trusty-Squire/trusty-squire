@@ -12,7 +12,7 @@ export interface GmailVerificationOptions {
 
 export type GmailVerificationResult =
   | { readonly status: "available"; readonly value: string }
-  | { readonly status: "unavailable" | "ambiguous" | "signed_out" };
+  | { readonly status: "unavailable" | "ambiguous" | "signed_out" | "disabled" };
 
 export type GmailVerificationReader = (
   kind: "code" | "link",

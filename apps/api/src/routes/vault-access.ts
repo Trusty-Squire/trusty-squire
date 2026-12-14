@@ -14,7 +14,7 @@
 import { z } from "zod";
 import { constants, publicEncrypt } from "node:crypto";
 import type { FastifyPluginAsync, FastifyReply, FastifyRequest } from "fastify";
-import { AllowlistViolationError, CredentialNotFoundError } from "@trusty-squire/vault";
+import { AllowlistViolationError, CredentialNotFoundError, isTotpFieldName } from "@trusty-squire/vault";
 import type { ApiDeps } from "../services/deps.js";
 import { HttpProxyExecutor, ProxyError } from "../services/http-proxy.js";
 import { resolveCredentialForAccount } from "../services/credential-resolution.js";
@@ -90,7 +90,7 @@ function unwrapQuotedHeaderNames(headers: Record<string, string>): Record<string
   return Object.fromEntries(entries);
 }
 
-function normaliseHost(raw: string): string | null {
+export function normaliseHost(raw: string): string | null {
   let host = raw.trim().toLowerCase();
   if (host.length === 0) return null;
   host = host.replace(/^[a-z][a-z0-9+.-]*:\/\//, "");
@@ -101,7 +101,7 @@ function normaliseHost(raw: string): string | null {
   return host;
 }
 
-function metadataStringArray(value: unknown): string[] {
+export function metadataStringArray(value: unknown): string[] {
   return Array.isArray(value) ? value.filter((v): v is string => typeof v === "string") : [];
 }
 
@@ -112,7 +112,7 @@ function metadataStringArray(value: unknown): string[] {
 // browser-fill on `type` alone rejected valid login credentials with a spurious
 // 400 unsupported_credential_type (#326), forcing plaintext password typing.
 // Check both signals; auth_strategy is authoritative.
-function isUsernamePasswordCredential(selected: {
+export function isUsernamePasswordCredential(selected: {
   type?: string | null;
   metadata?: Record<string, unknown>;
 }): boolean {
@@ -146,7 +146,7 @@ const TWO_LABEL_PUBLIC_SUFFIXES: ReadonlySet<string> = new Set([
   "herokuapp.com",
 ]);
 
-function loginHostMatches(pattern: string, host: string): boolean {
+export function loginHostMatches(pattern: string, host: string): boolean {
   if (pattern.startsWith("*.")) {
     const suffix = pattern.slice(2);
     if (suffix.split(".").length < 2 || TWO_LABEL_PUBLIC_SUFFIXES.has(suffix)) return false;
@@ -156,7 +156,7 @@ function loginHostMatches(pattern: string, host: string): boolean {
   return host === pattern;
 }
 
-function encryptBrowserFillField(value: string, publicKeyPem: string): string {
+export function encryptBrowserFillField(value: string, publicKeyPem: string): string {
   return publicEncrypt(
     {
       key: publicKeyPem,
@@ -358,6 +358,12 @@ export const registerVaultAccessRoute: FastifyPluginAsync<{
       return;
     }
     const data = parsed.data;
+    // Never ship long-lived TOTP seeds down to a local broker via browser-fill.
+    // Ephemeral TOTP codes must be computed server-side via POST /v1/vault/browser-otp.
+    if (data.fields.some((field) => isTotpFieldName(field))) {
+      reply.code(400).send({ error: "totp_must_use_browser_otp" });
+      return;
+    }
     const selected = await resolveCredential(
       auth.account_id,
       {

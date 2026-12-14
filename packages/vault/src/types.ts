@@ -12,6 +12,13 @@ export class CredentialSlotConflictError extends Error {
   }
 }
 
+export class CredentialConcurrentModificationError extends Error {
+  constructor(reference: string) {
+    super(`credential modified concurrently: ${reference}`);
+    this.name = "CredentialConcurrentModificationError";
+  }
+}
+
 export interface CredentialRecord {
   id: string;
   reference: string;
@@ -68,6 +75,25 @@ export interface CredentialStore {
       rotatedAt: Date;
     },
   ): Promise<void>;
+  // Compare-and-swap secret (and optional metadata) replacement keyed on the
+  // exact previously read ciphertext (and optional metadata). Prevents a
+  // concurrent password rotation from being overwritten by a single-field edit
+  // and commits initial TOTP seed + policy metadata atomically.
+  replaceSecretIfUnchanged?(
+    reference: string,
+    expected: {
+      ciphertext: Buffer;
+      metadata?: Record<string, unknown>;
+    },
+    payload: {
+      ciphertext: Buffer;
+      encrypted_dek: Buffer;
+      account_kek_blob: Buffer;
+      field_names: string[];
+      rotatedAt: Date;
+      metadata?: Record<string, unknown>;
+    },
+  ): Promise<"updated" | "conflict">;
   listByAccount(accountId: string): Promise<CredentialRecord[]>;
   // Every credential the account ever held, soft-deleted included —
   // the complete-history read for GDPR export. Newest first.
@@ -203,6 +229,8 @@ export interface VaultAuditPayload {
   // Egress-grant lifecycle (grant_minted / grant_revoked events).
   grant_id?: string;
   revoke_attempt_nonce?: string;
+  // Server-derived TOTP release mode (metadata only — never a seed or code).
+  totp_mode?: "auto" | "vouchflow";
 }
 
 /** Complete new writes and make pre-attribution JSON rows legible on read. */
@@ -272,6 +300,10 @@ export const VAULT_AUDIT_TYPES = {
   // spend the referenced credential through the injecting proxy.
   grantMinted: "vault.grant_minted",
   grantRevoked: "vault.grant_revoked",
+  // Server-derived TOTP lifecycle (metadata only — never a seed or code).
+  totpReleased: "vault.totp_released",
+  totpUpdated: "vault.credential_totp_updated",
+  totpRemoved: "vault.credential_totp_removed",
 } as const;
 export type VaultAuditType = (typeof VAULT_AUDIT_TYPES)[keyof typeof VAULT_AUDIT_TYPES];
 

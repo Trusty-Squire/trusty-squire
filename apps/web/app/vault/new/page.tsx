@@ -5,6 +5,8 @@ import { useRouter } from "next/navigation";
 import { AppShell } from "../../components/AppShell";
 import { CardEntry } from "../../components/CardEntry";
 import { CredentialFields, type FieldsResult } from "../../components/CredentialFields";
+import { TotpInput } from "../../components/TotpInput";
+import { validateTotpSecret } from "@trusty-squire/vault/totp";
 import { deriveLoginTarget, parseHostList } from "../../lib/hosts";
 import { ApiError, apiPost } from "../../lib/api";
 import styles from "../console.module.css";
@@ -25,6 +27,8 @@ export default function NewCredentialPage() {
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
   const [reveal, setReveal] = useState(false);
+  const [totpSecret, setTotpSecret] = useState("");
+  const [requireVouchflowFor2fa, setRequireVouchflowFor2fa] = useState(true);
   // One field for a login: the website (sign-in URL or host). It names the
   // credential (service), becomes the required login host, and — when a full
   // URL is pasted — the signin_url. Collapses what used to be Service + Sign-in
@@ -70,7 +74,21 @@ export default function NewCredentialPage() {
         // of asking for the same fact twice.
         payload.service = host;
         payload.auth_strategy = "username_password";
-        payload.fields = { login: username.trim(), password };
+        const loginFields: Record<string, string> = { login: username.trim(), password };
+        if (totpSecret.trim() !== "") {
+          const checked = validateTotpSecret(totpSecret);
+          if (!checked.ok) {
+            setError(
+              checked.error === "unsupported_otp_type"
+                ? "Counter-based (HOTP) keys aren't supported — use a time-based (TOTP) authenticator key."
+                : "Enter a valid Base32 setup key or otpauth://totp/… URI.",
+            );
+            return;
+          }
+          loginFields.totp_secret = checked.normalized;
+          payload.require_vouchflow_for_2fa = requireVouchflowFor2fa;
+        }
+        payload.fields = loginFields;
         payload.login_hosts = [host];
         if (signinUrl !== undefined) payload.signin_url = signinUrl;
       } else {
@@ -125,7 +143,19 @@ export default function NewCredentialPage() {
         setBusy(false);
       }
     },
-    [kind, service, label, allowedHosts, fields, username, password, website, router],
+    [
+      kind,
+      service,
+      label,
+      allowedHosts,
+      fields,
+      username,
+      password,
+      totpSecret,
+      requireVouchflowFor2fa,
+      website,
+      router,
+    ],
   );
 
   return (
@@ -210,6 +240,15 @@ export default function NewCredentialPage() {
                   </button>
                 </div>
               </div>
+              <TotpInput
+                id="login-totp"
+                optional
+                value={totpSecret}
+                onChange={setTotpSecret}
+                requireVouchflow={requireVouchflowFor2fa}
+                onRequireVouchflowChange={setRequireVouchflowFor2fa}
+                disabled={busy}
+              />
             </>
           ) : (
             <>

@@ -18,6 +18,10 @@
     "./hpke": {
       "types": "./dist/hpke.d.ts",
       "import": "./dist/hpke.js"
+    },
+    "./totp": {
+      "types": "./dist/totp-parse.d.ts",
+      "import": "./dist/totp-parse.js"
     }
   },
   "scripts": {

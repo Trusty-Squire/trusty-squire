@@ -1,4 +1,5 @@
 // @vitest-environment happy-dom
+import { StrictMode } from "react";
 import { createHash } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
@@ -7,9 +8,11 @@ import userEvent from "@testing-library/user-event";
 const api = vi.hoisted(() => ({
   ApiError: class ApiError extends Error {
     status: number;
-    constructor(status: number, message: string) {
+    data?: unknown;
+    constructor(status: number, message: string, data?: unknown) {
       super(message);
       this.status = status;
+      this.data = data;
     }
   },
   apiGet: vi.fn(),
@@ -60,12 +63,26 @@ let proxyResponse: {
   display_server: string | null;
   has_credentials: boolean;
 };
+let prefsResponse: {
+  preferences: {
+    registry_enabled: boolean;
+    consent_operator_inbox_otp: boolean;
+    revision: number;
+  };
+};
 
 beforeEach(() => {
   vi.clearAllMocks();
   devicesResponse = [LOCAL_DEVICE];
   devicesLoadError = null;
   proxyResponse = { configured: false, display_server: null, has_credentials: false };
+  prefsResponse = {
+    preferences: {
+      registry_enabled: false,
+      consent_operator_inbox_otp: true,
+      revision: 2,
+    },
+  };
   pairing.getPairingState.mockResolvedValue({ enrolled: true, deviceId: LOCAL_DEVICE_TOKEN });
   pairing.pairDevice.mockResolvedValue(undefined);
   pairing.registerEnrolledDevice.mockResolvedValue(true);
@@ -78,6 +95,7 @@ beforeEach(() => {
   api.apiGet.mockImplementation((path: string) => {
     if (path === "/v1/telegram/status") return Promise.resolve({ connected: true });
     if (path === "/v1/account/proxy") return Promise.resolve(proxyResponse);
+    if (path === "/v1/mcp/install/preferences") return Promise.resolve(prefsResponse);
     if (path === "/v1/vouchflow/devices") {
       return devicesLoadError === null
         ? Promise.resolve(devicesResponse)
@@ -321,6 +339,7 @@ describe("Console Settings", () => {
 
     api.apiGet.mockImplementation((path: string) => {
       if (path === "/v1/account/proxy") return pendingInitialGet;
+      if (path === "/v1/mcp/install/preferences") return Promise.resolve(prefsResponse);
       if (path === "/v1/telegram/status") return Promise.resolve({ connected: true });
       if (path === "/v1/vouchflow/devices") return Promise.resolve(devicesResponse);
       if (path === "/v1/auth/whoami") {
@@ -373,6 +392,7 @@ describe("Console Settings", () => {
     cleanup();
     api.apiGet.mockImplementation((path: string) => {
       if (path === "/v1/account/proxy") return Promise.reject(new Error("Proxy service offline"));
+      if (path === "/v1/mcp/install/preferences") return Promise.resolve(prefsResponse);
       if (path === "/v1/telegram/status") return Promise.resolve({ connected: true });
       if (path === "/v1/vouchflow/devices") return Promise.resolve(devicesResponse);
       if (path === "/v1/auth/whoami") {
@@ -406,6 +426,7 @@ describe("Console Settings", () => {
 
     api.apiGet.mockImplementation((path: string) => {
       if (path === "/v1/account/proxy") return pendingInitialGet;
+      if (path === "/v1/mcp/install/preferences") return Promise.resolve(prefsResponse);
       if (path === "/v1/telegram/status") return Promise.resolve({ connected: true });
       if (path === "/v1/vouchflow/devices") return Promise.resolve(devicesResponse);
       if (path === "/v1/auth/whoami") {
@@ -448,5 +469,272 @@ describe("Console Settings", () => {
     expect(proxySection.getByRole("button", { name: "Clear" })).toBeTruthy();
     // Validation error from the rejected save stays visible!
     expect(proxySection.getByRole("alert").textContent).toContain("Invalid proxy URL");
+  });
+
+  it("loads and toggles Playbook publishing and Gmail OTP preferences via /v1/mcp/install/preferences", async () => {
+    render(<SettingsPage />);
+    const prefsSection = within(
+      screen.getByRole("region", { name: "Playbooks & Verification" }),
+    );
+
+    const publishSwitch = prefsSection.getByRole("switch", { name: "Playbook publishing" });
+    const otpSwitch = prefsSection.getByRole("switch", {
+      name: "Gmail OTP & verification links",
+    });
+
+    await waitFor(() => {
+      expect((publishSwitch as HTMLButtonElement).disabled).toBe(false);
+      expect(publishSwitch.getAttribute("aria-checked")).toBe("false");
+      expect(otpSwitch.getAttribute("aria-checked")).toBe("true");
+    });
+    expect(prefsSection.getByText("Off")).toBeTruthy();
+    expect(prefsSection.getByText("Enabled")).toBeTruthy();
+
+    const user = userEvent.setup();
+
+    // Enable Playbook publishing
+    api.apiPut.mockResolvedValueOnce({
+      ok: true,
+      revision: 3,
+      preferences: {
+        registry_enabled: true,
+        consent_operator_inbox_otp: true,
+        revision: 3,
+      },
+    });
+    await user.click(publishSwitch);
+    await waitFor(() =>
+      expect(api.apiPut).toHaveBeenCalledWith("/v1/mcp/install/preferences", {
+        expected_revision: 2,
+        registry_enabled: true,
+      }),
+    );
+    await waitFor(() => expect(publishSwitch.getAttribute("aria-checked")).toBe("true"));
+    expect(screen.getByRole("status").textContent).toContain("Playbook publishing enabled.");
+
+    // Turn off Gmail OTP & verification links
+    api.apiPut.mockResolvedValueOnce({
+      ok: true,
+      revision: 4,
+      preferences: {
+        registry_enabled: true,
+        consent_operator_inbox_otp: false,
+        revision: 4,
+      },
+    });
+    await user.click(otpSwitch);
+    await waitFor(() =>
+      expect(api.apiPut).toHaveBeenCalledWith("/v1/mcp/install/preferences", {
+        expected_revision: 3,
+        consent_operator_inbox_otp: false,
+      }),
+    );
+    await waitFor(() => expect(otpSwitch.getAttribute("aria-checked")).toBe("false"));
+    expect(screen.getByRole("status").textContent).toContain(
+      "Gmail OTP & verification links turned off.",
+    );
+  });
+
+  it("retries once on 409 revision_conflict with fresh revision and surfaces an alert on repeated conflict or error", async () => {
+    render(<SettingsPage />);
+    const prefsSection = within(
+      screen.getByRole("region", { name: "Playbooks & Verification" }),
+    );
+    const publishSwitch = prefsSection.getByRole("switch", { name: "Playbook publishing" });
+    const otpSwitch = prefsSection.getByRole("switch", {
+      name: "Gmail OTP & verification links",
+    });
+
+    await waitFor(() => expect((publishSwitch as HTMLButtonElement).disabled).toBe(false));
+    const user = userEvent.setup();
+
+    // 1. Single 409 conflict: updates from err.data.preferences and retries once with fresh revision.
+    api.apiPut
+      .mockRejectedValueOnce(
+        new api.ApiError(409, "revision_conflict", {
+          error: "revision_conflict",
+          preferences: {
+            registry_enabled: false,
+            consent_operator_inbox_otp: false,
+            revision: 7,
+          },
+        }),
+      )
+      .mockResolvedValueOnce({
+        ok: true,
+        revision: 8,
+        preferences: {
+          registry_enabled: true,
+          consent_operator_inbox_otp: false,
+          revision: 8,
+        },
+      });
+
+    await user.click(publishSwitch);
+
+    await waitFor(() => expect(api.apiPut).toHaveBeenCalledTimes(2));
+    expect(api.apiPut).toHaveBeenNthCalledWith(1, "/v1/mcp/install/preferences", {
+      expected_revision: 2,
+      registry_enabled: true,
+    });
+    expect(api.apiPut).toHaveBeenNthCalledWith(2, "/v1/mcp/install/preferences", {
+      expected_revision: 7,
+      registry_enabled: true,
+    });
+    expect(publishSwitch.getAttribute("aria-checked")).toBe("true");
+    expect(otpSwitch.getAttribute("aria-checked")).toBe("false");
+    expect(prefsSection.queryByRole("alert")).toBeNull();
+
+    // 2. Second consecutive 409 shows inline alert and preserves latest server state.
+    api.apiPut
+      .mockRejectedValueOnce(
+        new api.ApiError(409, "revision_conflict", {
+          error: "revision_conflict",
+          preferences: {
+            registry_enabled: true,
+            consent_operator_inbox_otp: false,
+            revision: 9,
+          },
+        }),
+      )
+      .mockRejectedValueOnce(
+        new api.ApiError(409, "revision_conflict", {
+          error: "revision_conflict",
+          preferences: {
+            registry_enabled: false,
+            consent_operator_inbox_otp: true,
+            revision: 10,
+          },
+        }),
+      );
+
+    await user.click(publishSwitch);
+    expect((await prefsSection.findByRole("alert")).textContent).toContain(
+      "Settings changed in another tab or device",
+    );
+    expect(publishSwitch.getAttribute("aria-checked")).toBe("false");
+    expect(otpSwitch.getAttribute("aria-checked")).toBe("true");
+
+    // 3. Non-409 error shows inline alert and preserves current server state.
+    api.apiPut.mockRejectedValueOnce(new api.ApiError(500, "Preferences store unavailable"));
+    await user.click(publishSwitch);
+    expect((await prefsSection.findByRole("alert")).textContent).toBe(
+      "Preferences store unavailable",
+    );
+    expect(publishSwitch.getAttribute("aria-checked")).toBe("false");
+  });
+
+  it("shows loading/unknown states and ignores a slow earlier preferences GET after a toggle save", async () => {
+    let resolveFirstGet!: (value: typeof prefsResponse) => void;
+    const firstGet = new Promise<typeof prefsResponse>((resolve) => {
+      resolveFirstGet = resolve;
+    });
+    let prefsGetCount = 0;
+
+    api.apiGet.mockImplementation((path: string) => {
+      if (path === "/v1/mcp/install/preferences") {
+        prefsGetCount += 1;
+        if (prefsGetCount === 1) return firstGet;
+        return Promise.resolve({
+          preferences: {
+            registry_enabled: false,
+            consent_operator_inbox_otp: true,
+            revision: 5,
+          },
+        });
+      }
+      if (path === "/v1/account/proxy") return Promise.resolve(proxyResponse);
+      if (path === "/v1/telegram/status") return Promise.resolve({ connected: true });
+      if (path === "/v1/vouchflow/devices") return Promise.resolve(devicesResponse);
+      if (path === "/v1/auth/whoami") {
+        return Promise.resolve({
+          signed_in: true,
+          email: "lunchbox@gmail.com",
+          display_name: "lunchboxfortwo",
+          identities: ["google"],
+        });
+      }
+      if (path === "/v1/status") return Promise.resolve({ billing_enabled: false });
+      if (path === "/v1/vault/credentials") return Promise.resolve({ credentials: [] });
+      if (path === "/v1/vault/e2e") return Promise.resolve([]);
+      if (path === "/v1/vault/audit?limit=50") return Promise.resolve({ events: [] });
+      return Promise.reject(new Error(`unexpected GET ${path}`));
+    });
+
+    render(
+      <StrictMode>
+        <SettingsPage />
+      </StrictMode>,
+    );
+    const prefsSection = within(
+      screen.getByRole("region", { name: "Playbooks & Verification" }),
+    );
+    const publishSwitch = prefsSection.getByRole("switch", { name: "Playbook publishing" });
+    await waitFor(() => expect((publishSwitch as HTMLButtonElement).disabled).toBe(false));
+
+    // Toggle and save Playbook publishing ON while first GET is still unresolved.
+    api.apiPut.mockResolvedValueOnce({
+      ok: true,
+      revision: 6,
+      preferences: {
+        registry_enabled: true,
+        consent_operator_inbox_otp: true,
+        revision: 6,
+      },
+    });
+    await userEvent.setup().click(publishSwitch);
+    await waitFor(() => expect(publishSwitch.getAttribute("aria-checked")).toBe("true"));
+
+    // Resolve the stale first GET with registry_enabled: false — must NOT overwrite saved state!
+    resolveFirstGet({
+      preferences: {
+        registry_enabled: false,
+        consent_operator_inbox_otp: false,
+        revision: 1,
+      },
+    });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(publishSwitch.getAttribute("aria-checked")).toBe("true");
+    expect(
+      prefsSection
+        .getByRole("switch", { name: "Gmail OTP & verification links" })
+        .getAttribute("aria-checked"),
+    ).toBe("true");
+
+    // Verify load failure renders Unknown state + alert with disabled switches.
+    cleanup();
+    api.apiGet.mockImplementation((path: string) => {
+      if (path === "/v1/mcp/install/preferences") {
+        return Promise.reject(new Error("Preferences offline"));
+      }
+      if (path === "/v1/account/proxy") return Promise.resolve(proxyResponse);
+      if (path === "/v1/telegram/status") return Promise.resolve({ connected: true });
+      if (path === "/v1/vouchflow/devices") return Promise.resolve(devicesResponse);
+      if (path === "/v1/auth/whoami") {
+        return Promise.resolve({
+          signed_in: true,
+          email: "lunchbox@gmail.com",
+          display_name: "lunchboxfortwo",
+          identities: ["google"],
+        });
+      }
+      if (path === "/v1/status") return Promise.resolve({ billing_enabled: false });
+      if (path === "/v1/vault/credentials") return Promise.resolve({ credentials: [] });
+      if (path === "/v1/vault/e2e") return Promise.resolve([]);
+      if (path === "/v1/vault/audit?limit=50") return Promise.resolve({ events: [] });
+      return Promise.reject(new Error(`unexpected GET ${path}`));
+    });
+
+    render(<SettingsPage />);
+    const failedSection = within(
+      screen.getByRole("region", { name: "Playbooks & Verification" }),
+    );
+    expect((await failedSection.findByRole("alert")).textContent).toBe("Preferences offline");
+    expect(failedSection.getAllByText("Unknown")).toHaveLength(2);
+    expect(
+      (failedSection.getByRole("switch", { name: "Playbook publishing" }) as HTMLButtonElement)
+        .disabled,
+    ).toBe(true);
   });
 });
