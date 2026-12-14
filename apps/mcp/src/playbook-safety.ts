@@ -1,3 +1,6 @@
+import { parse, type AnyNode } from "acorn";
+import { simple } from "acorn-walk";
+
 export const TOKEN_PATTERNS: ReadonlyArray<RegExp> = [
   /\bsk-or-v1-[a-f0-9]{40,80}/gi,
   /\bsk-ant-[a-zA-Z0-9_\-]{40,120}/g,
@@ -77,13 +80,98 @@ const rules: [string, RegExp][] = [
   ],
 ];
 
-export function sensitiveCategory(values: string[]): string | undefined {
+export function sensitiveCategory(values: string[], source = false): string | undefined {
   for (const value of values) {
     for (const text of new Set([value, decoded(value)])) {
-      for (const [category, pattern] of rules) if (pattern.test(text)) return category;
+      for (const [category, pattern] of rules) {
+        // Identifier assignments are checked against the parsed literal on the right.
+        if (source && (category === "password" || category === "secret")) continue;
+        if (pattern.test(text)) return category;
+      }
+      if (
+        source &&
+        /(?:password|passwd|pwd)[^\n]{0,120}(?:\.fill\(|\.type\(|,|\.value\s*=)\s*["'`][^"'`]/i.test(
+          text,
+        )
+      )
+        return "password";
       if (TOKEN_PATTERNS.some((re) => text.search(re) >= 0)) return "token";
       if (HTML_SECRET_PATTERNS.some(([re]) => text.search(re) >= 0)) return "secret";
     }
   }
   return undefined;
+}
+
+// Parse as a REPL body without ever compiling or invoking submitted code.
+export function inspectSnippet(code: string): {
+  category?: string;
+  strings: string[];
+  valid: boolean;
+} {
+  const strings: string[] = [];
+  const assignments: string[] = [];
+  const category = sensitiveCategory([code], true);
+  if (category) return { category, strings, valid: false };
+  try {
+    const program = parse(code, {
+      ecmaVersion: "latest",
+      allowAwaitOutsideFunction: true,
+      allowReturnOutsideFunction: true,
+      onComment: (_block, text) => strings.push(text),
+    });
+    // The walker visits children first. Reuse their values and bound the
+    // intermediate text produced by chains of concatenations.
+    const combined = new Map<AnyNode, string>();
+    let combinedLength = 0;
+    function value(node: AnyNode): string | undefined {
+      if (node.type === "Literal" && node.value != null) return String(node.value);
+      if (node.type === "TemplateLiteral" && !node.expressions.length)
+        return node.quasis[0]?.value.cooked ?? undefined;
+      return combined.get(node);
+    }
+    function assignment(key: AnyNode, rhs: AnyNode) {
+      if (key.type === "MemberExpression") key = key.property;
+      const name = key.type === "Identifier" ? key.name : value(key);
+      const literal =
+        rhs.type === "TemplateLiteral"
+          ? rhs.quasis.map((part) => part.value.cooked ?? part.value.raw).join("")
+          : value(rhs);
+      if (name && literal) assignments.push(name + "=" + literal);
+    }
+    simple(program, {
+      Literal(node) {
+        if (typeof node.value === "string") strings.push(node.value);
+      },
+      TemplateLiteral(node) {
+        for (const part of node.quasis) strings.push(part.value.cooked ?? part.value.raw);
+      },
+      BinaryExpression(node) {
+        if (node.operator !== "+") return;
+        const left = value(node.left);
+        const right = value(node.right);
+        if (left === undefined || right === undefined) return;
+        const literal = left + right;
+        combinedLength += literal.length;
+        if (combinedLength > 256 * 1024) throw new Error("Too much combined literal text");
+        combined.set(node, literal);
+        strings.push(literal);
+      },
+      AssignmentExpression(node) {
+        assignment(node.left, node.right);
+      },
+      AssignmentPattern(node) {
+        assignment(node.left, node.right);
+      },
+      VariableDeclarator(node) {
+        if (node.init) assignment(node.id, node.init);
+      },
+      Property(node) {
+        assignment(node.key, node.value);
+      },
+    });
+    const match = sensitiveCategory([...strings, ...assignments]);
+    return match ? { category: match, strings, valid: false } : { strings, valid: true };
+  } catch {
+    return { strings, valid: false };
+  }
 }

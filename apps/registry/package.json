@@ -22,6 +22,8 @@
   "dependencies": {
     "@trusty-squire/skill-schema": "workspace:*",
     "@prisma/client": "^5.22.0",
+    "acorn": "^8.16.0",
+    "acorn-walk": "^8.3.5",
     "canonicalize": "^2.0.0",
     "fastify": "^4.28.0",
     "semver": "^7.6.3",

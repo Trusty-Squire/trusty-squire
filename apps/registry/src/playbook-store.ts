@@ -33,12 +33,12 @@ export interface PlaybookStore {
   get(id: string): Promise<RecordRow | null>;
   // Null means the account has exhausted its hourly quota.
   publish(draft: Draft, signer: ManifestSigner, account: string): Promise<RecordRow | null>;
-  report(id: string, result: Outcome): Promise<RecordRow | null>;
+  report(id: string, result: Outcome, account_id: string): Promise<RecordRow | null>;
 }
 
 export class InMemoryPlaybookStore implements PlaybookStore {
   private rows = new Map<string, RecordRow>();
-  private outcomes: Array<Outcome & { playbook_id: string }> = [];
+  private outcomes: Array<Outcome & { playbook_id: string; account_id: string }> = [];
 
   async lookup(domain: string, verb?: string) {
     return [...this.rows.values()].filter(
@@ -65,10 +65,12 @@ export class InMemoryPlaybookStore implements PlaybookStore {
     return row;
   }
 
-  async report(id: string, result: Outcome) {
+  async report(id: string, result: Outcome, account_id: string) {
     const row = this.rows.get(id);
     if (!row) return null;
-    this.outcomes.push({ ...result, playbook_id: id });
+    if (this.outcomes.some((r) => r.account_id === account_id && r.run_id === result.run_id))
+      return row;
+    this.outcomes.push({ ...result, account_id, playbook_id: id });
     if (result.outcome === "ok") {
       row.runs_succeeded++;
       row.consecutive_failures = 0;

@@ -3,7 +3,7 @@ import { createConnection, createServer, type Server as NetServer, type Socket }
 import { chmod, lstat, mkdir, unlink } from "node:fs/promises";
 import { dirname } from "node:path";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
-import { ApiClient, registryBaseUrl } from "../../api-client.js";
+import { ApiClient, playbookBaseUrl, registryBaseUrl } from "../../api-client.js";
 import { ApprovalDecisionClaims } from "../../approval-decided-notifier.js";
 import { buildServer, createServerCallAdmission, runBoundedServerCleanup } from "../../server.js";
 import { shutdownDeadlineMs } from "../../server.js";
@@ -127,6 +127,7 @@ export async function listenSharedMcp(
             ? new ApiClient({
                 apiBaseUrl: session.api_base_url,
                 registryBaseUrl: registryBaseUrl(),
+                playbookBaseUrl: playbookBaseUrl(),
                 playbookConsent: async () => {
                   const current = await guard.bind().catch(() => null);
                   return (

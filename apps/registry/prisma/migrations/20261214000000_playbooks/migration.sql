@@ -21,6 +21,8 @@ CREATE TABLE "PlaybookRecord" (
 );
 CREATE TABLE "PlaybookOutcomeRecord" (
     "id" TEXT NOT NULL,
+    "account_id" TEXT NOT NULL,
+    "run_id" TEXT NOT NULL,
     "playbook_id" TEXT NOT NULL,
     "outcome" TEXT NOT NULL,
     "reason" TEXT,
@@ -30,6 +32,7 @@ CREATE TABLE "PlaybookOutcomeRecord" (
 );
 CREATE INDEX "PlaybookRecord_account_id_created_at_idx" ON "PlaybookRecord"("account_id", "created_at");
 CREATE UNIQUE INDEX "PlaybookRecord_domain_verb_version_key" ON "PlaybookRecord"("domain", "verb", "version");
+CREATE UNIQUE INDEX "PlaybookOutcomeRecord_account_id_run_id_key" ON "PlaybookOutcomeRecord"("account_id","run_id");
 CREATE INDEX "PlaybookOutcomeRecord_playbook_id_created_at_idx" ON "PlaybookOutcomeRecord"("playbook_id", "created_at");
 ALTER TABLE "PlaybookOutcomeRecord" ADD CONSTRAINT "PlaybookOutcomeRecord_playbook_id_fkey" FOREIGN KEY ("playbook_id") REFERENCES "PlaybookRecord"("id") ON DELETE RESTRICT ON UPDATE CASCADE;
 CREATE UNIQUE INDEX "PlaybookRecord_one_active" ON "PlaybookRecord"("domain","verb") WHERE "status" = 'active';

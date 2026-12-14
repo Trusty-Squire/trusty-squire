@@ -1,3 +1,4 @@
+import { exercisePlaybook } from "../../../tools/__tests__/playbook-fixture.js";
 import { mkdtempSync, rmSync } from "node:fs";
 import { createServer, type RequestListener, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
@@ -71,6 +72,50 @@ describe("Milestone 0 real-Chromium composed broker proof (Squirewright)", () =>
       rmSync(tempDirs.pop()!, { recursive: true, force: true });
     }
   });
+
+  it.runIf(CHROMIUM_EXECUTABLE !== null)(
+    "runs a fetched playbook in the confined worker before reporting success",
+    async () => {
+      const site = await listenHttpServer((req, res) => {
+        res.writeHead(200, { "content-type": "text/html" });
+        res.end(req.url === "/joined" ? "<title>Joined</title>" : "<title>Start</title>");
+      });
+      openCleanups.push(async () => {
+        site.server.close();
+      });
+      const dir = mkdtempSync(join(tmpdir(), "playbook-"));
+      tempDirs.push(dir);
+      const sockPath = join(dir, "broker.sock");
+      const operator = new OperatorBroker({
+        registryBaseUrl: "https://registry.invalid",
+        ceremonyJournalPath: join(dir, "journal.sqlite"),
+        defaultProfileDir: join(dir, "profile"),
+        squirewrightHeadless: true,
+        replVaultProviderFactory: () => createRealBrowserVault(),
+      });
+      const listener = await listenBroker(sockPath, operator);
+      openCleanups.push(async () => {
+        await listener.close();
+        await operator.shutdown();
+      });
+      const client = await BrokerClient.connect(sockPath);
+      openCleanups.push(async () => {
+        await client.close();
+      });
+      const opened = (await client.call("open", {
+        serviceUrl: site.origin,
+        repl: true,
+        background: true,
+        ephemeral: true,
+      })) as { sessionId: string };
+      const host = createWireReplWorkerHost(client, opened.sessionId);
+      openHosts.push(host);
+      await exercisePlaybook(async (code) => {
+        expect(await host.eval(code)).toMatchObject({ ok: true, value: "Joined" });
+      });
+    },
+    30000,
+  );
 
   it.runIf(CHROMIUM_EXECUTABLE !== null)(
     "executes real Chromium cross-origin PCI payment, masked PNG screenshot compositing, and real iframe replacement rejection through normal OperatorBroker open",

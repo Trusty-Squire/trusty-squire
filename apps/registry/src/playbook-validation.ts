@@ -28,15 +28,19 @@ export const draft = z
   })
   .strict();
 export const outcome = z
-  .object({ outcome: z.enum(["ok", "failed"]), reason: bytes(512).optional() })
+  .object({
+    run_id: z.string().uuid(),
+    outcome: z.enum(["ok", "failed"]),
+    reason: bytes(512).optional(),
+  })
   .strict();
 export type Draft = z.infer<typeof draft>;
 export type Outcome = z.infer<typeof outcome>;
 
-export function domainLocked(input: Draft) {
+export function domainLocked(input: Draft, strings: string[]) {
   function allowed(raw: string, origin = false) {
     try {
-      const url = new URL(raw);
+      const url = /^https?:/i.test(raw) ? new URL(raw) : new URL(raw, "https://" + input.domain);
       if (!["https:", "http:"].includes(url.protocol) || url.username || url.password) return false;
       if (origin && !/^https?:\/\/[^/?#\\\s]+\/?$/i.test(raw)) return false;
       return providers.has(url.hostname) || root(url.hostname) === input.domain;
@@ -45,13 +49,16 @@ export function domainLocked(input: Draft) {
     }
   }
   if (!input.allowed_origins.every((value) => allowed(value, true))) return false;
-  // Browsers ignore tabs and newlines inside URL authorities.
-  const source = input.code.replace(/\\(?:\r?\n|[tnr])/g, "");
-  for (const code of new Set([input.code, decoded(source).replace(/\t/g, "")])) {
-    // Include scheme-relative navigation without treating line comments as URLs.
-    for (const match of code.matchAll(/https?:\/\/|(?<=["'`])\/\//gi)) {
-      const literal = code.slice(match.index).match(/^[^\s"'`<>]*/)?.[0] ?? "";
-      if (!allowed(literal.startsWith("//") ? "https:" + literal : literal)) return false;
+  // WHATWG parsing handles special schemes, mixed slashes and authority
+  // normalization. Also inspect destinations embedded in query strings.
+  for (const literal of strings) {
+    for (const text of new Set([literal, decoded(literal)])) {
+      const normalized = text.replace(/[\t\r\n]/g, "").replace(/^[\x00-\x20]+/, "");
+      if (/^(?:https?:|[\\/]{2})/i.test(normalized) && !allowed(normalized)) return false;
+      for (const match of normalized.matchAll(/https?:/gi)) {
+        const candidate = normalized.slice(match.index).split(/[\s"'`<>]/, 1)[0]!;
+        if (!allowed(candidate)) return false;
+      }
     }
   }
   return true;

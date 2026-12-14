@@ -150,7 +150,7 @@ export async function buildServer(opts: BuildServerOpts = {}): Promise<ReturnTyp
   await fastify.register(registerPlaybooks, {
     store: opts.playbookStore ?? new InMemoryPlaybookStore(),
     signer,
-    resolveAccountId,
+    apiBase: opts.apiBase ?? process.env.TRUSTY_SQUIRE_API_BASE ?? "https://trusty-squire-api.fly.dev",
   });
   await fastify.register(registerSkillsRoute, {
     store: skillStore,

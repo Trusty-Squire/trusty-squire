@@ -14,7 +14,7 @@ export interface RegistryPrismaClient {
     create(args: { data: RecordRow }): Promise<RecordRow>;
     updateMany(args: object): Promise<unknown>;
   };
-  playbookOutcomeRecord: { create(args: object): Promise<unknown> };
+  playbookOutcomeRecord: { createMany(args: object): Promise<{ count: number }> };
   skillRecord: SkillRecordDelegate;
   skillReplayRecord: SkillReplayDelegate;
   skillCaptureRecord: SkillCaptureDelegate;

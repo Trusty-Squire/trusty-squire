@@ -1,6 +1,6 @@
-import { generateKeyPairSync, verify } from "node:crypto";
+import { generateKeyPairSync, verify, randomUUID } from "node:crypto";
 import canonicalize from "canonicalize";
-import { afterEach, beforeEach, expect, it } from "vitest";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { buildServer } from "../server.js";
 import { ManifestSigner } from "../signer.js";
 
@@ -11,21 +11,34 @@ const sample = {
   title: "Join",
   notes: "Use the free plan",
   allowed_origins: ["https://www.example.co.uk", "https://github.com"],
-  code: "await page.goto('https://example.co.uk'); // https://accounts.google.com/ https://login.microsoftonline.com/",
+  code: "await page.navigate('https://example.co.uk'); const providers = ['https://accounts.google.com/', 'https://login.microsoftonline.com/'];",
 };
 const { privateKey, publicKey } = generateKeyPairSync("ed25519");
 let app: Awaited<ReturnType<typeof buildServer>>;
+const headers = { authorization: "Bearer tsm_testA" };
 beforeEach(async () => {
-  app = await buildServer({ signer: ManifestSigner.fromKeyObject(privateKey, "test") });
+  vi.stubGlobal("fetch", async (endpoint: URL, init: RequestInit) => {
+    if (endpoint.href !== "https://api.test/v1/install/status")
+      return new Response(null, { status: 404 });
+    const token = new Headers(init.headers).get("authorization");
+    const account_id =
+      token === headers.authorization ? "a" : token === "Bearer tsm_testB" ? "b" : null;
+    return Response.json({ account_id });
+  });
+  app = await buildServer({
+    apiBase: "https://api.test",
+    signer: ManifestSigner.fromKeyObject(privateKey, "test"),
+  });
 });
 afterEach(async () => {
+  vi.unstubAllGlobals();
   await app.close();
 });
-const publish = (patch: object = {}, account = "a") =>
+const publish = (patch: object = {}, claimed = "a", authorization = headers.authorization) =>
   app.inject({
     method: "POST",
     url,
-    headers: { "x-account-id": account },
+    headers: { "x-account-id": claimed, authorization },
     payload: { ...sample, ...patch },
   });
 const lookup = async () =>
@@ -41,7 +54,10 @@ it.each([
   "eyJabc.eyJabc.xyz",
   "a%40example.com",
   "page.fill('#firstName', 'Example')",
-  "https://example.co.uk/callback?code=private",
+  "await page.navigate('https://example.co.uk/callback?code=private')",
+  "const password = `hardcoded`",
+  "const password = `hardcoded${suffix}`",
+  "const apiKey = /* test */ 'hardcoded'",
   "phone: '555-123-4567'",
   "page.fill('#password','secret')",
 ])("rejects secrets without reflecting input (%#)", async (code) => {
@@ -51,21 +67,36 @@ it.each([
   expect(res.body).not.toContain(code);
 });
 it.each([
-  { code: "https://other.co.uk/" },
-  { code: "await page.goto('https://example.co.uk\t.evil.test')" },
-  { code: "await page.goto('//other.co.uk')" },
-  { code: "https://github.com.evil.test" },
-  { code: String.raw`https:\/\/evil.test` },
-  { code: "https://example.co.uk/?next=https://evil.test" },
+  { code: "await page.navigate('https://other.co.uk/')" },
+  { code: "await page.navigate('https:other.co.uk')" },
+  { code: "await page.navigate('https:/other.co.uk')" },
+  { code: "await page.navigate('ht' + 'tps://other.co.uk/')" },
+  { code: String.raw`await page.navigate("https:\\\\other.co.uk")` },
+  { code: String.raw`await page.navigate("/\\other.co.uk")` },
+  { code: String.raw`await page.navigate("h\u0074tps:\x2f\x2fevil.test")` },
+  { code: "await page.navigate(`  //other.co.uk/path`)" },
+  { code: "await page.navigate(`https://other.co.uk/${path}`)" },
+  { code: "await page.navigate('https://example.co.uk\t.evil.test')" },
+  { code: "await page.navigate('//other.co.uk')" },
+  { code: "await page.navigate('https://github.com.evil.test')" },
+  { code: String.raw`await page.navigate("https:\/\/evil.test")` },
+  { code: "await page.navigate('https://example.co.uk/?next=https://evil.test')" },
   { allowed_origins: ["https://other.co.uk"] },
   { allowed_origins: ["https://example.co.uk/login"] },
-  { domain: "a.github.io", allowed_origins: [], code: "https://b.github.io" },
+  {
+    domain: "a.github.io",
+    allowed_origins: [],
+    code: "await page.navigate('https://b.github.io')",
+  },
   { domain: "co.uk" },
   { verb: "bad verb" },
   { notes: "é".repeat(2049) },
   { code: "x".repeat(32769) },
 ])("rejects foreign domains and malformed drafts (%#)", async (patch) => {
-  expect((await publish(patch)).statusCode).toBe(400);
+  const res = await publish(patch);
+  expect(res.statusCode).toBe(400);
+  if ("code" in patch && patch.code && patch.code.length < 1000)
+    expect(res.json().error).toBe("domain_mismatch");
 });
 
 it("signs the normalized immutable payload and serializes competing publishes", async () => {
@@ -86,7 +117,12 @@ it("resets the streak on success and never revives a demoted version", async () 
   const { id } = (await publish()).json().playbook;
   const report = async (outcome: string) =>
     (
-      await app.inject({ method: "POST", url: url + "/" + id + "/outcome", payload: { outcome } })
+      await app.inject({
+        method: "POST",
+        url: url + "/" + id + "/outcome",
+        headers,
+        payload: { outcome, run_id: randomUUID() },
+      })
     ).json();
   await report("failed");
   expect(await report("ok")).toMatchObject({ consecutive_failures: 0, runs_succeeded: 1 });
@@ -101,15 +137,40 @@ it("rejects personal information in reports before changing the streak", async (
   const res = await app.inject({
     method: "POST",
     url: url + "/" + id + "/outcome",
-    payload: { outcome: "failed", reason: "Account user@example.com failed" },
+    headers,
+    payload: { run_id: randomUUID(), outcome: "failed", reason: "Account user@example.com failed" },
   });
   expect(res.statusCode).toBe(400);
   expect(res.json()).toEqual({ error: "contains_sensitive_data", category: "email" });
   expect((await lookup())[0].runs_failed).toBe(0);
 });
 
-it("limits publishing by account", async () => {
+it("accepts credential references without embedding values", async () => {
+  expect(
+    (await publish({ code: "const password = newPassword; const token = vaultRef;" })).statusCode,
+  ).toBe(201);
+});
+
+it("requires pairing and counts a replayed report once per verified account", async () => {
+  const { id } = (await publish()).json().playbook;
+  const report = (authorization?: string) =>
+    app.inject({
+      method: "POST",
+      url: url + "/" + id + "/outcome",
+      headers: { "x-account-id": "fake", ...(authorization ? { authorization } : {}) },
+      payload: { outcome: "failed", run_id: "10000000-0000-4000-8000-000000000000" },
+    });
+  expect((await report()).statusCode).toBe(401);
+  expect((await report("Bearer tsm_unpaired")).statusCode).toBe(401);
+  await Promise.all(Array.from({ length: 4 }, () => report(headers.authorization)));
+  expect((await lookup())[0].runs_failed).toBe(1);
+  expect((await report("Bearer tsm_testB")).json().runs_failed).toBe(2);
+});
+
+it("limits publishing by verified account even when the claimed header changes", async () => {
   for (let n = 0; n < 20; n++) expect((await publish()).statusCode).toBe(201);
   expect((await publish()).statusCode).toBe(429);
-  expect((await publish({}, "b")).statusCode).toBe(201);
+  expect((await publish({}, "b")).statusCode).toBe(429);
+  expect((await publish({}, "a", "Bearer tsm_testB")).statusCode).toBe(201);
+  expect((await publish({}, "b", "")).statusCode).toBe(401);
 });

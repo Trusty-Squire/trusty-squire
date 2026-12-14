@@ -54,8 +54,15 @@ export class PrismaPlaybookStore implements PlaybookStore {
     });
   }
 
-  report(id: string, result: Outcome) {
+  report(id: string, result: Outcome, account_id: string) {
     return this.db.$transaction(async (tx) => {
+      const existing = await tx.playbookRecord.findUnique({ where: { id } });
+      if (!existing) return null;
+      const inserted = await tx.playbookOutcomeRecord.createMany({
+        data: [{ ...result, account_id, playbook_id: id }],
+        skipDuplicates: true,
+      });
+      if (!inserted.count) return tx.playbookRecord.findUnique({ where: { id } });
       const [row] = await tx.$queryRawUnsafe<RecordRow[]>(
         `UPDATE "PlaybookRecord" SET
           runs_succeeded = runs_succeeded + CASE WHEN $2 = 'ok' THEN 1 ELSE 0 END,
@@ -68,8 +75,7 @@ export class PrismaPlaybookStore implements PlaybookStore {
         result.outcome,
         failureLimit,
       );
-      if (!row) return null;
-      await tx.playbookOutcomeRecord.create({ data: { playbook_id: id, ...result } });
+      if (!row) throw new Error("Missing playbook during outcome update");
       return row;
     });
   }

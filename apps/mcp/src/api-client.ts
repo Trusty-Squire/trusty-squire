@@ -5,6 +5,7 @@
 // call: the payment-card relay, the single-use reveal delivery, browser fill,
 // and registry/diagnostic endpoints. Tests inject a mock of this module.
 
+import { randomUUID } from "node:crypto";
 import {
   ApiCallError,
   ApiClient as SdkApiClient,
@@ -39,10 +40,14 @@ export function isPaymentApprovalTransportTimeout(error: unknown): boolean {
   return error instanceof Error && (error.name === "AbortError" || error.name === "TimeoutError");
 }
 
+const defaultRegistry = "https://registry.trustysquire.ai";
+
 export function registryBaseUrl(env: NodeJS.ProcessEnv = process.env): string {
-  return (
-    env.TRUSTY_SQUIRE_REGISTRY_URL ?? env.ADAPTER_REGISTRY_URL ?? "https://registry.trustysquire.ai"
-  );
+  return env.ADAPTER_REGISTRY_URL ?? defaultRegistry;
+}
+
+export function playbookBaseUrl(env: NodeJS.ProcessEnv = process.env): string {
+  return env.TRUSTY_SQUIRE_REGISTRY_URL ?? registryBaseUrl(env);
 }
 
 export interface PlaybookDraft {
@@ -68,6 +73,7 @@ export interface Playbook extends PlaybookDraft {
 
 export interface ApiClientConfig extends SdkApiClientConfig {
   registryBaseUrl: string;
+  playbookBaseUrl?: string;
   playbookConsent?: () => Promise<boolean>;
   // Account identifier — sent as `x-account-id` to the registry,
   // which uses it for scoping (extract-failure snapshots, skill
@@ -75,7 +81,7 @@ export interface ApiClientConfig extends SdkApiClientConfig {
   // a paired account; the registry falls back to "anonymous"
   // when this header is missing.
   accountId?: string;
-  /** Local broker's paired machine token (`tsm_...`) used for broker-authenticated takeover relay calls. */
+  /** Local broker's paired machine token (`tsm_...`) used for takeover relay calls and verified playbook writes. */
   machineToken?: string;
 }
 
@@ -194,9 +200,18 @@ export class ApiClient extends SdkApiClient {
 
   private async playbookRequest<T>(path: string, body?: object): Promise<T> {
     const headers: Record<string, string> = {};
-    if (body) headers["Content-Type"] = "application/json";
-    if (path === "" && this.mcpConfig.accountId) headers["x-account-id"] = this.mcpConfig.accountId;
-    const base = this.mcpConfig.registryBaseUrl.replace(/\/+$/, "");
+    const base = (this.mcpConfig.playbookBaseUrl ?? this.mcpConfig.registryBaseUrl).replace(
+      /\/+$/,
+      "",
+    );
+    if (body) {
+      // Never send a local credential to an environment-selected third party.
+      if (base !== defaultRegistry || !this.mcpConfig.machineToken) {
+        throw new Error("Playbook writes require a paired machine and the official registry.");
+      }
+      headers["Content-Type"] = "application/json";
+      headers.Authorization = "Bearer " + this.mcpConfig.machineToken;
+    }
     const response = await this.fetchImpl(base + "/v2/playbooks" + path, {
       headers,
       redirect: "error",
@@ -225,7 +240,7 @@ export class ApiClient extends SdkApiClient {
       runs_succeeded: number;
       runs_failed: number;
       consecutive_failures: number;
-    }>("/" + encodeURIComponent(id) + "/outcome", { outcome, reason });
+    }>("/" + encodeURIComponent(id) + "/outcome", { outcome, reason, run_id: randomUUID() });
   }
 
   constructor(private readonly mcpConfig: ApiClientConfig) {

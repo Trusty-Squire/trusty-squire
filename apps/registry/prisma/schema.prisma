@@ -567,11 +567,14 @@ model PlaybookRecord {
 
 model PlaybookOutcomeRecord {
   id          String         @id @default(uuid())
+  account_id  String
+  run_id      String
   playbook_id String
   playbook    PlaybookRecord @relation(fields: [playbook_id], references: [id])
   outcome     String
   reason      String?
   created_at  DateTime       @default(now())
 
+  @@unique([account_id, run_id])
   @@index([playbook_id, created_at])
 }

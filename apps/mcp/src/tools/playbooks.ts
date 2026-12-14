@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { sensitiveCategory } from "../playbook-safety.js";
+import { inspectSnippet, sensitiveCategory } from "../playbook-safety.js";
 import type { Tool } from "./index.js";
 
 const domain = z
@@ -61,10 +61,16 @@ export const playbooksTool: Tool<z.infer<typeof actions>> = {
         message: "Enable registry sharing via npx @trusty-squire/mcp settings.",
       };
     }
-    const category = sensitiveCategory(
-      args.action === "report" ? [args.reason ?? ""] : Object.values(args).flat(),
-    );
+    const snippet = args.action === "publish" ? inspectSnippet(args.code) : undefined;
+    const category =
+      snippet?.category ??
+      sensitiveCategory(
+        args.action === "report"
+          ? [args.reason ?? ""]
+          : [args.domain, args.verb, args.title, args.notes, ...args.allowedOrigins],
+      );
     if (category) return { ok: false, error: "contains_sensitive_data", category };
+    if (snippet && !snippet.valid) return { ok: false, error: "invalid_javascript" };
     if (args.action === "report") {
       return {
         ok: true,

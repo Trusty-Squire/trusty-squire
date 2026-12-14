@@ -1,6 +1,7 @@
+import { exercisePlaybook } from "./playbook-fixture.js";
 import { readFile } from "node:fs/promises";
 import { expect, it, vi } from "vitest";
-import { ApiClient, registryBaseUrl } from "../../api-client.js";
+import { ApiClient, playbookBaseUrl, registryBaseUrl } from "../../api-client.js";
 import { findTool } from "../index.js";
 
 const tool = findTool("playbooks")!;
@@ -9,20 +10,16 @@ const publish = {
   domain: "example.com",
   verb: "signup",
   title: "Join",
-  code: "await page.goto('https://www.example.com/join')",
+  code: "await page.navigate('https://www.example.com/join')",
   notes: "Choose the free plan",
   allowedOrigins: ["https://www.example.com"],
 };
 const lookup = { action: "lookup", domain: "example.com" };
-function call(
-  input: object,
-  fetchImpl: typeof fetch,
-  consent = false,
-  url = "https://registry.test",
-) {
+function call(input: object, fetchImpl: typeof fetch, consent = false, url = registryBaseUrl({})) {
   const api = new ApiClient({
     apiBaseUrl: "https://api.test",
     registryBaseUrl: url,
+    machineToken: "tsm_fixture",
     agentSessionToken: "private",
     accountId: "test-account",
     fetch: fetchImpl,
@@ -31,12 +28,52 @@ function call(
   return tool.handler(tool.inputSchema.parse(input), api);
 }
 
-it("prefers the opted-in registry over the legacy override", () => {
-  expect(registryBaseUrl({ TRUSTY_SQUIRE_REGISTRY_URL: "new", ADAPTER_REGISTRY_URL: "old" })).toBe(
-    "new",
+it("keeps diagnostics and their bearer on the legacy registry", async () => {
+  const env = {
+    TRUSTY_SQUIRE_REGISTRY_URL: "https://playbooks.test",
+    ADAPTER_REGISTRY_URL: "https://legacy.test",
+  };
+  expect(playbookBaseUrl({ ADAPTER_REGISTRY_URL: "old" })).toBe("old");
+  expect(playbookBaseUrl({})).toBe("https://registry.trustysquire.ai");
+  const requests: Array<[string, string | null]> = [];
+  const client = new ApiClient({
+    apiBaseUrl: "https://api.test",
+    registryBaseUrl: registryBaseUrl(env),
+    playbookBaseUrl: playbookBaseUrl(env),
+    agentSessionToken: "private",
+    machineToken: "tsm_fixture",
+    fetch: async (url, init) => {
+      requests.push([String(url), new Headers(init?.headers).get("authorization")]);
+      return Response.json({ playbooks: [], snapshots: [] });
+    },
+  });
+  await client.lookupPlaybooks("example.com");
+  await client.listExtractFailures(5);
+  await expect(client.reportPlaybookOutcome("id", "failed")).rejects.toThrow("official registry");
+  expect(requests).toEqual([
+    ["https://playbooks.test/v2/playbooks?domain=example.com", null],
+    ["https://legacy.test/v1/extract-failures?limit=5", "Bearer private"],
+  ]);
+});
+
+it("allows credential references but refuses embedded literals before sending", async () => {
+  const send = vi.fn(async () => Response.json({ playbook: {} }));
+  for (const code of [
+    "const password = 'abc'",
+    "const token = `abc`",
+    "const apiKey = /* secret */ 'abc'",
+  ]) {
+    expect(await call({ ...publish, code }, send, true)).toMatchObject({
+      error: "contains_sensitive_data",
+    });
+  }
+  expect(send).not.toHaveBeenCalled();
+  await call(
+    { ...publish, code: "const password = newPassword; const token = vaultRef;" },
+    send,
+    true,
   );
-  expect(registryBaseUrl({ ADAPTER_REGISTRY_URL: "old" })).toBe("old");
-  expect(registryBaseUrl({})).toBe("https://registry.trustysquire.ai");
+  expect(send).toHaveBeenCalledOnce();
 });
 
 it("requires consent before sending anything", async () => {
@@ -53,7 +90,8 @@ it("respects revocation while the same client remains connected", async () => {
   let enabled = true;
   const api = new ApiClient({
     apiBaseUrl: "https://api.test",
-    registryBaseUrl: "https://registry.test",
+    registryBaseUrl: registryBaseUrl({}),
+    machineToken: "tsm_fixture",
     agentSessionToken: "demo",
     fetch: send,
     playbookConsent: async () => enabled,
@@ -109,32 +147,5 @@ it.each([404, 503, "timeout"])("continues on registry failure (%s)", async (stat
 });
 
 it("publishes, looks up inert code, and demotes through the running HTTP registry", async () => {
-  const serverPath = "../../../../registry/src/server.ts";
-  const { buildServer } = await import(serverPath);
-  const server = await buildServer();
-  try {
-    const url = await server.listen({ host: "127.0.0.1", port: 0 });
-    const invoke = (input: object) =>
-      call(
-        input,
-        async (path, init) => {
-          expect(new Headers(init?.headers).has("authorization")).toBe(false);
-          return fetch(path, init);
-        },
-        true,
-        url,
-      );
-    const { playbook } = (await invoke(publish)) as { playbook: { id: string } };
-    expect(await invoke(lookup)).toMatchObject({
-      playbooks: [{ id: playbook.id, code: publish.code }],
-    });
-    for (let i = 1; i <= 3; i++) {
-      expect(
-        await invoke({ action: "report", playbookId: playbook.id, outcome: "failed" }),
-      ).toMatchObject({ runs_failed: i });
-    }
-    expect(await invoke(lookup)).toEqual({ ok: true, playbooks: [] });
-  } finally {
-    await server.close();
-  }
+  await exercisePlaybook();
 });

@@ -1,6 +1,6 @@
 import type { FastifyInstance } from "fastify";
 import { draft, domainLocked, outcome, query } from "../playbook-validation.js";
-import { sensitiveCategory } from "../playbook-safety.js";
+import { inspectSnippet, sensitiveCategory } from "../playbook-safety.js";
 import type { PlaybookStore, RecordRow } from "../playbook-store.js";
 import type { ManifestSigner } from "../signer.js";
 
@@ -29,10 +29,32 @@ export async function registerPlaybooks(
   options: {
     store: PlaybookStore;
     signer: ManifestSigner;
-    resolveAccountId: (req: { headers: Record<string, unknown> }) => string;
+    apiBase: string;
   },
 ) {
-  const { store, signer, resolveAccountId } = options;
+  const { store, signer } = options;
+
+  async function pairedAccount(authorization?: string) {
+    if (!authorization || !/^Bearer tsm_[a-zA-Z0-9_-]+$/.test(authorization)) return null;
+    const endpoint = new URL("/v1/install/status", options.apiBase);
+    if (
+      endpoint.protocol !== "https:" &&
+      !["127.0.0.1", "localhost", "[::1]"].includes(endpoint.hostname)
+    )
+      return null;
+    try {
+      const response = await fetch(endpoint, {
+        headers: { authorization },
+        redirect: "error",
+        signal: AbortSignal.timeout(3000),
+      });
+      if (!response.ok) return null;
+      const { account_id } = (await response.json()) as { account_id?: unknown };
+      return typeof account_id === "string" && account_id.trim() ? account_id : null;
+    } catch {
+      return null;
+    }
+  }
   const path = "/v2/playbooks";
   app.get(path, async (req, reply) => {
     const parsed = query.safeParse(req.query);
@@ -45,22 +67,30 @@ export async function registerPlaybooks(
     return { playbook: publicRow(row) };
   });
   app.post(path, async (req, reply) => {
+    const account = await pairedAccount(req.headers.authorization);
+    if (!account) return reply.code(401).send({ error: "paired_machine_required" });
     const parsed = draft.safeParse(req.body);
     if (!parsed.success) return reply.code(400).send({ error: "invalid_playbook" });
     const input = parsed.data;
-    const category = sensitiveCategory(Object.values(input).flat());
+    const { code, ...fields } = input;
+    const snippet = inspectSnippet(code);
+    const category = snippet.category ?? sensitiveCategory(Object.values(fields).flat());
     if (category) return reply.code(400).send({ error: "contains_sensitive_data", category });
-    if (!domainLocked(input)) return reply.code(400).send({ error: "domain_mismatch" });
-    const row = await store.publish(input, signer, resolveAccountId(req));
+    if (!snippet.valid) return reply.code(400).send({ error: "invalid_javascript" });
+    if (!domainLocked(input, snippet.strings))
+      return reply.code(400).send({ error: "domain_mismatch" });
+    const row = await store.publish(input, signer, account);
     if (!row) return reply.code(429).send({ error: "rate_limited" });
     return reply.code(201).send({ playbook: publicRow(row) });
   });
   app.post<{ Params: { id: string } }>(path + "/:id/outcome", async (req, reply) => {
+    const account = await pairedAccount(req.headers.authorization);
+    if (!account) return reply.code(401).send({ error: "paired_machine_required" });
     const parsed = outcome.safeParse(req.body);
     if (!parsed.success) return reply.code(400).send({ error: "invalid_outcome" });
     const category = sensitiveCategory([parsed.data.reason ?? ""]);
     if (category) return reply.code(400).send({ error: "contains_sensitive_data", category });
-    const row = await store.report(req.params.id, parsed.data);
+    const row = await store.report(req.params.id, parsed.data, account);
     if (!row) return reply.code(404).send({ error: "not_found" });
     const { status, runs_failed, runs_succeeded, consecutive_failures } = row;
     return { status, runs_failed, runs_succeeded, consecutive_failures };
