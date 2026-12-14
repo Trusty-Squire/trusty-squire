@@ -3923,6 +3923,36 @@ export class ReplBrokerBridge {
             },
             { serialize: false, signal: callSignal },
           );
+          if (
+            result !== null &&
+            typeof result === "object" &&
+            typeof (result as { captchaOwnerAction?: unknown }).captchaOwnerAction === "object" &&
+            (result as { captchaOwnerAction?: { status?: unknown } | null }).captchaOwnerAction
+              ?.status === "needs_owner_action"
+          ) {
+            const ownerAction = (
+              result as {
+                captchaOwnerAction: {
+                  status: "needs_owner_action";
+                  reason: string;
+                  kind?: string;
+                  detail?: string;
+                  frameHost?: string;
+                  shareUrl?: string;
+                };
+              }
+            ).captchaOwnerAction;
+            const receipt = recordReceipt("needs_owner_action", {
+              code: "needs_owner_action",
+              reason: ownerAction.reason,
+              message: ownerAction.reason,
+              ...(ownerAction.kind !== undefined ? { kind: ownerAction.kind } : {}),
+              ...(ownerAction.detail !== undefined ? { detail: ownerAction.detail } : {}),
+              ...(ownerAction.frameHost !== undefined ? { frameHost: ownerAction.frameHost } : {}),
+              ...(ownerAction.shareUrl !== undefined ? { shareUrl: ownerAction.shareUrl } : {}),
+            });
+            return { ok: true, result, receipt };
+          }
           break;
         }
 

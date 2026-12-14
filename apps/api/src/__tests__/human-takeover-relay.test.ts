@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { FastifyInstance } from "fastify";
 import { issueAgentSession } from "../auth/agent.js";
 import { issueSession, signSessionJwt } from "../auth/session.js";
+import { mintTelegramTakeoverCapability } from "../routes/human-takeover.js";
 import { buildServer, SECRET_REDACT_PATHS } from "../server.js";
 import { buildInMemoryDeps } from "../services/deps.js";
 import { EmailForwarder } from "../services/email-forwarder.js";
@@ -27,6 +28,8 @@ class StubEmailForwarder extends EmailForwarder {
   }
 }
 
+const TEST_CAPABILITY_SECRET = "test-dedicated-takeover-capability-secret-32b";
+
 describe("Authenticated human takeover relay & notifications", () => {
   let app: FastifyInstance;
   let forwarder: StubEmailForwarder;
@@ -40,7 +43,11 @@ describe("Authenticated human takeover relay & notifications", () => {
       sessionSecret: "test-secret-not-used",
       now: () => new Date(clockMs),
     });
-    app = await buildServer({ deps, emailForwarder: forwarder });
+    app = await buildServer({
+      deps,
+      emailForwarder: forwarder,
+      takeoverCapabilitySecret: TEST_CAPABILITY_SECRET,
+    });
   });
 
   afterEach(async () => {
@@ -978,11 +985,12 @@ describe("Authenticated human takeover relay & notifications", () => {
     expect(forwarder.calls[0]!.text).not.toContain("?k=");
     expect(forwarder.calls[0]!.text).toContain("requires your Trusty Squire sign-in");
 
-    // Request logs redact ?k= so an unconsumed capability token never leaks into server logs.
+    // Request logs omit query strings on /t/* even for percent-encoded parameter names (%6b / %6B).
     const loggedChunks: string[] = [];
     const loggedApp = await buildServer({
       deps,
       emailForwarder: forwarder,
+      takeoverCapabilitySecret: TEST_CAPABILITY_SECRET,
       logStream: new Writable({
         write(chunk, _enc, cb) {
           loggedChunks.push(String(chunk));
@@ -996,12 +1004,82 @@ describe("Authenticated human takeover relay & notifications", () => {
         url: `/t/${attemptId}?k=${cap}`,
         headers: { "user-agent": "TelegramBot" },
       });
+      await loggedApp.inject({
+        method: "GET",
+        url: `/t/${attemptId}?%6b=${cap}`,
+        headers: { "user-agent": "TelegramBot" },
+      });
+      await loggedApp.inject({
+        method: "GET",
+        url: `/t/${attemptId}?%6B=${cap}&extra=1`,
+        headers: { "user-agent": "TelegramBot" },
+      });
     } finally {
       await loggedApp.close();
     }
     const allLogs = loggedChunks.join("");
-    expect(allLogs).toContain(`/t/${attemptId}?k=[redacted]`);
+    expect(allLogs).toContain(`"url":"/t/${attemptId}"`);
     expect(allLogs).not.toContain(cap);
+    expect(allLogs).not.toContain("%6b");
+    expect(allLogs).not.toContain("%6B");
+  });
+
+  it("keeps Telegram handoffs behind web sign-in when TAKEOVER_CAPABILITY_SECRET is unset (no fallback to SESSION_JWT_SECRET)", async () => {
+    process.env.TELEGRAM_BOT_TOKEN = "bot-token-test";
+    const prevCapSecret = process.env.TAKEOVER_CAPABILITY_SECRET;
+    delete process.env.TAKEOVER_CAPABILITY_SECRET;
+    const tgMessages: string[] = [];
+    vi.stubGlobal("fetch", async (_url: string | URL | Request, init?: RequestInit) => {
+      const parsed = JSON.parse(String(init?.body ?? "{}")) as { text?: string };
+      if (typeof parsed.text === "string") tgMessages.push(parsed.text);
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    });
+
+    const noSecretApp = await buildServer({ deps, emailForwarder: forwarder });
+    try {
+      const owner = await createAccountWithTokens("no-cap-secret@example.com", "chat-nocap");
+      const createdRes = await noSecretApp.inject({
+        method: "POST",
+        url: "/v1/notify/heightened-auth",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${owner.agentToken}`,
+          "x-machine-token": owner.machineToken,
+        },
+        payload: JSON.stringify({
+          prompt_kind: "human_takeover",
+          service: "Shopify",
+          profile_id: "default-profile",
+          session_id: "sess-no-cap",
+          registrable_origin: "shopify.com",
+          real_origin: "https://accounts.shopify.com",
+          upstream_ticket_url: "https://share-example.trycloudflare.com/s/no_cap_secret_0001/",
+          expires_at: new Date(clockMs + 10 * 60_000).toISOString(),
+        }),
+      });
+      expect(createdRes.statusCode).toBe(200);
+      const { attempt_id: attemptId } = createdRes.json() as { attempt_id: string };
+      expect(tgMessages).toHaveLength(1);
+      expect(tgMessages[0]).not.toContain("?k=");
+      expect(tgMessages[0]).toContain("requires your Trusty Squire sign-in");
+
+      // A capability forged using SESSION_JWT_SECRET MUST NOT open without web sign-in.
+      const forgedWithSessionSecret = mintTelegramTakeoverCapability(
+        deps.sessionSecret,
+        attemptId,
+        owner.account.id,
+      );
+      const res = await noSecretApp.inject({
+        method: "GET",
+        url: `/t/${attemptId}?k=${forgedWithSessionSecret}`,
+        headers: { accept: "text/html" },
+      });
+      expect(res.statusCode).toBe(302);
+      expect(res.headers.location).toContain(`/login?next=%2Ft%2F${attemptId}`);
+    } finally {
+      await noSecretApp.close();
+      if (prevCapSecret !== undefined) process.env.TAKEOVER_CAPABILITY_SECRET = prevCapSecret;
+    }
   });
 
   it("renders distinct truthful 410 status copy for revoked, already-opened, and expired links", async () => {
@@ -1052,7 +1130,7 @@ describe("Authenticated human takeover relay & notifications", () => {
     expect(revokedWebPost.statusCode).toBe(410);
     expect(revokedWebPost.body).toContain("Browser session ended");
 
-    // 2. Already opened.
+    // 2. Already opened — subsequent handback revoke MUST preserve "Link already opened".
     const openedCreate = await postTakeover(owner, {
       session_id: "sess-opened-copy",
       real_origin: "https://opened.example",
@@ -1066,6 +1144,28 @@ describe("Authenticated human takeover relay & notifications", () => {
     });
     expect(firstOpen.statusCode).toBe(303);
 
+    // Broker calls revoke on handback after the owner already opened the link.
+    const handbackRevoke = await app.inject({
+      method: "POST",
+      url: `/v1/takeovers/${openedId}/revoke`,
+      headers: {
+        "content-type": "application/json",
+        "x-machine-token": owner.machineToken,
+      },
+      payload: JSON.stringify({ session_id: "sess-opened-copy" }),
+    });
+    expect(handbackRevoke.statusCode).toBe(200);
+    expect(handbackRevoke.json()).toMatchObject({ ok: true, revoked: false });
+
+    const reopenedTg = await app.inject({
+      method: "GET",
+      url: `/t/${openedId}?k=${openedCap}`,
+      headers: { accept: "text/html" },
+    });
+    expect(reopenedTg.statusCode).toBe(410);
+    expect(reopenedTg.body).toContain("Link already opened");
+    expect(reopenedTg.body).not.toContain("Browser session ended");
+
     const reopenedWeb = await app.inject({
       method: "GET",
       url: `/t/${openedId}`,
@@ -1075,7 +1175,7 @@ describe("Authenticated human takeover relay & notifications", () => {
     expect(reopenedWeb.body).toContain("Link already opened");
     expect(reopenedWeb.body).toContain("This single-use browser handoff link was already opened.");
 
-    // 3. Expired before open.
+    // 3. Expired before open — subsequent cleanup revoke MUST preserve "Link expired".
     const expiredCreate = await postTakeover(owner, {
       session_id: "sess-expired-copy",
       real_origin: "https://expired.example",
@@ -1085,6 +1185,18 @@ describe("Authenticated human takeover relay & notifications", () => {
     const expiredCap = /\?k=([A-Za-z0-9_-]+)/.exec(tgMessages.at(-1)!)![1]!;
     clockMs += 120_000;
 
+    const expiryRevoke = await app.inject({
+      method: "POST",
+      url: `/v1/takeovers/${expiredId}/revoke`,
+      headers: {
+        "content-type": "application/json",
+        "x-machine-token": owner.machineToken,
+      },
+      payload: JSON.stringify({ session_id: "sess-expired-copy" }),
+    });
+    expect(expiryRevoke.statusCode).toBe(200);
+    expect(expiryRevoke.json()).toMatchObject({ ok: true, revoked: false });
+
     const expiredTgGet = await app.inject({
       method: "GET",
       url: `/t/${expiredId}?k=${expiredCap}`,
@@ -1093,6 +1205,7 @@ describe("Authenticated human takeover relay & notifications", () => {
     expect(expiredTgGet.statusCode).toBe(410);
     expect(expiredTgGet.body).toContain("Link expired");
     expect(expiredTgGet.body).toContain("This browser handoff link expired before it was opened.");
+    expect(expiredTgGet.body).not.toContain("Browser session ended");
 
     const expiredJson = await app.inject({
       method: "GET",

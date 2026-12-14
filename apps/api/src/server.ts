@@ -73,6 +73,9 @@ export interface BuildServerOpts {
   // Optional ShareGateway host allowlist and test seam for deterministic short-code generation.
   allowedShareHosts?: readonly string[];
   generateShareShortCode?: () => string;
+  // Dedicated secret for minting/verifying Telegram takeover capability tokens.
+  // Never falls back to sessionSecret; when absent, Telegram links stay gated behind web sign-in.
+  takeoverCapabilitySecret?: string;
 }
 
 // Base URL of the web app that install/approval links point at. The
@@ -174,8 +177,14 @@ export async function buildServer(opts: BuildServerOpts = {}): Promise<FastifyIn
   const billingEnabled =
     process.env.BILLING_ENABLED === "true" || process.env.BILLING_ENABLED === "1";
 
-  const redactTakeoverCapInUrl = (rawUrl: string): string =>
-    rawUrl.replace(/([?&]k=)[^&]+/g, "$1[redacted]");
+  // Omit query strings on takeover relay routes (/t/*) so capability tokens
+  // cannot leak into server logs under any query parameter encoding (%6b, etc.).
+  const sanitizeLoggedRequestUrl = (rawUrl: string): string => {
+    const queryIndex = rawUrl.indexOf("?");
+    if (queryIndex === -1) return rawUrl;
+    const pathname = rawUrl.slice(0, queryIndex);
+    return pathname.startsWith("/t/") ? pathname : rawUrl;
+  };
 
   const logger =
     opts.logStream === undefined &&
@@ -188,7 +197,7 @@ export async function buildServer(opts: BuildServerOpts = {}): Promise<FastifyIn
             req(request: FastifyRequest) {
               return {
                 method: request.method,
-                url: redactTakeoverCapInUrl(request.url),
+                url: sanitizeLoggedRequestUrl(request.url),
                 hostname: request.hostname,
                 remoteAddress: request.ip,
                 ...(request.socket?.remotePort !== undefined
@@ -273,11 +282,16 @@ export async function buildServer(opts: BuildServerOpts = {}): Promise<FastifyIn
   });
   const notifyEmailForwarder = opts.emailForwarder ?? deps.emailForwarder;
   const pwaBaseUrl = defaultPwaBaseUrl();
+  // Zero-login Telegram capability links require a dedicated secret; never fall
+  // back to SESSION_JWT_SECRET (fly.toml carries a public placeholder). When
+  // unset, Telegram links stay gated behind web sign-in.
+  const rawCapabilitySecret =
+    opts.takeoverCapabilitySecret ?? process.env.TAKEOVER_CAPABILITY_SECRET;
+  const trimmedCapabilitySecret = rawCapabilitySecret?.trim();
   const takeoverCapabilitySecret =
-    process.env.TAKEOVER_CAPABILITY_SECRET !== undefined &&
-    process.env.TAKEOVER_CAPABILITY_SECRET.length > 0
-      ? process.env.TAKEOVER_CAPABILITY_SECRET
-      : deps.sessionSecret;
+    trimmedCapabilitySecret !== undefined && trimmedCapabilitySecret.length >= 16
+      ? trimmedCapabilitySecret
+      : undefined;
   await fastify.register(registerNotifyRoute, {
     requireAgent: auth.requireAgent,
     deps: {
@@ -285,7 +299,7 @@ export async function buildServer(opts: BuildServerOpts = {}): Promise<FastifyIn
       machineTokenStore: deps.machineTokenStore,
       humanTakeoverStore: deps.humanTakeoverStore,
       relayBaseUrl: pwaBaseUrl,
-      takeoverCapabilitySecret,
+      ...(takeoverCapabilitySecret !== undefined ? { takeoverCapabilitySecret } : {}),
       ...(notifyEmailForwarder !== undefined ? { emailForwarder: notifyEmailForwarder } : {}),
       ...(deps.now !== undefined ? { now: deps.now } : {}),
     },
@@ -294,7 +308,7 @@ export async function buildServer(opts: BuildServerOpts = {}): Promise<FastifyIn
     humanTakeoverStore: deps.humanTakeoverStore,
     machineTokenStore: deps.machineTokenStore,
     webBaseUrl: pwaBaseUrl,
-    capabilitySecret: takeoverCapabilitySecret,
+    ...(takeoverCapabilitySecret !== undefined ? { capabilitySecret: takeoverCapabilitySecret } : {}),
     ...(deps.now !== undefined ? { now: deps.now } : {}),
   });
   await fastify.register(registerOperatorOtpRoute, {

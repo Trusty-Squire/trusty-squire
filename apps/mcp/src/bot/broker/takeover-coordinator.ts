@@ -162,13 +162,17 @@ function awaitWithAbort<T>(
   });
 }
 
+const DEFAULT_REVOKE_TIMEOUT_MS = 2_000;
+
 export class BrokerTakeoverCoordinator {
   private readonly activeByKey = new Map<string, ActiveCoalescedTakeover>();
   private readonly activeBySession = new Map<string, ActiveCoalescedTakeover>();
   private readonly now: () => number;
+  private readonly revokeTimeoutMs: number;
 
-  constructor(options: { readonly now?: () => number } = {}) {
+  constructor(options: { readonly now?: () => number; readonly revokeTimeoutMs?: number } = {}) {
     this.now = options.now ?? (() => Date.now());
+    this.revokeTimeoutMs = Math.max(10, options.revokeTimeoutMs ?? DEFAULT_REVOKE_TIMEOUT_MS);
   }
 
   private makeKey(accountId: string, profileId: string, registrableOrigin: string): string {
@@ -207,10 +211,32 @@ export class BrokerTakeoverCoordinator {
     sessionId: string,
     reason: string,
   ): Promise<void> {
-    process.stderr.write(
-      `[browser-broker] revoked takeover ${attemptId} reason=${reason} session=${sessionId}\n`,
-    );
-    await api.revokeTakeover(attemptId, sessionId).catch(() => undefined);
+    const controller = new AbortController();
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const timeoutPromise = new Promise<never>((_resolve, reject) => {
+      timer = setTimeout(() => {
+        const err = new Error("revoke_timeout");
+        controller.abort(err);
+        reject(err);
+      }, this.revokeTimeoutMs);
+      timer.unref();
+    });
+    try {
+      await Promise.race([
+        api.revokeTakeover(attemptId, sessionId, controller.signal),
+        timeoutPromise,
+      ]);
+      process.stderr.write(
+        `[browser-broker] revoked takeover ${attemptId} reason=${reason} session=${sessionId}\n`,
+      );
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      process.stderr.write(
+        `[browser-broker] revoke takeover failed ${attemptId} reason=${reason} session=${sessionId} error=${msg}\n`,
+      );
+    } finally {
+      if (timer !== null) clearTimeout(timer);
+    }
   }
 
   getActiveForSession(sessionId: string): {
@@ -676,8 +702,8 @@ export class BrokerTakeoverCoordinator {
     entry.notifyAbort.abort(new Error("takeover_ended"));
     for (const wake of entry.waiters) wake();
     entry.waiters.clear();
+    const reason = options.reason ?? "unspecified";
     if (options.revoke !== false) {
-      const reason = options.reason ?? "unspecified";
       const revokes: Array<Promise<void>> = [];
       if (entry.api !== null && entry.attemptId !== undefined) {
         revokes.push(this.revokeAttempt(entry.api, entry.attemptId, entry.ownerSessionId, reason));
@@ -699,6 +725,10 @@ export class BrokerTakeoverCoordinator {
       if (revokes.length > 0) {
         await Promise.all(revokes);
       }
+    } else if (entry.attemptId !== undefined) {
+      process.stderr.write(
+        `[browser-broker] takeover ended ${entry.attemptId} reason=${reason} session=${entry.ownerSessionId}\n`,
+      );
     }
   }
 }

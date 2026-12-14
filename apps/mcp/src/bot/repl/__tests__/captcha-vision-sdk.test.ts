@@ -298,6 +298,15 @@ describe("vision CAPTCHA broker + SDK wiring", () => {
       status: "needs_owner_action",
       reason: "captcha_unsolved",
       kind: "turnstile",
+      frameHost: "challenges.cloudflare.com",
+      shareUrl,
+    });
+    expect(first.receipt).toMatchObject({
+      status: "needs_owner_action",
+      code: "needs_owner_action",
+      reason: "captcha_unsolved",
+      kind: "turnstile",
+      frameHost: "challenges.cloudflare.com",
       shareUrl,
     });
     await vi.waitFor(() => expect(notified).toHaveLength(1));

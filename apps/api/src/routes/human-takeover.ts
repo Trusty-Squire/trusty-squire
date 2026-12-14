@@ -95,13 +95,6 @@ function unavailableTakeoverCopy(
   message: string;
   reason: "revoked" | "redeemed" | "expired" | "unavailable";
 } {
-  if (attempt !== null && attempt.revoked_at !== null) {
-    return {
-      title: "Browser session ended",
-      message: "The agent closed this browser handoff before it was opened.",
-      reason: "revoked",
-    };
-  }
   if (attempt !== null && attempt.redeemed_at !== null) {
     return {
       title: "Link already opened",
@@ -109,11 +102,29 @@ function unavailableTakeoverCopy(
       reason: "redeemed",
     };
   }
+  if (
+    attempt !== null &&
+    attempt.revoked_at !== null &&
+    attempt.revoked_at.getTime() < attempt.expires_at.getTime()
+  ) {
+    return {
+      title: "Browser session ended",
+      message: "The agent closed this browser handoff before it was opened.",
+      reason: "revoked",
+    };
+  }
   if (attempt !== null && attempt.expires_at.getTime() <= current.getTime()) {
     return {
       title: "Link expired",
       message: "This browser handoff link expired before it was opened.",
       reason: "expired",
+    };
+  }
+  if (attempt !== null && attempt.revoked_at !== null) {
+    return {
+      title: "Browser session ended",
+      message: "The agent closed this browser handoff before it was opened.",
+      reason: "revoked",
     };
   }
   return {
