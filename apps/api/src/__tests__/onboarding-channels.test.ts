@@ -815,6 +815,52 @@ describe("web-first onboarding, handoff security, default-allow mutations, and e
       },
     });
 
+    // GET /v1/mcp/install/preferences returns live account preferences for both
+    // web session cookies and agent bearer tokens, and rejects unauthenticated
+    // callers with 401 and missing accounts with 404.
+    const unauthGet = await app.inject({
+      method: "GET",
+      url: "/v1/mcp/install/preferences",
+    });
+    expect(unauthGet.statusCode).toBe(401);
+
+    const webGet = await app.inject({
+      method: "GET",
+      url: "/v1/mcp/install/preferences",
+      headers: { cookie: optInCookie },
+    });
+    expect(webGet.statusCode).toBe(200);
+    expect(webGet.headers["cache-control"]).toBe("no-store");
+    expect(webGet.json()).toEqual({
+      preferences: {
+        registry_enabled: true,
+        consent_operator_inbox_otp: true,
+        revision: revBeforeOptOut + 3,
+      },
+    });
+
+    const agentGet = await app.inject({
+      method: "GET",
+      url: "/v1/mcp/install/preferences",
+      headers: { authorization: `Bearer ${inAgentTok}` },
+    });
+    expect(agentGet.statusCode).toBe(200);
+    expect(agentGet.json()).toEqual(webGet.json());
+
+    const origFindAccountById = deps.accountStore.findAccountById.bind(deps.accountStore);
+    deps.accountStore.findAccountById = async () => null;
+    try {
+      const missingGet = await app.inject({
+        method: "GET",
+        url: "/v1/mcp/install/preferences",
+        headers: { authorization: `Bearer ${inAgentTok}` },
+      });
+      expect(missingGet.statusCode).toBe(404);
+      expect(missingGet.json()).toEqual({ error: "account_not_found" });
+    } finally {
+      deps.accountStore.findAccountById = origFindAccountById;
+    }
+
     // 5. Opt-out BETWEEN /claim and /status: /status MUST return values and revision
     //    from the SAME live account snapshot (never stale registry_enabled: true with the
     //    newer revision).

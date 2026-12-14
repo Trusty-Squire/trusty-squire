@@ -2,7 +2,12 @@ import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { ApiCallError, type AccountBrowserProxyResponse, type ApiClient } from "../../api-client.js";
+import {
+  ApiCallError,
+  type AccountBrowserProxyResponse,
+  type AccountPreferencesResponse,
+  type ApiClient,
+} from "../../api-client.js";
 import { parseEnvProxyOverride, validateProxyUrl } from "../proxy-url.js";
 import { BrokerRefusal } from "../broker/refusal.js";
 import { OperatorBroker } from "../broker/operator.js";
@@ -598,4 +603,171 @@ describe("OperatorBroker account browser proxy & TRUSTY_SQUIRE_PROXY_URL", () =>
       );
     },
   );
+});
+
+describe("OperatorBroker Gmail OTP live preference enforcement", () => {
+  let sandboxDir: string;
+  let profileDir: string;
+  let brokers: OperatorBroker[] = [];
+
+  const principal = { agentId: "otp-agent", clientId: "otp-client" };
+  const account = {
+    accountId: "acct_otp_pref",
+    agentSessionToken: "agent_tok_otp",
+    apiBaseUrl: "http://api.example.test",
+  };
+
+  beforeEach(() => {
+    sandboxDir = mkdtempSync(join(tmpdir(), "ts-broker-gmail-pref-"));
+    profileDir = join(sandboxDir, "chrome-profile");
+    mkdirSync(profileDir, { recursive: true });
+    brokers = [];
+  });
+
+  afterEach(async () => {
+    for (const broker of brokers.reverse()) {
+      await broker.shutdown().catch(() => undefined);
+    }
+    vi.restoreAllMocks();
+    rmSync(sandboxDir, { recursive: true, force: true });
+  });
+
+  it("enforces live consent_operator_inbox_otp across vault.verifyEmail and vault.otp and fails closed on API outage after opt-out", async () => {
+    let inboxOtpPref: boolean | "error" = false;
+    const getAccountPreferences = vi.fn<() => Promise<AccountPreferencesResponse>>(async () => {
+      if (inboxOtpPref === "error") {
+        throw new Error("Preferences API timed out");
+      }
+      return {
+        preferences: {
+          registry_enabled: false,
+          consent_operator_inbox_otp: inboxOtpPref,
+          revision: 4,
+        },
+      };
+    });
+    const readGmailSpy = vi.fn(async (kind: "code" | "link") =>
+      kind === "link"
+        ? ({ status: "available", value: "https://example.test/verify?token=abc123" } as const)
+        : ({ status: "available", value: "482910" } as const),
+    );
+    const navigateSpy = vi.fn(async () => undefined);
+    let createdDriver!: SquirewrightDriver;
+
+    const broker = new OperatorBroker({
+      registryBaseUrl: "http://unused.test",
+      defaultProfileDir: profileDir,
+      pinDefaultProfileDir: true,
+      apiFactory: () => ({ getAccountPreferences }) as unknown as ApiClient,
+      squirewrightDriverFactory: async (ctx) => {
+        const driver = await createMockDriver({
+          ...(ctx.proxy !== undefined ? { proxy: ctx.proxy } : {}),
+        });
+        createdDriver = driver;
+        vi.spyOn(driver, "readGmailVerification").mockImplementation(readGmailSpy);
+        vi.spyOn(driver, "navigate").mockImplementation(navigateSpy);
+        return driver;
+      },
+    });
+    brokers.push(broker);
+
+    const opened = await broker.open(
+      principal,
+      { serviceUrl: "https://example.test/", repl: true, account },
+      "req-open-otp",
+    );
+    const sessionId = opened.sessionId!;
+    const current = await createdDriver.currentPage();
+    const page = {
+      contextId: current.handle.contextId,
+      pageId: current.handle.pageId,
+      docGen: current.handle.docGen,
+    };
+
+    // 1. With consent_operator_inbox_otp=false, vault.verifyEmail returns disabled without touching Gmail.
+    const verifyDisabled = await broker.rpc(
+      principal,
+      {
+        rpcVersion: 1,
+        sessionId,
+        method: "vault.verifyEmail",
+        params: { ...page, topOrigin: "https://example.test" },
+      },
+      "req-verify-disabled",
+    );
+    expect(verifyDisabled.ok).toBe(true);
+    expect(verifyDisabled.result).toEqual({
+      opened: false,
+      status: "disabled",
+      reason: "Gmail OTP & verification links is disabled in https://trustysquire.ai/vault/settings",
+    });
+    expect(readGmailSpy).not.toHaveBeenCalled();
+
+    // 2. With consent_operator_inbox_otp=false, vault.otp({ gmail }) returns unavailable + disabled reason without touching Gmail.
+    const otpDisabled = await broker.rpc(
+      principal,
+      {
+        rpcVersion: 1,
+        sessionId,
+        method: "vault.otp",
+        params: {
+          ...page,
+          topOrigin: "https://example.test",
+          target: { kind: "selector", selector: "input[name='code']" },
+          gmail: {},
+        },
+      },
+      "req-otp-disabled",
+    );
+    expect(otpDisabled.ok).toBe(true);
+    expect(otpDisabled.result).toMatchObject({
+      injected: false,
+      status: "unavailable",
+      code: "otp_unavailable",
+      reason: "Gmail OTP & verification links is disabled in https://trustysquire.ai/vault/settings",
+    });
+    expect(readGmailSpy).not.toHaveBeenCalled();
+
+    // 3. Transient API outage after observing false MUST still fail closed (zero Gmail reads).
+    inboxOtpPref = "error";
+    const verifyOutage = await broker.rpc(
+      principal,
+      {
+        rpcVersion: 1,
+        sessionId,
+        method: "vault.verifyEmail",
+        params: { ...page, topOrigin: "https://example.test" },
+      },
+      "req-verify-outage",
+    );
+    expect(verifyOutage.ok).toBe(true);
+    expect(verifyOutage.result).toEqual({
+      opened: false,
+      status: "disabled",
+      reason: "Gmail OTP & verification links is disabled in https://trustysquire.ai/vault/settings",
+    });
+    expect(readGmailSpy).not.toHaveBeenCalled();
+
+    // 4. Owner toggles Gmail OTP back ON -> immediately resumes reading Gmail on the same session!
+    inboxOtpPref = true;
+    const verifyEnabled = await broker.rpc(
+      principal,
+      {
+        rpcVersion: 1,
+        sessionId,
+        method: "vault.verifyEmail",
+        params: { ...page, topOrigin: "https://example.test" },
+      },
+      "req-verify-enabled",
+    );
+    expect(verifyEnabled.ok).toBe(true);
+    expect(verifyEnabled.result).toEqual({ opened: true, status: "opened" });
+    expect(readGmailSpy).toHaveBeenCalledTimes(1);
+    expect(navigateSpy).toHaveBeenCalledWith(
+      "https://example.test/verify?token=abc123",
+      expect.anything(),
+    );
+
+    await broker.closeSession(principal, { sessionId }, "req-close-otp");
+  });
 });

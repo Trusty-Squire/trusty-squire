@@ -85,11 +85,51 @@ it("allows credential references but refuses embedded literals before sending", 
 
 it("requires consent before sending anything", async () => {
   const send = vi.fn();
-  expect(await call(publish, send)).toMatchObject({
+  const res = await call(publish, send);
+  expect(res).toMatchObject({
     ok: false,
-    message: expect.stringContaining("npx @trusty-squire/mcp settings"),
+    error: "consent_required",
+    message: expect.stringContaining("https://trustysquire.ai/vault/settings"),
   });
+  expect((res as { message: string }).message).toContain("npx @trusty-squire/mcp settings");
   expect(send).not.toHaveBeenCalled();
+});
+
+it.each([
+  { label: "enabled", prefResponse: () => Response.json({ preferences: { registry_enabled: true, consent_operator_inbox_otp: true, revision: 1 } }), allowed: true },
+  { label: "disabled", prefResponse: () => Response.json({ preferences: { registry_enabled: false, consent_operator_inbox_otp: true, revision: 2 } }), allowed: false },
+  { label: "404", prefResponse: () => new Response("{}", { status: 404 }), allowed: false },
+  { label: "malformed", prefResponse: () => new Response("not-json", { status: 200 }), allowed: false },
+  { label: "timeout", prefResponse: () => Promise.reject(new DOMException("timeout", "TimeoutError")), allowed: false },
+])("enforces live GET /v1/mcp/install/preferences for publish ($label)", async ({ prefResponse, allowed }) => {
+  const registryCalls: string[] = [];
+  const api = new ApiClient({
+    apiBaseUrl: "https://api.test",
+    registryBaseUrl: registryBaseUrl({}),
+    machineToken: "tsm_fixture",
+    agentSessionToken: "agent-tok",
+    accountId: "test-account",
+    fetch: async (input) => {
+      const url = String(input);
+      if (url === "https://api.test/v1/mcp/install/preferences") {
+        return await prefResponse();
+      }
+      registryCalls.push(url);
+      return Response.json({ playbook: { id: "pb_1" } });
+    },
+  });
+  const res = await tool.handler(tool.inputSchema.parse(publish), api);
+  if (allowed) {
+    expect(res).toMatchObject({ ok: true, playbook: { id: "pb_1" } });
+    expect(registryCalls).toHaveLength(1);
+  } else {
+    expect(res).toMatchObject({
+      ok: false,
+      error: "consent_required",
+      message: expect.stringContaining("https://trustysquire.ai/vault/settings"),
+    });
+    expect(registryCalls).toHaveLength(0);
+  }
 });
 
 it("respects revocation while the same client remains connected", async () => {

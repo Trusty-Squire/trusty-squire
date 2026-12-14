@@ -515,6 +515,7 @@ export class OperatorBroker implements BrokerTransportPort {
   private readonly vaultFetchPolicyLoadError?: BrokerRefusal;
   private readonly apis = new Map<string, Map<string, ApiClient>>();
   private readonly observedAccountProxy = new Map<string, boolean>();
+  private readonly observedAccountInboxOtp = new Map<string, boolean>();
   private readonly replBridges = new Map<string, ReplBridgeEntry>();
   private readonly requestControllers = new Map<
     string,
@@ -1528,6 +1529,41 @@ export class OperatorBroker implements BrokerTransportPort {
     }
   }
 
+  private async isAccountInboxOtpAllowed(
+    api: ApiClient | null,
+    accountId: string | undefined,
+    signal: AbortSignal,
+  ): Promise<boolean> {
+    const cacheKey = accountId ?? "__default__";
+    if (api === null || typeof api.getAccountPreferences !== "function") {
+      return this.observedAccountInboxOtp.get(cacheKey) !== false;
+    }
+    try {
+      const rawResponse: unknown = await api.getAccountPreferences({ signal, timeoutMs: 3_000 });
+      const prefs =
+        rawResponse !== null && typeof rawResponse === "object" && !Array.isArray(rawResponse)
+          ? (rawResponse as { preferences?: unknown }).preferences
+          : null;
+      const value =
+        prefs !== null && typeof prefs === "object" && !Array.isArray(prefs)
+          ? (prefs as { consent_operator_inbox_otp?: unknown }).consent_operator_inbox_otp
+          : undefined;
+      if (typeof value === "boolean") {
+        this.observedAccountInboxOtp.set(cacheKey, value);
+        return value;
+      }
+      return this.observedAccountInboxOtp.get(cacheKey) !== false;
+    } catch {
+      if (signal.aborted) {
+        throw signal.reason;
+      }
+      if (this.observedAccountInboxOtp.get(cacheKey) === false) {
+        return false;
+      }
+      return true;
+    }
+  }
+
   private async openSquirewrightSession(
     principal: BrokerPrincipal,
     input: z.infer<typeof openSchema>,
@@ -2043,6 +2079,14 @@ export class OperatorBroker implements BrokerTransportPort {
         };
 
         const readSessionGmail: GmailVerificationReader = async (kind, origin, options, signal) => {
+          const inboxOtpAllowed = await this.isAccountInboxOtpAllowed(
+            sessionApi,
+            sessionAccountId ?? undefined,
+            signal,
+          );
+          if (!inboxOtpAllowed) {
+            return { status: "disabled" };
+          }
           let effectiveOptions = options;
           if (
             options.accounts === undefined &&

@@ -123,24 +123,27 @@ export async function listenSharedMcp(
         const loadApi = async () => {
           const session =
             profile !== undefined ? await guard.bind().catch(() => null) : await guard.bind();
-          return session?.agent_session_token
-            ? new ApiClient({
-                apiBaseUrl: session.api_base_url,
-                registryBaseUrl: registryBaseUrl(),
-                playbookBaseUrl: playbookBaseUrl(),
-                playbookConsent: async () => {
-                  const current = await guard.bind().catch(() => null);
-                  return (
-                    current?.account_id === session.account_id &&
-                    current?.consent_skillify_telemetry === true
-                  );
-                },
-                agentSessionToken: session.agent_session_token,
-                agentIdentity: agentId,
-                ...(session.account_id ? { accountId: session.account_id } : {}),
-                ...(session.machine_token ? { machineToken: session.machine_token } : {}),
-              })
-            : null;
+          if (!session?.agent_session_token) return null;
+          const client: ApiClient = new ApiClient({
+            apiBaseUrl: session.api_base_url,
+            registryBaseUrl: registryBaseUrl(),
+            playbookBaseUrl: playbookBaseUrl(),
+            playbookConsent: async (): Promise<boolean> => {
+              const current = await guard.bind().catch(() => null);
+              if (current?.account_id !== session.account_id) return false;
+              try {
+                const res = await client.getAccountPreferences({ timeoutMs: 3_000 });
+                return res?.preferences?.registry_enabled === true;
+              } catch {
+                return false;
+              }
+            },
+            agentSessionToken: session.agent_session_token,
+            agentIdentity: agentId,
+            ...(session.account_id ? { accountId: session.account_id } : {}),
+            ...(session.machine_token ? { machineToken: session.machine_token } : {}),
+          });
+          return client;
         };
         const admission = createServerCallAdmission();
         const connection = new AbortController();

@@ -248,19 +248,26 @@ describe("strict command flags", () => {
     }
   });
 
-  it("accepts both value forms for connect, settings, and logout", () => {
+  it("accepts valid flags for connect, settings, and logout", () => {
     for (const argv of [
       ["connect", "--target=claude-code"],
       ["connect", "--target", "claude-code"],
     ]) {
       expect(parseArgs(argv).target).toBe("claude-code");
     }
-    for (const argv of [
-      ["settings", "--target=codex"],
-      ["settings", "--target", "codex"],
-    ]) {
-      expect(parseArgs(argv)).toMatchObject({ command: "settings", target: "codex" });
-    }
+    expect(parseArgs(["settings", "--json"])).toMatchObject({
+      command: "settings",
+      json: true,
+      noInteractive: true,
+    });
+    expect(parseArgs(["settings", "--skip-browser"])).toMatchObject({
+      command: "settings",
+      skipBrowser: true,
+    });
+    expect(parseArgs(["settings", "--no-interactive"])).toMatchObject({
+      command: "settings",
+      noInteractive: true,
+    });
     for (const argv of [
       ["logout", "--account=account"],
       ["logout", "--account", "account"],
@@ -282,11 +289,11 @@ describe("strict command flags", () => {
     { argv: ["connect", "--new-profile=work", "--profile-name=work"], message: "cannot be combined" },
     { argv: ["connect", "--profile=work", "--new-profile=test"], message: "cannot be combined" },
     { argv: ["connect", "--targte=codex"], message: "Valid flags" },
-    { argv: ["settings", "--json"], message: "Valid flags" },
+    { argv: ["settings", "--target=codex"], message: "Valid flags" },
     { argv: ["logout", "--target=codex"], message: "Valid flags" },
     { argv: ["help", "--target=codex"], message: "Valid flags" },
     { argv: ["connect", "--target"], message: "Valid values" },
-    { argv: ["settings", "--target="], message: "Valid values" },
+    { argv: ["settings", "--json=true"], message: "Valid form: --json" },
     { argv: ["logout", "--account"], message: "non-empty account id" },
     { argv: ["connect", "--target=not-an-agent"], message: "Valid values" },
     { argv: ["connect", "--target=constructor"], message: "Valid values" },
@@ -317,7 +324,7 @@ describe("strict command flags", () => {
   it.each([
     ["connect", "--targte=codex"],
     ["connect", "--force-relogin=gogle"],
-    ["settings", "--json"],
+    ["settings", "--target=codex"],
     ["logout", "--target=codex"],
     ["help", "--target=codex"],
   ])("exits 64 for an invalid %s option", async (command, flag) => {
