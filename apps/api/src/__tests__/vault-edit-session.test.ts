@@ -860,6 +860,162 @@ describe("single-ceremony edit_token and unified PATCH /v1/vault/credentials/:id
     expect(afterRetry.fields).toEqual({ password: "save-2-value" });
   });
 
+  it("coordinates concurrent credential creation with in-memory Edit so no rejected Edit records Activity and its token remains usable", async () => {
+    const cred = await createCred(cookie, {
+      service: "lulu.com",
+      label: "default",
+      fields: { password: "initial-value" },
+      observed_hosts: ["lulu.com"],
+    });
+
+    // Case A: Edit is paused at its Activity write while a concurrent Create
+    // requests the same (service, label). Because Create participates in the
+    // same per-account lock, Create cannot invalidate Edit's label check mid-commit.
+    const openedA = await completeFetchApproval({ cookie }, cred.reference);
+    const origRecord = deps.vaultAuditStore.record.bind(deps.vaultAuditStore);
+    let editAuditEntered!: () => void;
+    let releaseEditAudit!: () => void;
+    const editAuditReady = new Promise<void>((resolve) => {
+      editAuditEntered = resolve;
+    });
+    const editAuditGate = new Promise<void>((resolve) => {
+      releaseEditAudit = resolve;
+    });
+
+    let interceptedEdit = false;
+    const recordSpy = vi.spyOn(deps.vaultAuditStore, "record").mockImplementation(async (event) => {
+      if (!interceptedEdit && event.payload.approval_id === openedA.approvalId) {
+        interceptedEdit = true;
+        editAuditEntered();
+        await editAuditGate;
+      }
+      return await origRecord(event);
+    });
+
+    const editPromiseA = server.inject({
+      method: "PATCH",
+      url: `/v1/vault/credentials/${cred.id}`,
+      headers: { cookie, "content-type": "application/json" },
+      payload: {
+        edit_token: openedA.editToken,
+        label: "prod",
+        fields: { password: "edited-value" },
+      },
+    });
+    await editAuditReady;
+
+    const createPromiseA = server.inject({
+      method: "POST",
+      url: "/v1/vault/credentials/manual",
+      headers: { cookie, "content-type": "application/json" },
+      payload: {
+        service: "lulu.com",
+        label: "prod",
+        fields: { password: "created-value" },
+        observed_hosts: ["lulu.com"],
+      },
+    });
+    // Give Create enough ticks to clear auth and either complete (if unlocked)
+    // or block on the shared per-account lock while Edit is paused at Activity.
+    await new Promise((resolve) => setTimeout(resolve, 25));
+
+    releaseEditAudit();
+    const [editResA, createResA] = await Promise.all([editPromiseA, createPromiseA]);
+    recordSpy.mockRestore();
+
+    // Edit must NOT return 409 with an orphan rotation in Activity.
+    expect(editResA.statusCode).toBe(200);
+    expect([200, 201]).toContain(createResA.statusCode);
+
+    // Case B: Create acquires the lock first and pauses before inserting the
+    // new (service, label); Edit passes its pre-lock check and queues on the
+    // lock. Once Create finishes, Edit must be rejected with 409
+    // credential_name_conflict BEFORE Activity, leaving zero Activity entry for
+    // the rejected Edit and keeping its edit_token usable for retry.
+    const openedB = await completeFetchApproval({ cookie }, cred.reference);
+    const origEncrypt = deps.kms.encrypt.bind(deps.kms);
+    let createEncryptEntered!: () => void;
+    let releaseCreateEncrypt!: () => void;
+    const createEncryptReady = new Promise<void>((resolve) => {
+      createEncryptEntered = resolve;
+    });
+    const createEncryptGate = new Promise<void>((resolve) => {
+      releaseCreateEncrypt = resolve;
+    });
+
+    let encryptCalls = 0;
+    const encryptSpy = vi.spyOn(deps.kms, "encrypt").mockImplementation(async (plaintext) => {
+      encryptCalls += 1;
+      if (encryptCalls === 1) {
+        createEncryptEntered();
+        await createEncryptGate;
+      }
+      return await origEncrypt(plaintext);
+    });
+
+    const createPromiseB = server.inject({
+      method: "POST",
+      url: "/v1/vault/credentials/manual",
+      headers: { cookie, "content-type": "application/json" },
+      payload: {
+        service: "lulu.com",
+        label: "staging",
+        fields: { password: "staging-created" },
+        observed_hosts: ["lulu.com"],
+      },
+    });
+    await createEncryptReady;
+
+    const editPromiseB = server.inject({
+      method: "PATCH",
+      url: `/v1/vault/credentials/${cred.id}`,
+      headers: { cookie, "content-type": "application/json" },
+      payload: {
+        edit_token: openedB.editToken,
+        label: "staging",
+        fields: { password: "should-not-land" },
+      },
+    });
+    await new Promise((resolve) => setTimeout(resolve, 25));
+
+    releaseCreateEncrypt();
+    const [createResB, editResB] = await Promise.all([createPromiseB, editPromiseB]);
+    encryptSpy.mockRestore();
+
+    expect(createResB.statusCode).toBe(201);
+    expect(editResB.statusCode).toBe(409);
+    expect((editResB.json() as { error: string }).error).toBe("credential_name_conflict");
+
+    // Original credential stays untouched and rejected Edit leaves ZERO Activity entry.
+    const storedAfterConflict = await deps.credentialStore.findActive(cred.reference);
+    expect(storedAfterConflict?.label).toBe("prod");
+    const auditsAfterConflict = await deps.vaultAuditStore.list(accountId, {
+      reference: cred.reference,
+    });
+    expect(
+      auditsAfterConflict.filter(
+        (e) =>
+          (e.type === VAULT_AUDIT_TYPES.rotated || e.type === VAULT_AUDIT_TYPES.metadataEdited) &&
+          e.payload.approval_id === openedB.approvalId,
+      ),
+    ).toHaveLength(0);
+
+    // Rejected Edit's edit_token remains usable for retry with a free label.
+    const retryAfterConflict = await server.inject({
+      method: "PATCH",
+      url: `/v1/vault/credentials/${cred.id}`,
+      headers: { cookie, "content-type": "application/json" },
+      payload: {
+        edit_token: openedB.editToken,
+        label: "canary",
+        fields: { password: "retried-value" },
+      },
+    });
+    expect(retryAfterConflict.statusCode).toBe(200);
+    const revealedRetry = await completeFetchApproval({ cookie }, cred.reference);
+    expect(revealedRetry.fields).toEqual({ password: "retried-value" });
+  });
+
   it("preserves untouched existing field names with surrounding whitespace during unified Edit", async () => {
     const cred = await createCred(cookie, {
       service: "LegacySvc",

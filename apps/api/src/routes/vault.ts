@@ -38,6 +38,7 @@ import type { ApiDeps } from "../services/deps.js";
 import type { EmailForwarder } from "../services/email-forwarder.js";
 import { buildEmailForwarder } from "../services/webhook-forwarder.js";
 import { clearSessionCookie } from "../auth/middleware.js";
+import { withInMemoryCredentialLock } from "../services/in-memory-credential-lock.js";
 import {
   applyCredentialMetadataChanges,
   credentialLabelSchema,
@@ -297,29 +298,6 @@ export const registerVaultRoute: FastifyPluginAsync<{
   // Defaults to an env-configured forwarder (no-op when RESEND_API_KEY is
   // unset); tests inject a stub. Powers the "new key added" notification.
   const forwarder = buildEmailForwarder(opts.emailForwarder);
-
-  // Per-account critical-section queue for the non-Prisma (in-memory) unified
-  // edit commit path so precondition checks, Activity recording, and credential
-  // mutations commit atomically without interleaving across overlapping Saves.
-  const inMemoryAccountEditLocks = new Map<string, Promise<void>>();
-  const withAccountEditLock = async <T>(accountId: string, fn: () => Promise<T>): Promise<T> => {
-    const prev = inMemoryAccountEditLocks.get(accountId) ?? Promise.resolve();
-    let release!: () => void;
-    const current = new Promise<void>((resolve) => {
-      release = resolve;
-    });
-    const tail = prev.then(() => current);
-    inMemoryAccountEditLocks.set(accountId, tail);
-    await prev;
-    try {
-      return await fn();
-    } finally {
-      release();
-      if (inMemoryAccountEditLocks.get(accountId) === tail) {
-        inMemoryAccountEditLocks.delete(accountId);
-      }
-    }
-  };
   // ── list (web + agent): metadata only, no secret values ──────
   fastify.get("/v1/vault/credentials", { preHandler: opts.requireAny }, async (req, reply) => {
     const auth = req.auth!;
@@ -496,10 +474,10 @@ export const registerVaultRoute: FastifyPluginAsync<{
       // preserve exact pre-existing field names without trimming or 120-char rejection.
       if (!hasMetadataInput && data.edit_token === undefined) {
         try {
-          const result = await opts.deps.vault.replaceFields(
-            target.reference,
+          const result = await withInMemoryCredentialLock(
+            opts.deps.credentialStore,
             auth.account_id,
-            fieldsFrom(data),
+            () => opts.deps.vault.replaceFields(target.reference, auth.account_id, fieldsFrom(data)),
           );
           return reply.code(200).send(result);
         } catch (err) {
@@ -714,7 +692,10 @@ export const registerVaultRoute: FastifyPluginAsync<{
           }
           notifyVaultAuditAfterCommit(opts.deps.vaultAuditStore, auditEvent);
         } else {
-          const committed = await withAccountEditLock(auth.account_id, async () => {
+          const committed = await withInMemoryCredentialLock(
+            opts.deps.credentialStore,
+            auth.account_id,
+            async () => {
             const current = await opts.deps.credentialStore.findActive(target.reference);
             if (current === null) {
               throw new CredentialNotFoundError(target.reference);
@@ -884,7 +865,9 @@ export const registerVaultRoute: FastifyPluginAsync<{
         reply.code(404).send({ error: "credential_not_found" });
         return;
       }
-      await opts.deps.vault.delete(target.reference, auth.account_id);
+      await withInMemoryCredentialLock(opts.deps.credentialStore, auth.account_id, () =>
+        opts.deps.vault.delete(target.reference, auth.account_id),
+      );
       return reply.code(204).send();
     },
   );
@@ -1003,7 +986,9 @@ export const registerVaultRoute: FastifyPluginAsync<{
         return;
       }
       try {
-        await opts.deps.vault.restore(target.reference, auth.account_id);
+        await withInMemoryCredentialLock(opts.deps.credentialStore, auth.account_id, () =>
+          opts.deps.vault.restore(target.reference, auth.account_id),
+        );
         return reply.code(200).send({ id: target.id, restored: true });
       } catch (err) {
         if (err instanceof RestoreConflictError) {
@@ -1043,11 +1028,16 @@ export const registerVaultRoute: FastifyPluginAsync<{
         return;
       }
       try {
-        const result = await opts.deps.vault.addField(
-          target.reference,
+        const result = await withInMemoryCredentialLock(
+          opts.deps.credentialStore,
           auth.account_id,
-          parsed.data.name,
-          parsed.data.value,
+          () =>
+            opts.deps.vault.addField(
+              target.reference,
+              auth.account_id,
+              parsed.data.name,
+              parsed.data.value,
+            ),
         );
         return reply.code(200).send(result);
       } catch (err) {
@@ -1094,26 +1084,28 @@ async function storeUpsert(
     reply.code(400).send({ error: "login_hosts_required" });
     return;
   }
-  const entry = await opts.deps.vault.store({
-    account_id: accountId,
-    subscription_id: ulid(),
-    service: data.service,
-    ...(data.write_id !== undefined ? { write_id: data.write_id } : {}),
-    ...(data.label !== undefined ? { label: data.label } : {}),
-    fields: fieldsFrom(data),
-    ...(data.type !== undefined ? { type: data.type } : {}),
-    ...(data.env_var_suggestion !== undefined
-      ? { env_var_suggestion: data.env_var_suggestion }
-      : {}),
-    ...(data.observed_hosts !== undefined ? { observed_hosts: data.observed_hosts } : {}),
-    metadata: {
-      source,
-      ...(data.auth_shape !== undefined ? { auth_shape: data.auth_shape } : {}),
-      ...(authStrategy !== undefined ? { auth_strategy: authStrategy } : {}),
-      ...(data.signin_url !== undefined ? { signin_url: data.signin_url } : {}),
-      ...(loginHosts !== undefined ? { login_hosts: loginHosts } : {}),
-    },
-  });
+  const entry = await withInMemoryCredentialLock(opts.deps.credentialStore, accountId, () =>
+    opts.deps.vault.store({
+      account_id: accountId,
+      subscription_id: ulid(),
+      service: data.service,
+      ...(data.write_id !== undefined ? { write_id: data.write_id } : {}),
+      ...(data.label !== undefined ? { label: data.label } : {}),
+      fields: fieldsFrom(data),
+      ...(data.type !== undefined ? { type: data.type } : {}),
+      ...(data.env_var_suggestion !== undefined
+        ? { env_var_suggestion: data.env_var_suggestion }
+        : {}),
+      ...(data.observed_hosts !== undefined ? { observed_hosts: data.observed_hosts } : {}),
+      metadata: {
+        source,
+        ...(data.auth_shape !== undefined ? { auth_shape: data.auth_shape } : {}),
+        ...(authStrategy !== undefined ? { auth_strategy: authStrategy } : {}),
+        ...(data.signin_url !== undefined ? { signin_url: data.signin_url } : {}),
+        ...(loginHosts !== undefined ? { login_hosts: loginHosts } : {}),
+      },
+    }),
+  );
   // Send the legacy email when a key lands unattended. Only on a fresh
   // create (not a rotation), and never fatal to the store. Telegram
   // lifecycle alerts are separate and already follow the audit write.
