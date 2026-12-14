@@ -379,6 +379,212 @@ describe.runIf(CHROME_BINARY !== null)(
       expect(await phone.evaluate(() => (window as unknown as { blanks: number[] }).blanks)).toEqual([]);
     }, 25_000);
 
+    it("liveshare-kb-shrink-1: keeps stale mobile frames full width and top-pinned across keyboard open/close without affecting width resizes", async () => {
+      const fixture = await startFixtureServer((_req, res) => {
+        res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+        res.end(`<!doctype html>
+          <meta name="viewport" content="width=device-width, initial-scale=1">
+          <style>
+            * { box-sizing: border-box; }
+            body { margin: 0; min-height: 1200px; background: #ffffff; }
+            #header {
+              height: 60px;
+              width: 100%;
+              background: #22c55e;
+              border-left: 24px solid #3b82f6;
+              border-right: 24px solid #ef4444;
+            }
+            #action {
+              position: absolute;
+              left: 40px;
+              top: 120px;
+              width: 310px;
+              height: 60px;
+              border: 0;
+              background: #2563eb;
+              color: #ffffff;
+            }
+          </style>
+          <div id="header"></div>
+          <button id="action" type="button" onclick="window.__actionClicks = (window.__actionClicks || 0) + 1">Tap</button>`);
+      });
+      cleanups.push(fixture.close);
+      const target = await SquirewrightDriver.launch({ executablePath: CHROME_BINARY!, headless: true });
+      cleanups.push(() => target.close());
+      await target.navigate(fixture.origin, (await target.currentPage()).handle);
+      const handle = (await target.currentPage()).handle;
+      const gateway = new ShareGateway({ env: { TRUSTY_SQUIRE_SHARE_LOCAL_ONLY: "1" } });
+      cleanups.push(() => gateway.close());
+      const provider = createSquirewrightLiveShareProvider(target, { gateway });
+      cleanups.push(async () => { await provider.stopShare(); });
+      const share = await provider.startShare({ handle, mode: "takeover" });
+      const { browser, page: phone } = await launchMobileShareViewer(CHROME_BINARY!);
+      cleanups.push(() => browser.close());
+      await phone.addInitScript(() => {
+        const viewport = window.visualViewport!;
+        const height = Object.getOwnPropertyDescriptor(VisualViewport.prototype, "height")!.get!;
+        Object.defineProperty(viewport, "height", {
+          get: () => height.call(viewport) - (document.documentElement.dataset.keyboard === "open" ? 350 : 0),
+        });
+        const src = Object.getOwnPropertyDescriptor(HTMLImageElement.prototype, "src")!;
+        let holding = false;
+        let held: (() => void) | undefined;
+        Object.assign(window, {
+          holdFrame: () => { holding = true; },
+          frameHeld: () => !!held,
+          releaseFrame: () => {
+            holding = false;
+            held?.();
+            held = undefined;
+          },
+        });
+        Object.defineProperty(HTMLImageElement.prototype, "src", {
+          ...src,
+          set(value: string) {
+            if (holding && value.startsWith("data:image/jpeg;base64,")) {
+              held = () => src.set!.call(this, value);
+            } else {
+              src.set!.call(this, value);
+            }
+          },
+        });
+      });
+
+      const framing = () => phone.evaluate(() => {
+        const stage = document.getElementById("screen")!.getBoundingClientRect();
+        const canvas = document.getElementById("canvas") as HTMLCanvasElement;
+        const box = canvas.getBoundingClientRect();
+        const style = getComputedStyle(canvas);
+        const imageRatio = canvas.width / canvas.height;
+        const boxRatio = box.width / box.height;
+        const width = style.objectFit === "contain" && boxRatio > imageRatio
+          ? box.height * imageRatio
+          : box.width;
+        const height = style.objectFit === "contain" && boxRatio < imageRatio
+          ? box.width / imageRatio
+          : box.height;
+        const left = box.left + (box.width - width) / 2;
+        const top = box.top + (box.height - height) / 2;
+        return {
+          pinWidth: canvas.classList.contains("pin-width"),
+          stage: { left: stage.left, top: stage.top, width: stage.width, height: stage.height },
+          rendered: { left, top, width, height },
+        };
+      });
+
+      const sampleCompositedPixels = async (points: Array<{ x: number; y: number }>) => {
+        const pngBase64 = (await phone.screenshot()).toString("base64");
+        return phone.evaluate(async ({ base64, pts }) => {
+          const res = await fetch("data:image/png;base64," + base64);
+          const bitmap = await createImageBitmap(await res.blob());
+          const off = document.createElement("canvas");
+          off.width = bitmap.width;
+          off.height = bitmap.height;
+          const ctx = off.getContext("2d")!;
+          ctx.drawImage(bitmap, 0, 0);
+          const dpr = window.devicePixelRatio;
+          return pts.map(({ x, y }) =>
+            Array.from(ctx.getImageData(Math.round(x * dpr), Math.round(y * dpr), 1, 1).data.slice(0, 3)),
+          );
+        }, { base64: pngBase64, pts: points });
+      };
+
+      const resizeKeyboard = (open: boolean) => phone.evaluate((isOpen) => {
+        document.documentElement.dataset.keyboard = isOpen ? "open" : "closed";
+        window.visualViewport!.dispatchEvent(new Event("resize"));
+      }, open);
+
+      await phone.goto(share.url);
+      const canvas = phone.locator("#canvas.has-frame");
+      await canvas.waitFor();
+      await vi.waitFor(async () => {
+        expect(await canvas.evaluate((el) => [
+          (el as HTMLCanvasElement).width,
+          (el as HTMLCanvasElement).height,
+        ])).toEqual([390 * 3, 750 * 3]);
+      });
+      const initial = await framing();
+      expect(initial.pinWidth).toBe(false);
+      expect(initial.rendered).toEqual(initial.stage);
+
+      // Keyboard opens: hold the resized frame and verify full-width 1:1 framing (no pillarbox).
+      await phone.locator("#focus").tap();
+      await phone.evaluate("holdFrame()");
+      await resizeKeyboard(true);
+      await phone.waitForFunction(() => document.body.classList.contains("keyboard-open"));
+      await phone.waitForFunction("frameHeld()");
+
+      const openStale = await framing();
+      expect(openStale.pinWidth).toBe(true);
+      expect(openStale.stage.height).toBe(410);
+      expect(openStale.rendered.width).toBeCloseTo(openStale.stage.width, 1);
+      expect(openStale.rendered.left).toBeCloseTo(openStale.stage.left, 1);
+      expect(openStale.rendered.top).toBeCloseTo(openStale.stage.top, 1);
+      expect(openStale.rendered.height).toBeCloseTo(750, 1);
+
+      const [openLeftEdge, openCenter, openRightEdge] = await sampleCompositedPixels([
+        { x: 12, y: openStale.stage.top + 30 },
+        { x: 195, y: openStale.stage.top + 30 },
+        { x: 378, y: openStale.stage.top + 30 },
+      ]);
+      // Left blue edge (#3b82f6), green center (#22c55e), right red edge (#ef4444) stay flush at full width.
+      expect(openLeftEdge![2]).toBeGreaterThan(200);
+      expect(openCenter![1]).toBeGreaterThan(170);
+      expect(openRightEdge![0]).toBeGreaterThan(200);
+
+      // Release resized frame: steady-state object-fit: contain resumes and taps map accurately.
+      await phone.evaluate("releaseFrame()");
+      await vi.waitFor(async () => {
+        expect(await canvas.evaluate((el) => (el as HTMLCanvasElement).height)).toBe(410 * 3);
+      });
+      const openSteady = await framing();
+      expect(openSteady.pinWidth).toBe(false);
+      expect(openSteady.rendered).toEqual(openSteady.stage);
+      await canvas.tap({ position: { x: 195, y: 150 } });
+      await vi.waitFor(async () => expect(await target.evaluate(handle, "window.__actionClicks")).toBe(1));
+
+      // Keyboard closes: hold the taller frame and verify 1:1 full-width top-pinned framing (no zoom-crop or vertical jump).
+      await phone.evaluate("holdFrame()");
+      await phone.locator("#hide-keyboard").tap();
+      await resizeKeyboard(false);
+      await phone.waitForFunction(() => !document.body.classList.contains("keyboard-open"));
+      await phone.waitForFunction("frameHeld()");
+
+      const closeStale = await framing();
+      expect(closeStale.pinWidth).toBe(true);
+      expect(closeStale.stage.height).toBe(750);
+      expect(closeStale.rendered.width).toBeCloseTo(closeStale.stage.width, 1);
+      expect(closeStale.rendered.height).toBeCloseTo(410, 1);
+      expect(closeStale.rendered.left).toBeCloseTo(closeStale.stage.left, 1);
+      expect(closeStale.rendered.top).toBeCloseTo(closeStale.stage.top, 1);
+
+      const [closeLeftEdge, closeCenter, closeRightEdge] = await sampleCompositedPixels([
+        { x: 12, y: closeStale.stage.top + 30 },
+        { x: 195, y: closeStale.stage.top + 30 },
+        { x: 378, y: closeStale.stage.top + 30 },
+      ]);
+      expect(closeLeftEdge![2]).toBeGreaterThan(200);
+      expect(closeCenter![1]).toBeGreaterThan(170);
+      expect(closeRightEdge![0]).toBeGreaterThan(200);
+
+      await phone.evaluate("releaseFrame()");
+      await vi.waitFor(async () => {
+        expect(await canvas.evaluate((el) => (el as HTMLCanvasElement).height)).toBe(750 * 3);
+      });
+      expect((await framing()).pinWidth).toBe(false);
+
+      // Width-changing resize on mobile (390 -> 500) and desktop orientation (720x390) must NOT width-pin.
+      await phone.evaluate("holdFrame()");
+      await phone.setViewportSize({ width: 500, height: 400 });
+      await phone.waitForFunction(() => document.getElementById("screen")!.clientWidth === 500);
+      expect((await framing()).pinWidth).toBe(false);
+
+      await phone.setViewportSize({ width: 720, height: 390 });
+      await phone.waitForFunction(() => document.getElementById("screen")!.clientWidth > 640);
+      expect((await framing()).pinWidth).toBe(false);
+      await phone.evaluate("releaseFrame()");
+    }, 25_000);
+
     it.each(["resize", "navigation"])("liveshare-stale-tap-1: rejects a retained frame's tap during %s", async (transition) => {
       const fixture = await startFixtureServer((req, res) => {
         res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
@@ -465,10 +671,12 @@ describe.runIf(CHROME_BINARY !== null)(
       await phone.waitForFunction("frameHeld()");
       await vi.waitFor(() => expect(streamedRevision).not.toBe(originalRevision), { timeout: 5000 });
       expect(await topColor()).toEqual([0, 255, 0]);
-      const bounds = (await canvas.boundingBox())!;
-      const tapAt = (fraction: number) => canvas.tap({
-        position: { x: bounds.width * 0.4, y: bounds.height * fraction },
-      });
+      const tapAt = async (fraction: number) => {
+        const bounds = (await canvas.boundingBox())!;
+        await canvas.tap({
+          position: { x: bounds.width * 0.4, y: bounds.height * fraction },
+        });
+      };
       await tapAt(0.25);
       await phone.evaluate("releaseFrame()");
       await vi.waitFor(async () => expect(await topColor()).toEqual([255, 0, 0]), { timeout: 5000 });

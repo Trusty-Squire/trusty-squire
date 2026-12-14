@@ -631,6 +631,11 @@
           border-radius: 0;
           box-shadow: none;
         }
+        #canvas.pin-width {
+          width: 100%;
+          height: auto;
+          align-self: flex-start;
+        }
         #paste-panel {
           top: 56px;
           left: 12px;
@@ -1196,12 +1201,24 @@
           keyboardOpen,
         };
       }
+      function updateCanvasFraming() {
+        canvas.classList.toggle(
+          "pin-width",
+          mobile.matches &&
+            human &&
+            paintedFrame !== null &&
+            paintedFrame.viewportId !== viewportId &&
+            measuredViewport !== null &&
+            paintedFrame.width === measuredViewport.width,
+        );
+      }
       function updateViewport() {
         const next = measureViewport();
         if (measuredViewport && Object.keys(next).every((key) => measuredViewport[key] === next[key]))
           return false;
         measuredViewport = next;
         viewportId++;
+        updateCanvasFraming();
         return true;
       }
       function sendViewport() {
@@ -1210,6 +1227,7 @@
         send({ type: "viewport", ...measuredViewport, viewportId });
       }
       new ResizeObserver(() => scheduleViewport()).observe(stage);
+      mobile.addEventListener("change", updateCanvasFraming);
       viewport?.addEventListener("resize", resizeStage);
       viewport?.addEventListener("scroll", resizeStage);
       window.addEventListener("resize", resizeStage);
@@ -1237,8 +1255,13 @@
           canvas.width = image.naturalWidth;
           canvas.height = image.naturalHeight;
           context.drawImage(image, 0, 0);
-          paintedFrame = { frameRevision: frame.frameRevision, viewportId: frame.viewportId };
+          paintedFrame = {
+            frameRevision: frame.frameRevision,
+            viewportId: frame.viewportId,
+            width: measuredViewport?.width ?? null,
+          };
           canvas.classList.add("has-frame");
+          updateCanvasFraming();
           drawing = false;
           const queued = nextFrame;
           nextFrame = null;
@@ -1254,6 +1277,7 @@
         nextFrame = null;
         paintedFrame = null;
         canvas.classList.remove("has-frame");
+        updateCanvasFraming();
         context.clearRect(0, 0, canvas.width, canvas.height);
       }
       function setWsState(nextState) {
@@ -1261,6 +1285,7 @@
         if (nextState !== "live") {
           human = false;
           updateNavigation();
+          updateCanvasFraming();
         }
       }
       function scheduleReconnect() {
@@ -1294,6 +1319,7 @@
         updateViewport();
         const initial = measuredViewport;
         viewportId = 0;
+        updateCanvasFraming();
         endpoint.search = new URLSearchParams({
           w: initial.width,
           h: initial.height,
@@ -1513,6 +1539,7 @@
             if (human && !viewerControlsViewport) clearFrame();
             viewerControlsViewport = human;
             updateNavigation();
+            updateCanvasFraming();
             clearTimeout(resizeTimer);
             sendViewport();
             state.textContent =
@@ -1545,6 +1572,7 @@
           nextFrame = null;
           paintedFrame = null;
           canvasGesture = null;
+          updateCanvasFraming();
           if (event.code === 1000 || event.code === 4000) {
             permanentEnd = true;
             setWsState("ended");
