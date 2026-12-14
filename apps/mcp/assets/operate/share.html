@@ -1118,6 +1118,8 @@
       }
       let drawing = false;
       let nextFrame = null;
+      let paintedFrame = null;
+      let canvasGesture = null;
       let frameEpoch = 0;
       function send(message) {
         if (socket && socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify(message));
@@ -1157,25 +1159,32 @@
       let resizeTimer;
       let keyboardOpen = false;
       let fullHeight = window.innerHeight;
+      let layoutWidth = window.innerWidth;
       function resizeStage() {
+        if (window.scrollX || window.scrollY) window.scrollTo(0, 0);
         const height = Math.round(viewport?.height ?? window.innerHeight);
         const typing = document.activeElement === keyboard || document.activeElement === pasteInput;
-        if (!typing && !keyboardOpen) fullHeight = window.innerHeight;
+        if (!keyboardOpen && layoutWidth !== window.innerWidth) {
+          layoutWidth = window.innerWidth;
+          fullHeight = window.innerHeight;
+        }
         const open =
           mobile.matches &&
           (typing || keyboardOpen) &&
           Math.max(fullHeight, window.innerHeight) - height > 100;
-        if (open && !keyboardOpen) send({ type: "ensure_focused_visible" });
+        const keyboardChanged = open !== keyboardOpen;
+        if (!open && !typing) fullHeight = Math.max(fullHeight, window.innerHeight, height);
         keyboardOpen = open;
         document.body.classList.toggle("keyboard-open", open);
         document.body.style.height = height + "px";
         document.body.style.top = (viewport?.offsetTop ?? 0) + "px";
-        scheduleViewport();
+        scheduleViewport(keyboardChanged);
       }
-      function scheduleViewport() {
+      function scheduleViewport(immediate = false) {
         if (!updateViewport()) return;
         clearTimeout(resizeTimer);
-        resizeTimer = setTimeout(sendViewport, 150);
+        if (immediate) sendViewport();
+        else resizeTimer = setTimeout(sendViewport, 150);
       }
       function measureViewport() {
         const style = getComputedStyle(stage);
@@ -1193,7 +1202,6 @@
           return false;
         measuredViewport = next;
         viewportId++;
-        if (viewerControlsViewport) clearFrame();
         return true;
       }
       function sendViewport() {
@@ -1201,7 +1209,7 @@
         updateViewport();
         send({ type: "viewport", ...measuredViewport, viewportId });
       }
-      new ResizeObserver(scheduleViewport).observe(stage);
+      new ResizeObserver(() => scheduleViewport()).observe(stage);
       viewport?.addEventListener("resize", resizeStage);
       viewport?.addEventListener("scroll", resizeStage);
       window.addEventListener("resize", resizeStage);
@@ -1229,6 +1237,7 @@
           canvas.width = image.naturalWidth;
           canvas.height = image.naturalHeight;
           context.drawImage(image, 0, 0);
+          paintedFrame = { frameRevision: frame.frameRevision, viewportId: frame.viewportId };
           canvas.classList.add("has-frame");
           drawing = false;
           const queued = nextFrame;
@@ -1243,6 +1252,7 @@
       function clearFrame() {
         frameEpoch++;
         nextFrame = null;
+        paintedFrame = null;
         canvas.classList.remove("has-frame");
         context.clearRect(0, 0, canvas.width, canvas.height);
       }
@@ -1290,6 +1300,7 @@
           dpr: initial.deviceScaleFactor,
           m: initial.mobile ? 1 : 0,
           kb: initial.keyboardOpen ? 1 : 0,
+          frameInput: 1,
         });
         const ws = new WebSocket(endpoint);
         socket = ws;
@@ -1532,6 +1543,8 @@
           if (socket !== ws) return;
           frameEpoch++;
           nextFrame = null;
+          paintedFrame = null;
+          canvasGesture = null;
           if (event.code === 1000 || event.code === 4000) {
             permanentEnd = true;
             setWsState("ended");
@@ -1578,44 +1591,69 @@
           y: Math.max(0, Math.min(1, (event.clientY - top) / height)),
         };
       }
+      function paintedRevision() {
+        if (human) scheduleViewport();
+        if (human && paintedFrame?.viewportId !== viewportId) return;
+        return paintedFrame?.frameRevision;
+      }
       canvas.addEventListener("pointerdown", (event) => {
         event.preventDefault();
+        const frameRevision = paintedRevision();
+        if (frameRevision === undefined || canvasGesture !== null) return;
+        const touch = event.pointerType === "touch";
+        canvasGesture = { pointerId: event.pointerId, frameRevision, touch };
         try {
           canvas.setPointerCapture(event.pointerId);
         } catch {
           // Synthetic or already-released pointer IDs can throw NotFoundError.
         }
-        if (!keyboardOpen || document.activeElement !== keyboard) canvas.focus();
+        if (document.activeElement !== keyboard) canvas.focus({ preventScroll: true });
         send({
-          type: event.pointerType === "touch" ? "touch" : "pointer",
-          phase: event.pointerType === "touch" ? "start" : "down",
+          type: touch ? "touch" : "pointer",
+          phase: touch ? "start" : "down",
+          frameRevision,
           button: ["left", "middle", "right"][event.button] || "left",
           ...point(event),
         });
       });
       canvas.addEventListener("pointermove", (event) => {
-        if (!event.buttons) return;
+        if (!event.buttons || canvasGesture?.pointerId !== event.pointerId) return;
+        const { touch, frameRevision } = canvasGesture;
+        if (paintedRevision() !== frameRevision) return;
         send({
-          type: event.pointerType === "touch" ? "touch" : "pointer",
+          type: touch ? "touch" : "pointer",
           phase: "move",
+          frameRevision,
           ...point(event),
         });
       });
-      canvas.addEventListener("pointerup", (event) => {
+      function endCanvasGesture(event) {
+        if (canvasGesture?.pointerId !== event.pointerId) return;
+        const { touch, frameRevision } = canvasGesture;
+        canvasGesture = null;
+        if (event.type !== "pointerup" || paintedRevision() !== frameRevision) {
+          send({ type: touch ? "touch" : "pointer", phase: "cancel", frameRevision });
+          return;
+        }
         send({
-          type: event.pointerType === "touch" ? "touch" : "pointer",
-          phase: event.pointerType === "touch" ? "end" : "up",
+          type: touch ? "touch" : "pointer",
+          phase: touch ? "end" : "up",
+          frameRevision,
           button: ["left", "middle", "right"][event.button] || "left",
           ...point(event),
         });
-        if (keyboardOpen) send({ type: "ensure_focused_visible" });
-      });
+      }
+      canvas.addEventListener("pointerup", endCanvasGesture);
+      canvas.addEventListener("pointercancel", endCanvasGesture);
+      canvas.addEventListener("lostpointercapture", endCanvasGesture);
       canvas.addEventListener("contextmenu", (event) => event.preventDefault());
       canvas.addEventListener(
         "wheel",
         (event) => {
           event.preventDefault();
-          send({ type: "wheel", delta_x: event.deltaX, delta_y: event.deltaY, ...point(event) });
+          const frameRevision = paintedRevision();
+          if (frameRevision === undefined) return;
+          send({ type: "wheel", frameRevision, delta_x: event.deltaX, delta_y: event.deltaY, ...point(event) });
         },
         { passive: false },
       );
@@ -1662,7 +1700,6 @@
         }
       });
       document.getElementById("focus").onclick = () => keyboard.focus({ preventScroll: true });
-      keyboard.addEventListener("focus", () => send({ type: "ensure_focused_visible" }));
       document.getElementById("hide-keyboard").onclick = () => {
         keyboard.blur();
         canvas.focus({ preventScroll: true });

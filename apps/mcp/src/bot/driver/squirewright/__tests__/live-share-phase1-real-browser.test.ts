@@ -124,7 +124,16 @@ describe.runIf(CHROME_BINARY !== null)(
       cleanups.push(() => browser.close());
       await phone.addInitScript(() => {
         const paints: Array<{ width: number; height: number; color: number[] }> = [];
-        Object.assign(window, { paints });
+        const blanks: Array<{ opacity: string; pointerEvents: string }> = [];
+        Object.assign(window, { paints, blanks });
+        const clear = CanvasRenderingContext2D.prototype.clearRect;
+        CanvasRenderingContext2D.prototype.clearRect = function (...args) {
+          clear.apply(this, args);
+          if (this.canvas.id === "canvas" && paints.length > 0) {
+            const { opacity, pointerEvents } = getComputedStyle(this.canvas);
+            blanks.push({ opacity, pointerEvents });
+          }
+        };
         const draw = CanvasRenderingContext2D.prototype.drawImage;
         CanvasRenderingContext2D.prototype.drawImage = function (...args: unknown[]) {
           Reflect.apply(draw, this, args);
@@ -177,6 +186,11 @@ describe.runIf(CHROME_BINARY !== null)(
         expect(updated).toMatchObject(resizedSize);
       });
       const beforeNavigation = (await paints()).length;
+      const countBlanks = () => phone.evaluate(() =>
+        (window as unknown as { blanks: unknown[] }).blanks.length,
+      );
+      expect.soft(await countBlanks(), "liveshare-blink-1: resize").toBe(0);
+      const beforeNavigationBlanks = await countBlanks();
       await Promise.all([
         target.navigate(`${fixture.origin}/no-viewport`, (await target.currentPage()).handle),
         (async () => {
@@ -197,6 +211,7 @@ describe.runIf(CHROME_BINARY !== null)(
           }
         })(),
       ]);
+      expect.soft(await countBlanks(), "liveshare-blink-1: navigation").toBe(beforeNavigationBlanks);
       const opener = (await target.currentPage()).handle;
       const beforePopup = (await paints()).length;
       await target.evaluate(opener, `document.querySelector("a").addEventListener("click", (event) => {
@@ -206,12 +221,11 @@ describe.runIf(CHROME_BINARY !== null)(
       await canvas.click({ timeout: 4_000 });
       await vi.waitFor(async () => {
         expect(await phone.locator("#origin-bar").getAttribute("title")).toContain("/popup");
-        expect(await canvas.evaluate((el) => el.classList.contains("has-frame"))).toBe(true);
+        const popup = (await paints()).slice(beforePopup).find(({ color }) =>
+          color[0]! > 245 && color[1]! > 245 && color[2]! < 10,
+        );
+        expect(popup).toMatchObject(resizedSize);
       }, { timeout: 5_000 });
-      const popupPaints = (await paints()).slice(beforePopup);
-      expect(popupPaints.at(-1)).toMatchObject(resizedSize);
-      expect(popupPaints.at(-1)?.color[0]).toBeGreaterThan(245);
-      expect(popupPaints.at(-1)?.color[1]).toBeGreaterThan(245);
       const beforePopupClose = (await paints()).length;
       await canvas.click();
       await vi.waitFor(async () => {
@@ -219,6 +233,7 @@ describe.runIf(CHROME_BINARY !== null)(
           color[1]! > 245 && color[2]! > 245);
         expect(returned).toMatchObject(resizedSize);
       });
+      expect.soft(await countBlanks(), "liveshare-blink-1: popup and return").toBe(beforeNavigationBlanks);
       await canvas.click();
       await vi.waitFor(
         async () => {
@@ -244,6 +259,313 @@ describe.runIf(CHROME_BINARY !== null)(
       await phone.waitForURL(`${fixture.origin}/install/channels`);
       expect(await phone.getByRole("heading", { name: "Approvals & Alerts" }).isVisible()).toBe(true);
     }, 25_000);
+
+    it("liveshare-kbd-occlude-1: keeps a tapped or late-focused field visible above the phone keyboard", async () => {
+      const fixture = await startFixtureServer((req, res) => {
+        const lateFocus = req.url === "/password";
+        res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+        res.end(`<!doctype html>
+          <meta name="viewport" content="width=device-width, initial-scale=1">
+          <style>
+            body { margin: 0; min-height: 1800px; background: #fff; }
+            input { position: absolute; left: 30px; top: 640px; width: 230px;
+              height: 40px; border: 0; background: #00ff00; font-size: 18px; }
+            #tapped { top: 274px; background: #ff00ff; }
+          </style>
+          <input id="field">
+          <input id="tapped" oninput="this.style.top = '1200px'">
+          <script>
+            document.addEventListener("click", (event) => {
+              document.body.dataset.clicked = event.target.id;
+            });
+            document.querySelector("#tapped").onclick = (event) => {
+              event.target.style.top = "1020px";
+            };
+          </script>
+          ${lateFocus ? `
+            <script>
+              window.addEventListener("load", () => setTimeout(() => {
+                document.querySelector("#field").focus({ preventScroll: true });
+              }, 650));
+            </script>
+          ` : `
+            <script>
+              document.querySelector("#field").focus({ preventScroll: true });
+            </script>
+          `}`);
+      });
+      cleanups.push(fixture.close);
+      const target = await SquirewrightDriver.launch({ executablePath: CHROME_BINARY!, headless: true });
+      cleanups.push(() => target.close());
+      await target.navigate(fixture.origin, (await target.currentPage()).handle);
+      const handle = (await target.currentPage()).handle;
+      const gateway = new ShareGateway({ env: { TRUSTY_SQUIRE_SHARE_LOCAL_ONLY: "1" } });
+      cleanups.push(() => gateway.close());
+      const provider = createSquirewrightLiveShareProvider(target, { gateway });
+      cleanups.push(async () => { await provider.stopShare(); });
+      const share = await provider.startShare({ handle, mode: "takeover" });
+      const { browser, page: phone } = await launchMobileShareViewer(CHROME_BINARY!);
+      cleanups.push(() => browser.close());
+      await phone.addInitScript(() => {
+        // Model Android's visual viewport shrinking while its layout viewport stays put.
+        const viewport = window.visualViewport!;
+        const height = Object.getOwnPropertyDescriptor(VisualViewport.prototype, "height")!.get!;
+        Object.defineProperty(viewport, "height", {
+          get: () => height.call(viewport) - (document.documentElement.dataset.keyboard === "open" ? 350 : 0),
+        });
+        const blanks: number[] = [];
+        Object.assign(window, { blanks });
+        const clear = CanvasRenderingContext2D.prototype.clearRect;
+        CanvasRenderingContext2D.prototype.clearRect = function (...args) {
+          if (this.canvas.id === "canvas" && this.canvas.width === 1170) blanks.push(performance.now());
+          clear.apply(this, args);
+        };
+      });
+      await phone.goto(share.url);
+      const canvas = phone.locator("#canvas.has-frame");
+      const keyboard = phone.locator("#keyboard");
+      await canvas.waitFor();
+      await phone.locator("#focus").tap();
+      await canvas.tap({ position: { x: 80, y: 650 } });
+      expect.soft(await keyboard.evaluate((el) => document.activeElement === el), "focus during keyboard animation").toBe(true);
+      await vi.waitFor(async () =>
+        expect(await target.evaluate(handle, "document.body.dataset.clicked")).toBe("field"),
+      );
+      await phone.locator("#focus").tap();
+      const resizeKeyboard = (open: boolean) => phone.evaluate((open) => {
+        document.documentElement.dataset.keyboard = open ? "open" : "closed";
+        window.visualViewport!.dispatchEvent(new Event("resize"));
+      }, open);
+      await resizeKeyboard(true);
+
+      async function expectPaintedField(id: string, color: number[]) {
+        const page = (await target.currentPage()).handle;
+        await vi.waitFor(async () => {
+          const field = await target.evaluate(page, `(() => {
+            const { left, width, top, bottom } = document.activeElement.getBoundingClientRect();
+            return { id: document.activeElement.id, x: left + width - 10, top, bottom, height: innerHeight };
+          })()`) as { id: string; x: number; top: number; bottom: number; height: number };
+          expect(field).toMatchObject({ id, height: 410 });
+          expect(field.top).toBeGreaterThanOrEqual(0);
+          expect(field.bottom).toBeLessThanOrEqual(field.height);
+          const pixel = await canvas.evaluate((el, { x, y, height }) => {
+            const bitmap = el as HTMLCanvasElement;
+            if (bitmap.height !== height * 3) return [];
+            return Array.from(bitmap.getContext("2d")!.getImageData(x * 3, y * 3, 1, 1).data);
+          }, { x: field.x, y: (field.top + field.bottom) / 2, height: field.height });
+          expect(pixel.map((value) => value > 128 ? 255 : 0)).toEqual(color);
+        }, { timeout: 3500 });
+      }
+      await expectPaintedField("field", [0, 255, 0, 255]);
+      await target.navigate(`${fixture.origin}/password`, handle);
+      await expectPaintedField("field", [0, 255, 0, 255]);
+      const passwordPage = (await target.currentPage()).handle;
+      // Bring the tap target into view without changing the active field.
+      await target.evaluate(passwordPage, 'document.querySelector("#tapped").style.top = (scrollY + 280) + "px"');
+      await vi.waitFor(async () => {
+        expect(await canvas.evaluate((el) => {
+          const ctx = (el as HTMLCanvasElement).getContext("2d")!;
+          return Array.from(ctx.getImageData(240, 900, 1, 1).data).map((value) => value > 128 ? 255 : 0);
+        })).toEqual([255, 0, 255, 255]);
+      });
+      await canvas.tap({ position: { x: 80, y: 300 } });
+      await expectPaintedField("tapped", [255, 0, 255, 255]);
+      await keyboard.press("x");
+      await vi.waitFor(async () => expect(await target.evaluate(passwordPage, 'document.querySelector("#tapped").value')).toBe("x"));
+      await expectPaintedField("tapped", [255, 0, 255, 255]);
+      await phone.locator("#hide-keyboard").tap();
+      await resizeKeyboard(false);
+      await vi.waitFor(async () => expect(await canvas.evaluate((el) => (el as HTMLCanvasElement).height)).toBe(750 * 3));
+      expect(await phone.evaluate(() => (window as unknown as { blanks: number[] }).blanks)).toEqual([]);
+    }, 25_000);
+
+    it.each(["resize", "navigation"])("liveshare-stale-tap-1: rejects a retained frame's tap during %s", async (transition) => {
+      const fixture = await startFixtureServer((req, res) => {
+        res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+        res.end(`<!doctype html>
+          <meta name="viewport" content="width=device-width, initial-scale=1">
+          <style>
+            button { position: absolute; left: 20%; width: 60%; height: 20%; border: 0; }
+            #green { top: 15%; background: lime; }
+            #red { top: 65%; background: red; }
+            @media (max-height: 500px) { #green { top: 65%; } #red { top: 15%; } }
+            body.next #green { top: 65%; }
+            body.next #red { top: 15%; }
+          </style>
+          <body class="${req.url === "/next" ? "next" : ""}">
+            <button id="green">Green</button><button id="red">Red</button>
+            <script>
+              window.clicks = [];
+              document.addEventListener("click", event => window.clicks.push(event.target.id));
+            </script>
+          </body>`);
+      });
+      cleanups.push(fixture.close);
+      const target = await SquirewrightDriver.launch({ executablePath: CHROME_BINARY!, headless: true });
+      cleanups.push(() => target.close());
+      await target.navigate(fixture.origin, (await target.currentPage()).handle);
+      const handle = (await target.currentPage()).handle;
+      const gateway = new ShareGateway({ env: { TRUSTY_SQUIRE_SHARE_LOCAL_ONLY: "1" } });
+      cleanups.push(() => gateway.close());
+      const provider = createSquirewrightLiveShareProvider(target, { gateway });
+      cleanups.push(async () => { await provider.stopShare(); });
+      const share = await provider.startShare({ handle, mode: "takeover" });
+      const { browser, page: phone } = await launchMobileShareViewer(CHROME_BINARY!);
+      cleanups.push(() => browser.close());
+      let streamedRevision: number | undefined;
+      phone.on("websocket", (ws) => {
+        ws.on("framereceived", ({ payload }) => {
+          const message = JSON.parse(String(payload)) as { type: string; frameRevision?: number };
+          if (message.type === "frame") streamedRevision = message.frameRevision;
+        });
+      });
+      await phone.addInitScript(() => {
+        const src = Object.getOwnPropertyDescriptor(HTMLImageElement.prototype, "src")!;
+        let holding = false;
+        let held: (() => void) | undefined;
+        Object.assign(window, {
+          holdFrame: () => { holding = true; },
+          frameHeld: () => !!held,
+          releaseFrame: () => {
+            holding = false;
+            held?.();
+            held = undefined;
+          },
+        });
+        Object.defineProperty(HTMLImageElement.prototype, "src", {
+          ...src,
+          set(value: string) {
+            if (holding && value.startsWith("data:image/jpeg;base64,")) {
+              held = () => src.set!.call(this, value);
+            } else {
+              src.set!.call(this, value);
+            }
+          },
+        });
+      });
+      await phone.goto(share.url);
+      const canvas = phone.locator("#canvas.has-frame");
+      const topColor = () => canvas.evaluate((el) => {
+        const bitmap = el as HTMLCanvasElement;
+        const data = bitmap.getContext("2d")!.getImageData(
+          bitmap.width * 0.4, bitmap.height * 0.25, 1, 1,
+        ).data;
+        return Array.from(data.slice(0, 3), (channel) => channel > 128 ? 255 : 0);
+      });
+      await vi.waitFor(async () => expect(await topColor()).toEqual([0, 255, 0]));
+      const originalRevision = streamedRevision;
+      expect(originalRevision).toBeTypeOf("number");
+      await phone.evaluate("holdFrame()");
+      if (transition === "resize") {
+        await phone.setViewportSize({ width: 390, height: 500 });
+        await vi.waitFor(async () => expect(await target.evaluate(handle, "innerHeight")).toBe(406));
+      } else {
+        await target.navigate(`${fixture.origin}/next`, handle);
+      }
+      await phone.waitForFunction("frameHeld()");
+      await vi.waitFor(() => expect(streamedRevision).not.toBe(originalRevision), { timeout: 5000 });
+      expect(await topColor()).toEqual([0, 255, 0]);
+      const bounds = (await canvas.boundingBox())!;
+      const tapAt = (fraction: number) => canvas.tap({
+        position: { x: bounds.width * 0.4, y: bounds.height * fraction },
+      });
+      await tapAt(0.25);
+      await phone.evaluate("releaseFrame()");
+      await vi.waitFor(async () => expect(await topColor()).toEqual([255, 0, 0]), { timeout: 5000 });
+      await tapAt(0.75);
+      const active = (await target.currentPage()).handle;
+      await vi.waitFor(async () => expect(await target.evaluate(active, "window.clicks")).toEqual(["green"]));
+    }, 20_000);
+
+    it.each(["page-managed", "native"])("liveshare-stale-drag-1: ends a %s mouse drag during resize and accepts a fresh click", async (kind) => {
+      const native = kind === "native";
+      const fixture = await startFixtureServer((_req, res) => {
+        res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+        res.end(`<!doctype html>
+          <meta name="viewport" content="width=device-width, initial-scale=1">
+          <style>
+            #surface, #replacement, #fresh {
+              position: absolute; left: 20%; width: 60%; height: 20%; border: 0;
+            }
+            #surface { top: 15%; background: lime; user-select: none; }
+            #replacement { display: none; top: 15%; background: red; }
+            #fresh { top: 65%; }
+            @media (max-height: 500px) {
+              #surface { left: 5%; top: 65%; width: 24%; }
+              #replacement { display: block; }
+            }
+          </style>
+          <div id="surface" ${native ? 'draggable="true"' : ""}>Drag here</div>
+          <button id="replacement">Replacement control</button>
+          <button id="fresh">Fresh click</button>
+          <script>
+            window.dragging = false;
+            window.clicks = [];
+            window.releases = 0;
+            window.drops = 0;
+            const surface = document.querySelector("#surface");
+            const endDrag = () => {
+              if (window.dragging) window.releases++;
+              window.dragging = false;
+            };
+            ${native ? `
+              surface.addEventListener("dragstart", () => { window.dragging = true; });
+              surface.addEventListener("dragend", endDrag);
+              window.addEventListener("dragover", event => event.preventDefault());
+              window.addEventListener("drop", () => window.drops++);
+            ` : `
+              surface.addEventListener("pointerdown", event => {
+                surface.setPointerCapture(event.pointerId);
+                window.dragging = true;
+              });
+              window.addEventListener("mouseup", endDrag);
+            `}
+            window.addEventListener("click", event => {
+              window.clicks.push(event.target.id || event.target.tagName);
+            });
+          </script>`);
+      });
+      cleanups.push(fixture.close);
+      const target = await SquirewrightDriver.launch({ executablePath: CHROME_BINARY!, headless: true });
+      cleanups.push(() => target.close());
+      await target.navigate(fixture.origin, (await target.currentPage()).handle);
+      const handle = (await target.currentPage()).handle;
+      const gateway = new ShareGateway({ env: { TRUSTY_SQUIRE_SHARE_LOCAL_ONLY: "1" } });
+      cleanups.push(() => gateway.close());
+      const provider = createSquirewrightLiveShareProvider(target, { gateway });
+      cleanups.push(async () => { await provider.stopShare(); });
+      const share = await provider.startShare({ handle, mode: "takeover" });
+      const { browser, page: phone } = await launchMobileShareViewer(CHROME_BINARY!);
+      cleanups.push(() => browser.close());
+      await phone.goto(share.url);
+      const canvas = phone.locator("#canvas.has-frame");
+      await canvas.waitFor();
+      const position = async (fraction: number) => {
+        const bounds = (await canvas.boundingBox())!;
+        return { x: bounds.x + bounds.width * 0.4, y: bounds.y + bounds.height * fraction };
+      };
+      const start = await position(0.25);
+      await phone.mouse.move(start.x, start.y);
+      await phone.mouse.down();
+      await phone.mouse.move(start.x + 30, start.y);
+      await vi.waitFor(async () => expect(await target.evaluate(handle, "window.dragging")).toBe(true));
+
+      await phone.setViewportSize({ width: 390, height: 500 });
+      await vi.waitFor(async () => expect(
+        await canvas.evaluate((el) => (el as HTMLCanvasElement).height),
+      ).toBe(406 * 3));
+      const replacement = await position(0.25);
+      await phone.mouse.move(replacement.x, replacement.y);
+      await phone.mouse.up();
+      await vi.waitFor(async () => expect(
+        await target.evaluate(handle, "[window.dragging, window.releases, window.drops, window.clicks]"),
+      ).toEqual([false, 1, 0, []]));
+      const fresh = await position(0.75);
+      await phone.mouse.click(fresh.x, fresh.y);
+      await vi.waitFor(async () => expect(
+        await target.evaluate(handle, "window.clicks"),
+      ).toEqual(["fresh"]));
+    }, 20_000);
 
     it("real Chrome viewer: supports clipboard, reconnect, phone keyboard, history, handback and zero-URL handoff", async () => {
       const fixture = await startFixtureServer((req, res) => {
