@@ -421,6 +421,9 @@ export type BrokerRpcMethod =
 export interface NeedsOwnerActionStatus {
   readonly status: "needs_owner_action";
   readonly reason: string;
+  readonly kind?: string;
+  readonly detail?: string;
+  readonly frameHost?: string;
   readonly shareUrl?: string;
   readonly receiptId: string;
 }
@@ -434,6 +437,9 @@ export interface BrokerCallReceipt {
   readonly code?: string;
   readonly message?: string;
   readonly reason?: string;
+  readonly kind?: string;
+  readonly detail?: string;
+  readonly frameHost?: string;
   readonly shareUrl?: string;
   readonly principal: { readonly agentId: string; readonly clientId: string };
   readonly contextId?: OpaqueContextId;

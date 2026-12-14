@@ -72,12 +72,12 @@ describe("bot-store notification", () => {
     expect(h.sent[0]!.text).not.toContain("sk-new");
   });
 
-  it("does NOT email on a re-store (rotation)", async () => {
+  it("does NOT email when a duplicate (service, label) store is rejected (409)", async () => {
     h = await setup();
     const account = await h.deps.accountStore.createAccount("owner@example.test", "Owner");
     const token = await agentToken(h.deps, account.id);
-    await agentStore(h.server, token, "sk-old"); // create → 1 email
-    await agentStore(h.server, token, "sk-new"); // rotate → no email
+    expect((await agentStore(h.server, token, "sk-old")).statusCode).toBe(201); // create → 1 email
+    expect((await agentStore(h.server, token, "sk-new")).statusCode).toBe(409); // conflict → no email
     expect(h.sent).toHaveLength(1);
   });
 

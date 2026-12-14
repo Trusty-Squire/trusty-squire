@@ -923,9 +923,11 @@ describe("single-ceremony edit_token and unified PATCH /v1/vault/credentials/:id
     const [editResA, createResA] = await Promise.all([editPromiseA, createPromiseA]);
     recordSpy.mockRestore();
 
-    // Edit must NOT return 409 with an orphan rotation in Activity.
+    // Edit must NOT return 409 with an orphan rotation in Activity; Create
+    // acquires the lock after Edit commits "prod" and is rejected with 409.
     expect(editResA.statusCode).toBe(200);
-    expect([200, 201]).toContain(createResA.statusCode);
+    expect(createResA.statusCode).toBe(409);
+    expect((createResA.json() as { error: string }).error).toBe("credential_already_exists");
 
     // Case B: Create acquires the lock first and pauses before inserting the
     // new (service, label); Edit passes its pre-lock check and queues on the

@@ -1,10 +1,11 @@
-// CredentialVault — field-map model: upsert store, multi-field,
+// CredentialVault — field-map model: create-only store, multi-field,
 // labels, retrieve/reveal, proxy with enforced allowlist, rate limit.
 
 import { Buffer } from "node:buffer";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   AllowlistViolationError,
+  CredentialAlreadyExistsError,
   CredentialNotFoundError,
   CredentialVault,
   RestoreConflictError,
@@ -119,20 +120,22 @@ describe("store sets allowed_hosts from observed capture hosts", () => {
     expect(entry.allowed_hosts).toEqual(["api.quirkly.dev"]);
   });
 
-  it("re-storing cannot change an existing credential's allowlist", async () => {
-    const { vault } = makeVault();
+  it("re-storing cannot overwrite or change an existing credential's allowlist", async () => {
+    const { vault, store } = makeVault();
     // First store: unknown service, no observed host → empty allowlist.
     const a = await vault.store(storeInput({ service: "Quirkly", fields: { value: "sk_1" } }));
     expect(a.allowed_hosts).toEqual([]);
-    const b = await vault.store(
-      storeInput({
-        service: "Quirkly",
-        fields: { value: "sk_2" },
-        observed_hosts: ["api.quirkly.dev"],
-      }),
-    );
-    expect(b.reference).toBe(a.reference);
-    expect(b.allowed_hosts).toEqual([]);
+    await expect(
+      vault.store(
+        storeInput({
+          service: "Quirkly",
+          fields: { value: "sk_2" },
+          observed_hosts: ["api.quirkly.dev"],
+        }),
+      ),
+    ).rejects.toThrow(CredentialAlreadyExistsError);
+    const current = await store.findActive(a.reference);
+    expect(current?.allowed_hosts).toEqual([]);
   });
 });
 
@@ -239,75 +242,51 @@ describe("proxy audit failure mode", () => {
   });
 });
 
-describe("upsert (store overwrites by service+label)", () => {
-  it("re-storing the same service+label overwrites in place (same reference)", async () => {
-    const { vault } = makeVault();
-    const a = await vault.store(storeInput({ fields: { value: "sk_old" } }));
-    const b = await vault.store(storeInput({ fields: { value: "sk_new" } }));
-    expect(b.updated).toBe(true);
-    expect(b.reference).toBe(a.reference);
+describe("create-only store (refuses silent overwrites by service+label)", () => {
+  it("re-storing the same service+label throws CredentialAlreadyExistsError without overwriting", async () => {
+    const { vault, store, audit } = makeVault();
+    const a = await vault.store(
+      storeInput({
+        service: "Lulu.com",
+        fields: { "Client id": "sandbox-id", "Client secret": "sandbox-secret" },
+        observed_hosts: ["api.sandbox.lulu.com"],
+      }),
+    );
+    await expect(
+      vault.store(
+        storeInput({
+          service: "lulu.com",
+          fields: { "Client id": "prod-id", "Client secret": "prod-secret" },
+          observed_hosts: ["api.lulu.com"],
+        }),
+      ),
+    ).rejects.toThrow(CredentialAlreadyExistsError);
+
+    expect(await store.listByAccount(ACCOUNT)).toHaveLength(1);
     const fields = await vault.retrieve(a.reference, "user:read", assertion());
-    expect(fields).toEqual({ value: "sk_new" });
+    expect(fields).toEqual({ "Client id": "sandbox-id", "Client secret": "sandbox-secret" });
+    expect(audit.events.filter((e) => e.type === VAULT_AUDIT_TYPES.rotated)).toHaveLength(0);
   });
 
-  it("concurrent first stores converge on the database-owned slot", async () => {
+  it("concurrent first stores let one win and reject the other with CredentialAlreadyExistsError", async () => {
     const { vault, store } = makeVault();
-    const results = await Promise.all([
+    const results = await Promise.allSettled([
       vault.store(storeInput({ fields: { value: "sk_first" } })),
       vault.store(storeInput({ fields: { value: "sk_second" } })),
     ]);
-    expect(new Set(results.map((result) => result.reference)).size).toBe(1);
-    expect(results.filter((result) => result.updated)).toHaveLength(1);
+    const fulfilled = results.filter((r) => r.status === "fulfilled");
+    const rejected = results.filter((r) => r.status === "rejected");
+    expect(fulfilled).toHaveLength(1);
+    expect(rejected).toHaveLength(1);
+    expect((rejected[0] as PromiseRejectedResult).reason).toBeInstanceOf(
+      CredentialAlreadyExistsError,
+    );
     expect(await store.listByAccount(ACCOUNT)).toHaveLength(1);
-    expect(await vault.retrieve(results[0]!.reference, "user:read", assertion())).toMatchObject({
+    const winner = (fulfilled[0] as PromiseFulfilledResult<{ reference: string; updated: boolean }>)
+      .value;
+    expect(winner.updated).toBe(false);
+    expect(await vault.retrieve(winner.reference, "user:read", assertion())).toMatchObject({
       value: expect.stringMatching(/^sk_(first|second)$/),
-    });
-  });
-
-  it("overwrite preserves allowed_hosts the user edited", async () => {
-    const { vault, store } = makeVault();
-    const a = await vault.store(storeInput());
-    const current = (await store.findActive(a.reference))!;
-    await store.updateMetadata(
-      a.reference,
-      {
-        label: current.label,
-        allowed_hosts: current.allowed_hosts,
-        metadata: current.metadata,
-      },
-      { allowed_hosts: ["custom.example.com"] },
-    );
-    const b = await vault.store(storeInput({ fields: { value: "sk_new" } }));
-    expect(b.allowed_hosts).toEqual(["custom.example.com"]);
-  });
-
-  it("overwrite rotates the secret without unsigned metadata changes", async () => {
-    const { vault, store } = makeVault();
-    const a = await vault.store(
-      storeInput({
-        type: "api_key",
-        metadata: { auth_shape: "bearer" },
-      }),
-    );
-    await vault.store(
-      storeInput({
-        fields: { login: "ada@example.com", password: "correct-horse" },
-        type: "username_password",
-        env_var_suggestion: "EXAMPLE_LOGIN",
-        metadata: {
-          auth_strategy: "username_password",
-          signin_url: "https://app.example.com/login",
-          login_hosts: ["app.example.com"],
-        },
-      }),
-    );
-    const [row] = await store.listByAccount(ACCOUNT);
-    expect(row?.reference).toBe(a.reference);
-    expect(row?.type).toBe("api_key");
-    expect(row?.env_var_suggestion).toBeNull();
-    expect(row?.metadata).toEqual({
-      service: "OpenAI",
-      auth_shape: "bearer",
     });
   });
 
@@ -729,5 +708,176 @@ describe("capture write identity", () => {
     expect(other.reference).not.toBe(old.reference);
     const first = await vault.store(storeInput({ write_id: "capture", label: "fresh" }));
     expect(first.reference).not.toBe(other.reference);
+  });
+
+  it("replays when a concurrent identical write_id inserts between findActive and slot lookup", async () => {
+    const { vault, store } = makeVault();
+    const input = storeInput({
+      write_id: "race-write-id",
+      service: "Lulu.com",
+      label: "sandbox",
+      observed_hosts: ["api.sandbox.lulu.com"],
+    });
+
+    const originalFindActive = store.findActive.bind(store);
+    let releaseFirstFind!: () => void;
+    let firstFindEntered!: () => void;
+    const firstFindReady = new Promise<void>((resolve) => {
+      firstFindEntered = resolve;
+    });
+    const gate = new Promise<void>((resolve) => {
+      releaseFirstFind = resolve;
+    });
+
+    let callCount = 0;
+    vi.spyOn(store, "findActive").mockImplementation(async (ref) => {
+      callCount += 1;
+      const result = await originalFindActive(ref);
+      if (callCount === 1) {
+        // Request A observed null on findActive(ref); pause before its slot lookup
+        // so Request B can insert the exact same reference first.
+        firstFindEntered();
+        await gate;
+      }
+      return result;
+    });
+
+    const reqA = vault.store(input);
+    await firstFindReady;
+    const receiptB = await vault.store(input);
+    releaseFirstFind();
+    const receiptA = await reqA;
+
+    expect(receiptA).toEqual(receiptB);
+    expect(receiptA.updated).toBe(false);
+
+    // A different write_id hitting the same slot still fails with CredentialAlreadyExistsError.
+    await expect(vault.store({ ...input, write_id: "other-write-id" })).rejects.toThrow(
+      CredentialAlreadyExistsError,
+    );
+  });
+
+  it("rejects capture replays whose normalized metadata or observed_hosts changed", async () => {
+    const { vault } = makeVault();
+    const input = storeInput({
+      write_id: "meta-check",
+      service: "Lulu.com",
+      label: "sandbox",
+      type: "api_key",
+      env_var_suggestion: "LULU_SANDBOX_KEY",
+      observed_hosts: ["api.sandbox.lulu.com"],
+      metadata: { source: "capture", auth_strategy: "bearer" },
+    });
+
+    const first = await vault.store(input);
+    // Equivalent normalized host formatting still replays cleanly.
+    const sameNormalized = await vault.store({
+      ...input,
+      observed_hosts: ["https://API.SANDBOX.LULU.COM/v1"],
+    });
+    expect(sameNormalized).toEqual(first);
+
+    // Changing observed_hosts, type, env_var_suggestion, or metadata must be rejected.
+    const withoutHosts = { ...input };
+    delete withoutHosts.observed_hosts;
+    await expect(
+      vault.store({ ...input, observed_hosts: ["api.lulu.com"] }),
+    ).rejects.toThrow("conflicts with credential metadata");
+    await expect(vault.store(withoutHosts)).rejects.toThrow(
+      "conflicts with credential metadata",
+    );
+    await expect(vault.store({ ...input, type: "oauth" })).rejects.toThrow(
+      "conflicts with credential metadata",
+    );
+    await expect(
+      vault.store({ ...input, env_var_suggestion: "LULU_PROD_KEY" }),
+    ).rejects.toThrow("conflicts with credential metadata");
+    await expect(
+      vault.store({ ...input, metadata: { source: "capture", auth_strategy: "basic" } }),
+    ).rejects.toThrow("conflicts with credential metadata");
+  });
+
+  it("validates capture replays against immutable creation metadata after host and label edits", async () => {
+    const { vault, store } = makeVault();
+    const original = storeInput({
+      write_id: "immutable-meta-check",
+      service: "Lulu.com",
+      label: "sandbox",
+      observed_hosts: ["api.sandbox.lulu.com"],
+      metadata: { source: "capture" },
+    });
+
+    const created = await vault.store(original);
+    const current = await store.findActive(created.reference);
+    expect(current).not.toBeNull();
+
+    // Edit allowed_hosts, label, and metadata (even omitting internal keys in the edit input).
+    const editOutcome = await store.updateMetadata(
+      created.reference,
+      {
+        label: current!.label,
+        allowed_hosts: current!.allowed_hosts,
+        metadata: current!.metadata,
+      },
+      {
+        label: "sandbox-edited",
+        allowed_hosts: ["api.lulu.com"],
+        metadata: { service: "Lulu.com", source: "capture", login_hosts: ["login.lulu.com"] },
+      },
+    );
+    expect(editOutcome).toBe("updated");
+
+    // Retrying the exact original capture request still succeeds against the immutable creation metadata.
+    const replayed = await vault.store(original);
+    expect(replayed.reference).toBe(created.reference);
+    expect(replayed.allowed_hosts).toEqual(["api.lulu.com"]);
+    expect(replayed.label).toBe("sandbox-edited");
+    expect(replayed.updated).toBe(false);
+
+    // Reusing the same write_id with the newly edited hosts or label must be rejected.
+    await expect(
+      vault.store({ ...original, observed_hosts: ["api.lulu.com"] }),
+    ).rejects.toThrow("conflicts with credential metadata");
+    await expect(
+      vault.store({ ...original, label: "sandbox-edited" }),
+    ).rejects.toThrow("conflicts with credential metadata");
+  });
+
+  it("preserves legacy identity and field replay checks for preexisting rows without a digest", async () => {
+    const { vault, store } = makeVault();
+    const original = storeInput({
+      write_id: "legacy-row-check",
+      service: "Lulu.com",
+      label: "sandbox",
+      observed_hosts: ["api.sandbox.lulu.com"],
+      metadata: { source: "capture" },
+    });
+
+    // Seed a preexisting-format row (lacking _capture_creation_digest) whose
+    // allowed_hosts were later edited to a different host.
+    const created = await vault.store(original);
+    const createdRecord = await store.findActive(created.reference);
+    expect(createdRecord).not.toBeNull();
+    const legacyMetadata = { ...createdRecord!.metadata };
+    delete legacyMetadata._capture_creation_digest;
+    await store.purgeAccount(original.account_id);
+    await store.insert({
+      ...createdRecord!,
+      allowed_hosts: ["api.lulu.com"],
+      metadata: legacyMetadata,
+    });
+
+    // Exact retry of the original capture request still succeeds despite the host edit.
+    const replayed = await vault.store(original);
+    expect(replayed.reference).toBe(created.reference);
+    expect(replayed.allowed_hosts).toEqual(["api.lulu.com"]);
+    expect(replayed.updated).toBe(false);
+
+    // Legacy identity and field checks still reject mismatched service, label, or fields.
+    await expect(vault.store({ ...original, service: "Other" })).rejects.toThrow("conflicts");
+    await expect(vault.store({ ...original, label: "other" })).rejects.toThrow("conflicts");
+    await expect(
+      vault.store({ ...original, fields: { value: "different-secret" } }),
+    ).rejects.toThrow("conflicts");
   });
 });

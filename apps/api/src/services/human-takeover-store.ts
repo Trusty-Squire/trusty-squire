@@ -329,7 +329,9 @@ export class InMemoryHumanTakeoverStore implements HumanTakeoverStore {
       rec.account_id !== params.accountId ||
       rec.broker_token_hash !== params.brokerTokenHash ||
       rec.session_id !== params.sessionId ||
-      rec.revoked_at !== null
+      rec.revoked_at !== null ||
+      rec.redeemed_at !== null ||
+      rec.expires_at.getTime() <= params.now.getTime()
     ) {
       return false;
     }
@@ -591,6 +593,8 @@ export class PrismaHumanTakeoverStore implements HumanTakeoverStore {
           broker_token_hash: params.brokerTokenHash,
           session_id: params.sessionId,
           revoked_at: null,
+          redeemed_at: null,
+          expires_at: { gt: params.now },
         },
         data: {
           revoked_at: params.now,

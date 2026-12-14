@@ -1,10 +1,12 @@
-// Agent direct vault writes: store is an upsert (create, then overwrite
-// the same service+label). Direct rotate/delete routes stay web-only;
-// approved agent metadata edits/deletes use the separate vouch flow.
+// Agent & manual vault writes: store is create-only per (account, service, label).
+// Storing into an occupied slot returns 409 credential_already_exists instead of
+// silently overwriting. Direct rotate/delete routes stay web-only; approved agent
+// metadata edits/deletes use the separate vouch flow.
 
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { FastifyInstance } from "fastify";
 import { issueAgentSession } from "../auth/agent.js";
+import { issueSession, SESSION_COOKIE_NAME, signSessionJwt } from "../auth/session.js";
 import { buildInMemoryDeps, type ApiDeps } from "../services/deps.js";
 import { buildServer } from "../server.js";
 
@@ -32,7 +34,18 @@ async function agentToken(deps: ApiDeps, accountId: string): Promise<string> {
   return raw_token;
 }
 
-describe("agent store (upsert)", () => {
+async function webCookie(deps: ApiDeps, accountId: string): Promise<string> {
+  const { record, jwt } = issueSession({
+    account_id: accountId,
+    ip: null,
+    user_agent: null,
+    now: new Date(),
+  });
+  await deps.sessionStore.insert(record);
+  return `${SESSION_COOKIE_NAME}=${signSessionJwt(jwt, SESSION_SECRET)}`;
+}
+
+describe("agent & manual store (create-only, no silent overwrite)", () => {
   let h: Harness;
   beforeEach(async () => {
     h = await setup();
@@ -65,21 +78,25 @@ describe("agent store (upsert)", () => {
     expect(body.updated).toBe(false);
   });
 
-  it("re-store of the same service overwrites (200, updated:true), no duplicate row", async () => {
+  it("re-store of the same service+label is rejected (409) without overwriting", async () => {
     const account = await h.deps.accountStore.createAccount("u@example.test", "U");
     const token = await agentToken(h.deps, account.id);
-    const post = (value: string) =>
+    const post = (value: string, label?: string) =>
       h.server.inject({
         method: "POST",
         url: "/v1/vault/credentials",
         headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
-        payload: { service: "OpenAI", value },
+        payload: { service: "OpenAI", value, ...(label !== undefined ? { label } : {}) },
       });
     const first = await post("sk-old");
     const second = await post("sk-new");
     expect(first.statusCode).toBe(201);
-    expect(second.statusCode).toBe(200);
-    expect((second.json() as { updated: boolean }).updated).toBe(true);
+    expect(second.statusCode).toBe(409);
+    expect(second.json()).toMatchObject({
+      error: "credential_already_exists",
+      service: "OpenAI",
+      label: "default",
+    });
 
     const list = await h.server.inject({
       method: "GET",
@@ -87,40 +104,71 @@ describe("agent store (upsert)", () => {
       headers: { authorization: `Bearer ${token}` },
     });
     expect((list.json() as { credentials: unknown[] }).credentials).toHaveLength(1);
+    const original = await h.deps.credentialStore.findActive(
+      (first.json() as { reference: string }).reference,
+    );
+    expect(original?.rotated_at).toBeNull();
+
+    // Choosing a distinct label succeeds and keeps both entries side-by-side.
+    const distinct = await post("sk-new", "sandbox");
+    expect(distinct.statusCode).toBe(201);
+    const listAfter = await h.server.inject({
+      method: "GET",
+      url: "/v1/vault/credentials",
+      headers: { authorization: `Bearer ${token}` },
+    });
+    expect((listAfter.json() as { credentials: unknown[] }).credentials).toHaveLength(2);
   });
 
-  it("re-store rotates the secret without changing authorization metadata", async () => {
-    const account = await h.deps.accountStore.createAccount("metadata@example.test", "M");
+  it("manual web store rejects duplicate (service, label) with 409 and preserves original (R1)", async () => {
+    const account = await h.deps.accountStore.createAccount("lulu@example.test", "Lulu");
+    const cookie = await webCookie(h.deps, account.id);
     const token = await agentToken(h.deps, account.id);
-    const post = (payload: Record<string, unknown>) =>
+    const postManual = (payload: Record<string, unknown>) =>
       h.server.inject({
         method: "POST",
-        url: "/v1/vault/credentials",
-        headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
-        payload: { service: "Example", ...payload },
+        url: "/v1/vault/credentials/manual",
+        headers: { cookie, "content-type": "application/json" },
+        payload,
       });
-    expect(
-      (
-        await post({
-          fields: { login: "ada@example.test", password: "old" },
-          type: "username_password",
-          auth_strategy: "username_password",
-          login_hosts: ["app.example.test"],
-        })
-      ).statusCode,
-    ).toBe(201);
 
-    const rotated = await post({
-      fields: { login: "ada@example.test", password: "new" },
-      type: "api_key",
-      auth_strategy: "api_key",
+    const sandbox = await postManual({
+      service: "Lulu.com",
+      fields: { "Client id": "sandbox-id", "Client secret": "sandbox-secret" },
+      observed_hosts: ["api.sandbox.lulu.com"],
     });
-    expect(rotated.statusCode).toBe(200);
-    expect(rotated.json()).toMatchObject({
-      type: "username_password",
-      auth_strategy: "username_password",
-      login_hosts: ["app.example.test"],
+    expect(sandbox.statusCode).toBe(201);
+
+    const dup = await postManual({
+      service: "lulu.com",
+      fields: { "Client id": "prod-id", "Client secret": "prod-secret" },
+      observed_hosts: ["api.lulu.com"],
     });
+    expect(dup.statusCode).toBe(409);
+    expect(dup.json()).toMatchObject({
+      error: "credential_already_exists",
+      service: "lulu.com",
+      label: "default",
+    });
+
+    // Adding the production pair under a distinct label keeps both keys intact.
+    const prod = await postManual({
+      service: "Lulu.com",
+      label: "prod",
+      fields: { "Client id": "prod-id", "Client secret": "prod-secret" },
+      observed_hosts: ["api.lulu.com"],
+    });
+    expect(prod.statusCode).toBe(201);
+
+    const list = await h.server.inject({
+      method: "GET",
+      url: "/v1/vault/credentials",
+      headers: { authorization: `Bearer ${token}` },
+    });
+    const creds = (list.json() as { credentials: Array<{ label: string; allowed_hosts: string[] }> })
+      .credentials;
+    expect(creds).toHaveLength(2);
+    expect(creds.map((c) => c.label).sort()).toEqual(["default", "prod"]);
   });
 
   it("stores a multi-field credential", async () => {

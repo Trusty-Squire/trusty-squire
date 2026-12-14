@@ -2,10 +2,12 @@ import { readFileSync } from "node:fs";
 import { createServer, request as httpRequest, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { resolve } from "node:path";
+import { Writable } from "node:stream";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { FastifyInstance } from "fastify";
 import { issueAgentSession } from "../auth/agent.js";
 import { issueSession, signSessionJwt } from "../auth/session.js";
+import { mintTelegramTakeoverCapability } from "../routes/human-takeover.js";
 import { buildServer, SECRET_REDACT_PATHS } from "../server.js";
 import { buildInMemoryDeps } from "../services/deps.js";
 import { EmailForwarder } from "../services/email-forwarder.js";
@@ -26,6 +28,8 @@ class StubEmailForwarder extends EmailForwarder {
   }
 }
 
+const TEST_CAPABILITY_SECRET = "test-dedicated-takeover-capability-secret-32b";
+
 describe("Authenticated human takeover relay & notifications", () => {
   let app: FastifyInstance;
   let forwarder: StubEmailForwarder;
@@ -39,7 +43,11 @@ describe("Authenticated human takeover relay & notifications", () => {
       sessionSecret: "test-secret-not-used",
       now: () => new Date(clockMs),
     });
-    app = await buildServer({ deps, emailForwarder: forwarder });
+    app = await buildServer({
+      deps,
+      emailForwarder: forwarder,
+      takeoverCapabilitySecret: TEST_CAPABILITY_SECRET,
+    });
   });
 
   afterEach(async () => {
@@ -838,5 +846,408 @@ describe("Authenticated human takeover relay & notifications", () => {
     } finally {
       await raceApp.close();
     }
+  });
+
+  it("opens Telegram capability links directly (303) without web login, ignores prefetch/HEAD/bot UAs, and rejects tampered tokens", async () => {
+    process.env.TELEGRAM_BOT_TOKEN = "bot-token-test";
+    const tgMessages: string[] = [];
+    vi.stubGlobal("fetch", async (_url: string | URL | Request, init?: RequestInit) => {
+      const parsed = JSON.parse(String(init?.body ?? "{}")) as { text?: string };
+      if (typeof parsed.text === "string") tgMessages.push(parsed.text);
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    });
+
+    const owner = await createAccountWithTokens("tg-owner@example.com", "chat-999");
+    const createdRes = await postTakeover(owner, {
+      service: "Shopify",
+      real_origin: "https://accounts.shopify.com",
+      upstream_ticket_url: "https://share-example.trycloudflare.com/s/shopify_live_share_001/",
+    });
+    expect(createdRes.statusCode).toBe(200);
+    const created = createdRes.json() as { attempt_id: string; relay_url: string };
+    // Bare relay_url returned to broker/agent never contains the Telegram capability token.
+    expect(created.relay_url).not.toContain("?k=");
+
+    expect(tgMessages).toHaveLength(1);
+    const tgText = tgMessages[0]!;
+    expect(tgText).not.toContain("requires your Trusty Squire sign-in");
+    expect(tgText).not.toContain("trycloudflare.com");
+    const urlMatch = /https?:\/\/[^\s]+\/t\/([A-Za-z0-9_-]+)\?k=([A-Za-z0-9_-]+)/.exec(tgText);
+    expect(urlMatch).not.toBeNull();
+    const attemptId = urlMatch![1]!;
+    const cap = urlMatch![2]!;
+    expect(attemptId).toBe(created.attempt_id);
+
+    // HEAD, prefetch headers, and preview-bot UAs MUST NOT redeem the attempt.
+    const headRes = await app.inject({
+      method: "HEAD",
+      url: `/t/${attemptId}?k=${cap}`,
+    });
+    expect(headRes.statusCode).toBe(204);
+
+    for (const headers of [
+      { purpose: "prefetch", accept: "text/html" },
+      { "sec-purpose": "prefetch", accept: "text/html" },
+      { "x-purpose": "preview", accept: "text/html" },
+    ]) {
+      const prefetchRes = await app.inject({
+        method: "GET",
+        url: `/t/${attemptId}?k=${cap}`,
+        headers,
+      });
+      expect(prefetchRes.statusCode).toBe(204);
+    }
+
+    for (const ua of [
+      "TelegramBot (like TwitterBot)",
+      "Slackbot-LinkExpanding 1.0",
+      "WhatsApp/2.24.1 N",
+      "facebookexternalhit/1.1",
+      "Twitterbot/1.0",
+      "Discordbot/2.0",
+      "LinkedInBot/1.0",
+    ]) {
+      const botRes = await app.inject({
+        method: "GET",
+        url: `/t/${attemptId}?k=${cap}`,
+        headers: { "user-agent": ua, accept: "text/html" },
+      });
+      expect(botRes.statusCode).toBe(403);
+    }
+
+    // Tampered, truncated, or cross-attempt capability tokens fall back to /login without leaking state.
+    const secondRes = await postTakeover(owner, {
+      session_id: "sess-second",
+      real_origin: "https://other-site.example",
+      notify_channel: "none",
+    });
+    const secondId = (secondRes.json() as { attempt_id: string }).attempt_id;
+
+    for (const badUrl of [
+      `/t/${attemptId}?k=${cap.slice(0, -1)}X`,
+      `/t/${attemptId}?k=short`,
+      `/t/${secondId}?k=${cap}`,
+      `/t/nonexistent_attempt_id_1234?k=${cap}`,
+    ]) {
+      const badHtml = await app.inject({
+        method: "GET",
+        url: badUrl,
+        headers: { accept: "text/html" },
+      });
+      expect(badHtml.statusCode).toBe(302);
+      expect(badHtml.headers.location).toContain("/login?next=%2Ft%2F");
+    }
+
+    // Unauthenticated email-style link (no ?k=) still requires web sign-in.
+    const bareHtml = await app.inject({
+      method: "GET",
+      url: `/t/${attemptId}`,
+      headers: { accept: "text/html" },
+    });
+    expect(bareHtml.statusCode).toBe(302);
+    expect(bareHtml.headers.location).toContain(`/login?next=%2Ft%2F${attemptId}`);
+
+    // Real unauthenticated Android Chrome Custom Tab tap with valid ?k= immediately 303s to viewer!
+    const tapRes = await app.inject({
+      method: "GET",
+      url: `/t/${attemptId}?k=${cap}`,
+      headers: {
+        accept: "text/html",
+        "user-agent":
+          "Mozilla/5.0 (Linux; Android 15) AppleWebKit/537.36 Chrome/131.0.0.0 Mobile Safari/537.36",
+      },
+    });
+    expect(tapRes.statusCode).toBe(303);
+    expect(tapRes.headers.location).toBe(
+      "https://share-example.trycloudflare.com/s/shopify_live_share_001/",
+    );
+    expect(tapRes.headers["cache-control"]).toBe("no-store");
+    expect(tapRes.headers["referrer-policy"]).toBe("no-referrer");
+
+    // Second tap on the same Telegram link returns 410 "Link already opened".
+    const replayTap = await app.inject({
+      method: "GET",
+      url: `/t/${attemptId}?k=${cap}`,
+      headers: { accept: "text/html" },
+    });
+    expect(replayTap.statusCode).toBe(410);
+    expect(replayTap.body).toContain("Link already opened");
+    expect(replayTap.body).toContain("This single-use browser handoff link was already opened.");
+
+    // Email-only delivery NEVER contains ?k=.
+    const emailOnly = await postTakeover(owner, {
+      session_id: "sess-email-only",
+      real_origin: "https://email-only.example",
+      notify_channel: "email",
+    });
+    expect(emailOnly.statusCode).toBe(200);
+    expect(forwarder.calls).toHaveLength(1);
+    expect(forwarder.calls[0]!.text).not.toContain("?k=");
+    expect(forwarder.calls[0]!.text).toContain("requires your Trusty Squire sign-in");
+
+    // Request logs omit query strings on /t/* under both encoded query keys (%6b / %6B)
+    // and percent-encoded relay paths (/%74/...) — including a real 303 capability redemption.
+    const encodedAttemptRes = await postTakeover(owner, {
+      session_id: "sess-encoded-path",
+      real_origin: "https://accounts.shopify.com",
+      upstream_ticket_url: "https://share-example.trycloudflare.com/s/shopify_encoded_path_001/",
+    });
+    expect(encodedAttemptRes.statusCode).toBe(200);
+    const encodedAttemptId = (encodedAttemptRes.json() as { attempt_id: string }).attempt_id;
+    const encodedTgMsg = tgMessages[tgMessages.length - 1] ?? "";
+    const encodedCapMatch = /https?:\/\/[^\s]+\/t\/([A-Za-z0-9_-]+)\?k=([A-Za-z0-9_-]+)/.exec(
+      encodedTgMsg,
+    );
+    expect(encodedCapMatch).not.toBeNull();
+    expect(encodedCapMatch![1]).toBe(encodedAttemptId);
+    const encodedCap = encodedCapMatch![2]!;
+
+    const loggedChunks: string[] = [];
+    const loggedApp = await buildServer({
+      deps,
+      emailForwarder: forwarder,
+      takeoverCapabilitySecret: TEST_CAPABILITY_SECRET,
+      logStream: new Writable({
+        write(chunk, _enc, cb) {
+          loggedChunks.push(String(chunk));
+          cb();
+        },
+      }),
+    });
+    try {
+      const encodedTapRes = await loggedApp.inject({
+        method: "GET",
+        url: `/%74/${encodedAttemptId}?k=${encodedCap}`,
+        headers: {
+          accept: "text/html",
+          "user-agent":
+            "Mozilla/5.0 (Linux; Android 15) AppleWebKit/537.36 Chrome/131.0.0.0 Mobile Safari/537.36",
+        },
+      });
+      expect(encodedTapRes.statusCode).toBe(303);
+      expect(encodedTapRes.headers.location).toBe(
+        "https://share-example.trycloudflare.com/s/shopify_encoded_path_001/",
+      );
+      await loggedApp.inject({
+        method: "GET",
+        url: `/%74/${encodedAttemptId}?%6b=${encodedCap}`,
+        headers: { "user-agent": "TelegramBot" },
+      });
+      await loggedApp.inject({
+        method: "GET",
+        url: `/t/${attemptId}?k=${cap}`,
+        headers: { "user-agent": "TelegramBot" },
+      });
+      await loggedApp.inject({
+        method: "GET",
+        url: `/t/${attemptId}?%6b=${cap}`,
+        headers: { "user-agent": "TelegramBot" },
+      });
+      await loggedApp.inject({
+        method: "GET",
+        url: `/t/${attemptId}?%6B=${cap}&extra=1`,
+        headers: { "user-agent": "TelegramBot" },
+      });
+    } finally {
+      await loggedApp.close();
+    }
+    const allLogs = loggedChunks.join("");
+    expect(allLogs).toContain(`"url":"/%74/${encodedAttemptId}"`);
+    expect(allLogs).toContain(`"url":"/t/${attemptId}"`);
+    expect(allLogs).not.toContain(encodedCap);
+    expect(allLogs).not.toContain(cap);
+    expect(allLogs).not.toContain("%6b");
+    expect(allLogs).not.toContain("%6B");
+  });
+
+  it("keeps Telegram handoffs behind web sign-in when TAKEOVER_CAPABILITY_SECRET is unset (no fallback to SESSION_JWT_SECRET)", async () => {
+    process.env.TELEGRAM_BOT_TOKEN = "bot-token-test";
+    const prevCapSecret = process.env.TAKEOVER_CAPABILITY_SECRET;
+    delete process.env.TAKEOVER_CAPABILITY_SECRET;
+    const tgMessages: string[] = [];
+    vi.stubGlobal("fetch", async (_url: string | URL | Request, init?: RequestInit) => {
+      const parsed = JSON.parse(String(init?.body ?? "{}")) as { text?: string };
+      if (typeof parsed.text === "string") tgMessages.push(parsed.text);
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    });
+
+    const noSecretApp = await buildServer({ deps, emailForwarder: forwarder });
+    try {
+      const owner = await createAccountWithTokens("no-cap-secret@example.com", "chat-nocap");
+      const createdRes = await noSecretApp.inject({
+        method: "POST",
+        url: "/v1/notify/heightened-auth",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${owner.agentToken}`,
+          "x-machine-token": owner.machineToken,
+        },
+        payload: JSON.stringify({
+          prompt_kind: "human_takeover",
+          service: "Shopify",
+          profile_id: "default-profile",
+          session_id: "sess-no-cap",
+          registrable_origin: "shopify.com",
+          real_origin: "https://accounts.shopify.com",
+          upstream_ticket_url: "https://share-example.trycloudflare.com/s/no_cap_secret_0001/",
+          expires_at: new Date(clockMs + 10 * 60_000).toISOString(),
+        }),
+      });
+      expect(createdRes.statusCode).toBe(200);
+      const { attempt_id: attemptId } = createdRes.json() as { attempt_id: string };
+      expect(tgMessages).toHaveLength(1);
+      expect(tgMessages[0]).not.toContain("?k=");
+      expect(tgMessages[0]).toContain("requires your Trusty Squire sign-in");
+
+      // A capability forged using SESSION_JWT_SECRET MUST NOT open without web sign-in.
+      const forgedWithSessionSecret = mintTelegramTakeoverCapability(
+        deps.sessionSecret,
+        attemptId,
+        owner.account.id,
+      );
+      const res = await noSecretApp.inject({
+        method: "GET",
+        url: `/t/${attemptId}?k=${forgedWithSessionSecret}`,
+        headers: { accept: "text/html" },
+      });
+      expect(res.statusCode).toBe(302);
+      expect(res.headers.location).toContain(`/login?next=%2Ft%2F${attemptId}`);
+    } finally {
+      await noSecretApp.close();
+      if (prevCapSecret !== undefined) process.env.TAKEOVER_CAPABILITY_SECRET = prevCapSecret;
+    }
+  });
+
+  it("renders distinct truthful 410 status copy for revoked, already-opened, and expired links", async () => {
+    process.env.TELEGRAM_BOT_TOKEN = "bot-token-test";
+    const tgMessages: string[] = [];
+    vi.stubGlobal("fetch", async (_url: string | URL | Request, init?: RequestInit) => {
+      const parsed = JSON.parse(String(init?.body ?? "{}")) as { text?: string };
+      if (typeof parsed.text === "string") tgMessages.push(parsed.text);
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    });
+    const owner = await createAccountWithTokens("status-copy@example.com", "chat-status");
+
+    // 1. Revoked by agent/broker before open.
+    const revokedCreate = await postTakeover(owner, {
+      session_id: "sess-revoked-copy",
+      real_origin: "https://revoked.example",
+    });
+    const revokedId = (revokedCreate.json() as { attempt_id: string }).attempt_id;
+    const revokedCap = /\?k=([A-Za-z0-9_-]+)/.exec(tgMessages.at(-1)!)![1]!;
+    await app.inject({
+      method: "POST",
+      url: `/v1/takeovers/${revokedId}/revoke`,
+      headers: {
+        "content-type": "application/json",
+        "x-machine-token": owner.machineToken,
+      },
+      payload: JSON.stringify({ session_id: "sess-revoked-copy" }),
+    });
+    const revokedTgGet = await app.inject({
+      method: "GET",
+      url: `/t/${revokedId}?k=${revokedCap}`,
+      headers: { accept: "text/html" },
+    });
+    expect(revokedTgGet.statusCode).toBe(410);
+    expect(revokedTgGet.body).toContain("Browser session ended");
+    expect(revokedTgGet.body).toContain("The agent closed this browser handoff before it was opened.");
+
+    const revokedWebPost = await app.inject({
+      method: "POST",
+      url: `/t/${revokedId}/open`,
+      headers: {
+        cookie: `${owner.webCookie}; ts_takeover_csrf=tok`,
+        "content-type": "application/x-www-form-urlencoded",
+        accept: "text/html",
+      },
+      payload: "csrf_token=tok",
+    });
+    expect(revokedWebPost.statusCode).toBe(410);
+    expect(revokedWebPost.body).toContain("Browser session ended");
+
+    // 2. Already opened — subsequent handback revoke MUST preserve "Link already opened".
+    const openedCreate = await postTakeover(owner, {
+      session_id: "sess-opened-copy",
+      real_origin: "https://opened.example",
+    });
+    const openedId = (openedCreate.json() as { attempt_id: string }).attempt_id;
+    const openedCap = /\?k=([A-Za-z0-9_-]+)/.exec(tgMessages.at(-1)!)![1]!;
+    const firstOpen = await app.inject({
+      method: "GET",
+      url: `/t/${openedId}?k=${openedCap}`,
+      headers: { accept: "text/html" },
+    });
+    expect(firstOpen.statusCode).toBe(303);
+
+    // Broker calls revoke on handback after the owner already opened the link.
+    const handbackRevoke = await app.inject({
+      method: "POST",
+      url: `/v1/takeovers/${openedId}/revoke`,
+      headers: {
+        "content-type": "application/json",
+        "x-machine-token": owner.machineToken,
+      },
+      payload: JSON.stringify({ session_id: "sess-opened-copy" }),
+    });
+    expect(handbackRevoke.statusCode).toBe(200);
+    expect(handbackRevoke.json()).toMatchObject({ ok: true, revoked: false });
+
+    const reopenedTg = await app.inject({
+      method: "GET",
+      url: `/t/${openedId}?k=${openedCap}`,
+      headers: { accept: "text/html" },
+    });
+    expect(reopenedTg.statusCode).toBe(410);
+    expect(reopenedTg.body).toContain("Link already opened");
+    expect(reopenedTg.body).not.toContain("Browser session ended");
+
+    const reopenedWeb = await app.inject({
+      method: "GET",
+      url: `/t/${openedId}`,
+      headers: { cookie: owner.webCookie, accept: "text/html" },
+    });
+    expect(reopenedWeb.statusCode).toBe(410);
+    expect(reopenedWeb.body).toContain("Link already opened");
+    expect(reopenedWeb.body).toContain("This single-use browser handoff link was already opened.");
+
+    // 3. Expired before open — subsequent cleanup revoke MUST preserve "Link expired".
+    const expiredCreate = await postTakeover(owner, {
+      session_id: "sess-expired-copy",
+      real_origin: "https://expired.example",
+      expires_at: new Date(clockMs + 60_000).toISOString(),
+    });
+    const expiredId = (expiredCreate.json() as { attempt_id: string }).attempt_id;
+    const expiredCap = /\?k=([A-Za-z0-9_-]+)/.exec(tgMessages.at(-1)!)![1]!;
+    clockMs += 120_000;
+
+    const expiryRevoke = await app.inject({
+      method: "POST",
+      url: `/v1/takeovers/${expiredId}/revoke`,
+      headers: {
+        "content-type": "application/json",
+        "x-machine-token": owner.machineToken,
+      },
+      payload: JSON.stringify({ session_id: "sess-expired-copy" }),
+    });
+    expect(expiryRevoke.statusCode).toBe(200);
+    expect(expiryRevoke.json()).toMatchObject({ ok: true, revoked: false });
+
+    const expiredTgGet = await app.inject({
+      method: "GET",
+      url: `/t/${expiredId}?k=${expiredCap}`,
+      headers: { accept: "text/html" },
+    });
+    expect(expiredTgGet.statusCode).toBe(410);
+    expect(expiredTgGet.body).toContain("Link expired");
+    expect(expiredTgGet.body).toContain("This browser handoff link expired before it was opened.");
+    expect(expiredTgGet.body).not.toContain("Browser session ended");
+
+    const expiredJson = await app.inject({
+      method: "GET",
+      url: `/t/${expiredId}?k=${expiredCap}`,
+    });
+    expect(expiredJson.statusCode).toBe(410);
+    expect(expiredJson.json()).toEqual({ error: "takeover_unavailable", reason: "expired" });
   });
 });

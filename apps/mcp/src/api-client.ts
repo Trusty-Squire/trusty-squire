@@ -536,7 +536,11 @@ export class ApiClient extends SdkApiClient {
     await this.handleResponse(res, "PATCH", `/v1/takeovers/${attemptId}/upstream`);
   }
 
-  async revokeTakeover(attemptId: string, sessionId: string, signal?: AbortSignal): Promise<void> {
+  async revokeTakeover(
+    attemptId: string,
+    sessionId: string,
+    signal?: AbortSignal,
+  ): Promise<{ readonly revoked: boolean }> {
     const url = `${this.mcpConfig.apiBaseUrl}/v1/takeovers/${encodeURIComponent(attemptId)}/revoke`;
     const res = await this.fetchImpl(url, {
       method: "POST",
@@ -544,7 +548,12 @@ export class ApiClient extends SdkApiClient {
       body: JSON.stringify({ session_id: sessionId }),
       ...(signal !== undefined ? { signal } : {}),
     });
-    await this.handleResponse(res, "POST", `/v1/takeovers/${attemptId}/revoke`);
+    const data = (await this.handleResponse(
+      res,
+      "POST",
+      `/v1/takeovers/${attemptId}/revoke`,
+    )) as { revoked?: unknown } | undefined;
+    return { revoked: data?.revoked === true };
   }
 
   async auditPayment(input: {

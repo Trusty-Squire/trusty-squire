@@ -1,11 +1,11 @@
 import { findTool } from "../index.js";
 import { flatVariants } from "../flat-variants.js";
 import { z } from "zod";
-// Credential tools (write-only-sink surface): store, vouch-gated non-secret
-// metadata edit/delete, and proxy use. Secret rotation remains re-store only.
+// Credential tools (write-only-sink surface): create-only store, vouch-gated
+// non-secret metadata edit/delete, and proxy use.
 
 import { describe, expect, it, vi } from "vitest";
-import type { ApiClient } from "../../api-client.js";
+import { ApiCallError, type ApiClient } from "../../api-client.js";
 import { storeCredentialTool } from "../store-credential.js";
 import { useCredentialTool } from "../use-credential.js";
 import { deleteCredentialTool, editCredentialTool } from "../credential-mutations.js";
@@ -22,7 +22,7 @@ function mockApi(over: Partial<ApiClient>): ApiClient {
   return over as ApiClient;
 }
 
-describe("store_credential (upsert)", () => {
+describe("store_credential (create-only)", () => {
   it("stores a single value and returns reference + field_names + updated", async () => {
     const api = mockApi({
       storeCredential: async (input) => {
@@ -71,7 +71,7 @@ describe("store_credential (upsert)", () => {
           login_hosts: [],
           allowed_hosts: [],
           created_at: "x",
-          updated: true,
+          updated: false,
         };
       },
     });
@@ -169,8 +169,23 @@ describe("store_credential (upsert)", () => {
     );
   });
 
-  it("is idempotent + always-loaded", () => {
-    expect(storeCredentialTool.annotations).toMatchObject({ idempotentHint: true });
+  it("explains how to pick a distinct label when 409 credential_already_exists is returned", async () => {
+    const api = mockApi({
+      storeCredential: async () => {
+        throw new ApiCallError(409, "credential_already_exists", "slot occupied", {
+          error: "credential_already_exists",
+          service: "Lulu.com",
+          label: "default",
+        });
+      },
+    });
+    await expect(
+      storeCredentialTool.handler({ service: "Lulu.com", value: sk("prod") }, api),
+    ).rejects.toThrow(/already exists and will not be overwritten.*distinct "label"/);
+  });
+
+  it("is non-idempotent + always-loaded", () => {
+    expect(storeCredentialTool.annotations).toMatchObject({ idempotentHint: false });
     expect(storeCredentialTool.meta).toMatchObject({ "anthropic/alwaysLoad": true });
   });
 });
