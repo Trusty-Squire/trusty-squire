@@ -1,8 +1,11 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it } from "vitest";
 import { BrokerClientRegistry, retryableBrokerShutdown } from "../broker/daemon.js";
+import { brokerAccountBindingPath } from "../broker/account-binding.js";
+import { migrateLegacyDefaultProfile } from "../broker/profile-migration.js";
+import { acquireProfileOperationGuard, resolveNamedProfileDir } from "../profile.js";
 import { MultiProfileBrokerCustody } from "../broker/runtime.js";
 
 it("does not count a status probe as an active broker client", () => {
@@ -74,5 +77,54 @@ it("a close that cannot drain while sessions remain leaves custody serving", asy
     await expect(custody.close()).resolves.toBe(true);
   } finally {
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+it("moves the legacy default profile only after its lease is free and preserves an existing backup", async () => {
+  const root = mkdtempSync(join(tmpdir(), "ts-legacy-profile-"));
+  try {
+    const source = join(root, "default");
+    const existing = join(root, "default-legacy");
+    const moved = join(root, "default-legacy-2");
+    mkdirSync(source);
+    mkdirSync(existing);
+    writeFileSync(join(existing, "keep"), "untouched");
+    writeFileSync(brokerAccountBindingPath(source), '{"version":1,"accountId":"legacy"}');
+    const lease = acquireProfileOperationGuard(source);
+    try {
+      await migrateLegacyDefaultProfile(root);
+      expect(existsSync(source)).toBe(true);
+      expect(existsSync(moved)).toBe(false);
+    } finally {
+      lease.release();
+    }
+    await migrateLegacyDefaultProfile(root);
+    await migrateLegacyDefaultProfile(root);
+    expect(existsSync(source)).toBe(false);
+    expect(readFileSync(brokerAccountBindingPath(moved), "utf8")).toContain('"legacy"');
+    expect(readFileSync(join(existing, "keep"), "utf8")).toBe("untouched");
+    expect(() => resolveNamedProfileDir("default", { profilesRootDir: root })).toThrow(/reserved/);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+it("refuses creation of a named default browser cell", async () => {
+  const root = mkdtempSync(join(tmpdir(), "ts-reserved-profile-"));
+  try {
+    const custody = new MultiProfileBrokerCustody({
+      defaultProfileDir: join(root, "chrome-profile"),
+      profilesRootDir: root,
+    });
+    for (const selection of [{ profile: "default" }, { profileDir: join(root, "default") }]) {
+      await expect(custody.acquireExternalCell({
+        ...selection,
+        launch: async () => { throw new Error("reserved profile reached launch"); },
+      })).rejects.toMatchObject({ code: "invalid_profile", message: expect.stringContaining("reserved") });
+    }
+    expect(() => custody.claimProfile(join(root, "default"))).toThrow(/reserved/);
+    expect(existsSync(join(root, "default"))).toBe(false);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
   }
 });

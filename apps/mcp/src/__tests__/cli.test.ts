@@ -192,12 +192,9 @@ describe("parseArgs --force-relogin", () => {
 });
 
 describe("strict command flags", () => {
-  it("selects named, default and new profiles", () => {
+  it("selects named and new profiles", () => {
     for (const flag of ["--profile", "--profile-name"]) {
       expect(parseArgs(["connect", flag + "=work"]).profileName).toBe("work");
-      const explicit = parseArgs(["connect", flag, "default"]);
-      expect(explicit.profileName).toBeUndefined();
-      expect(explicit.explicitProfileName).toBe("default");
     }
     for (const flags of [["--new-profile=work"], ["--new-profile", "work"]]) {
       expect(parseArgs(["connect", ...flags])).toMatchObject({
@@ -222,10 +219,6 @@ describe("strict command flags", () => {
         profileName: "foo",
       });
       expect(parseArgs(["connect", "--profile-name=work"]).profileName).toBe("work");
-      expect(parseArgs(["connect", "--profile", "default"])).toMatchObject({
-        explicitProfileName: "default",
-      });
-      expect(parseArgs(["connect", "--profile", "default"]).profileName).toBeUndefined();
       expect(parseArgs(["logout"]).profileName).toBeUndefined();
 
       vi.stubEnv("TRUSTY_SQUIRE_PROFILE", "default");
@@ -276,7 +269,10 @@ describe("strict command flags", () => {
     })),
     { argv: ["connect", "--new-profile"], message: "requires a name" },
     { argv: ["connect", "--new-profile", "--json"], message: "requires a name" },
-    { argv: ["connect", "--new-profile=default"], message: "reserved" },
+    ...["--new-profile", "--profile-name", "--profile"].map((flag) => ({
+      argv: ["connect", `${flag}=default`],
+      message: "reserved",
+    })),
     { argv: ["connect", "--new-profile=../bad"], message: "Invalid profile" },
     { argv: ["connect", "--new-profile=UPPER"], message: "Invalid profile" },
     { argv: ["connect", "--new-profile=work", "--profile-name=work"], message: "cannot be combined" },
@@ -484,7 +480,7 @@ it("lists local identities and marks the configured default without printing pat
     output.mockClear();
     await runCli(["profiles", "--json"]);
     expect(JSON.parse(output.mock.calls[0]![0]).profiles).toMatchObject([
-      { name: "default", account_id: "acct_legacy", connected: true },
+      { name: "default", account_id: null, connected: false },
       { name: "work", account_id: "acct_work", connected: false },
     ]);
   } finally {

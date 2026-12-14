@@ -93,7 +93,10 @@ export interface ServerCallAdmission extends ServerCallLifecycle {
 }
 
 // Use the same session snapshot for the API client, broker RPCs, and result metadata.
-export type AccountSessionLoader = (session: SessionData | null) => Promise<ApiClient | null>;
+export type AccountSessionLoader = (
+  session: SessionData | null,
+  guard?: SessionGuard,
+) => Promise<ApiClient | null>;
 
 export function createServerCallAdmission(): ServerCallAdmission {
   let accepting = true;
@@ -162,6 +165,7 @@ export async function buildServer(
   approvalClaims?: ApprovalDecisionClaims,
   replHostOptions?: WireReplWorkerHostOptions,
   profile = "default",
+  guardForProfile?: (profile: string) => SessionGuard,
 ): Promise<Server> {
   const tools = buildToolRegistry();
   const replRuntime = new ReplToolRuntime(operatorForwarder, replHostOptions, profile);
@@ -217,8 +221,13 @@ export async function buildServer(
           .join("; ")}`,
       );
     }
-    if (sessionGuard !== undefined) {
-      const report = await sessionGuard.inspect();
+    const replArgs = tool.name === "repl" ? (parsed.data as ReplToolInput) : undefined;
+    const replProfile = replArgs === undefined ? undefined : replRuntime.profileFor(replArgs);
+    const accountProfile = replProfile?.accountProfile ?? profile;
+    const guard =
+      accountProfile === profile ? sessionGuard : (guardForProfile?.(accountProfile) ?? sessionGuard);
+    if (guard !== undefined) {
+      const report = await guard.inspect();
       if (report.problem !== null) {
         return errorContent(report.problem.code, report.problem.message);
       }
@@ -233,13 +242,13 @@ export async function buildServer(
     let identity: ToolIdentity | undefined;
     try {
       const session =
-        loadPublishedAccountSession !== undefined && sessionGuard !== undefined
-          ? await sessionGuard.bind()
+        loadPublishedAccountSession !== undefined && guard !== undefined
+          ? await guard.bind()
           : undefined;
       const callApi =
         loadPublishedAccountSession === undefined
           ? api
-          : await loadPublishedAccountSession(session ?? null);
+          : await loadPublishedAccountSession(session ?? null, guard);
       if (callApi === null) {
         return errorContent(
           "reconnect_required",
@@ -248,11 +257,10 @@ export async function buildServer(
       }
       const accountId =
         session === undefined
-          ? (callApi.accountId ?? sessionGuard?.boundAccountId() ?? null)
+          ? (callApi.accountId ?? guard?.boundAccountId() ?? null)
           : (session?.account_id ?? null);
-      const replArgs = tool.name === "repl" ? (parsed.data as ReplToolInput) : undefined;
       identity = {
-        profile: replArgs === undefined ? profile : replRuntime.profileFor(replArgs),
+        profile: replProfile?.name ?? profile,
         account_id: accountId,
       };
       callApi.setRequestingAgent(
@@ -269,6 +277,7 @@ export async function buildServer(
       const invoke = () =>
         replArgs !== undefined
           ? replRuntime.execute(replArgs, {
+              ...(replProfile !== undefined ? { profile: replProfile } : {}),
               requestId: String(extra.requestId),
               signal: composed.signal,
               notifyUser,

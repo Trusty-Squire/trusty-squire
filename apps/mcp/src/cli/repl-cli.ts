@@ -13,8 +13,8 @@ import {
   type NeedsOwnerActionStatus,
 } from "../bot/broker/protocol.js";
 import { BrokerRefusal } from "../bot/broker/refusal.js";
-import { readBrokerAccountBinding } from "../bot/broker/account-binding.js";
-import { resolveNamedProfileDir, validateNamedProfileSlug } from "../bot/profile.js";
+import { normalizeProfileSelection } from "../bot/profile-path.js";
+import { validateNamedProfileSlug } from "../bot/profile.js";
 import { BrokerClient } from "../bot/broker/transport.js";
 import type { ReplTurnResult } from "../bot/repl/protocol.js";
 import {
@@ -22,7 +22,7 @@ import {
   type WireReplWorkerHostOptions,
 } from "../bot/repl/worker-host.js";
 import { createSessionGuard, type SessionGuard } from "../session-guard.js";
-import { resolveProfileAccountId, resolveProfileFromEnv } from "../profile-env.js";
+import { resolveProfileFromEnv } from "../profile-env.js";
 
 export const CLI_EXIT_OK = 0;
 export const CLI_EXIT_RUNTIME_ERROR = 1;
@@ -55,7 +55,6 @@ interface ParsedReplArgs {
   url?: string;
   profile?: string;
   /** Set when `profile` came from TRUSTY_SQUIRE_PROFILE rather than --profile. */
-  profileFromEnv?: boolean;
   ephemeral: boolean;
   timeoutMs?: number;
   interactive: boolean;
@@ -379,15 +378,18 @@ async function readStreamAll(stream: Readable): Promise<string> {
  * the env behaves exactly like --profile. Returns the refusal for a bad value.
  */
 function applyEnvProfile(
-  parsed: { profile?: string; ephemeral: boolean; profileFromEnv?: boolean },
+  parsed: { profile?: string; ephemeral: boolean },
   env: NodeJS.ProcessEnv,
 ): BrokerRefusal | undefined {
-  if (parsed.profile !== undefined || parsed.ephemeral) return undefined;
+  if (parsed.profile !== undefined) {
+    parsed.profile = normalizeProfileSelection(parsed.profile) ?? "default";
+    return undefined;
+  }
+  if (parsed.ephemeral) return undefined;
   try {
     const profile = resolveProfileFromEnv(env);
     if (profile !== undefined) {
       parsed.profile = profile;
-      parsed.profileFromEnv = true;
     }
     return undefined;
   } catch (err) {
@@ -400,23 +402,12 @@ function applyEnvProfile(
 async function resolveAccount(
   io: AccountIo,
   profile?: string,
-  profileFromEnv = false,
 ): Promise<BrokerAccount | undefined> {
-  const explicit = io.env.TRUSTY_SQUIRE_ACCOUNT_ID?.trim();
-  // A profile pinned by TRUSTY_SQUIRE_PROFILE must resolve to its own bound
-  // account; it never falls back to the default session.
-  const bound =
-    profile && !io.guard && !explicit
-      ? profileFromEnv
-        ? await resolveProfileAccountId(profile)
-        : await readBrokerAccountBinding(resolveNamedProfileDir(profile))
-      : null;
-  // Profile selection is settled above (an explicit --profile or --ephemeral
-  // wins over TRUSTY_SQUIRE_PROFILE), so the guard must not consult the env
-  // profile again.
-  const guard =
-    io.guard ?? createSessionGuard({ accountId: explicit || bound || undefined, profile: null });
-  const session = await guard.bind().catch(() => null);
+  const named = profile !== undefined && profile !== "default";
+  const guard = io.guard ?? createSessionGuard({
+    profile: named ? profile : null,
+  });
+  const session = await guard.bind();
   if (
     session?.account_id &&
     session.agent_session_token &&
@@ -429,7 +420,7 @@ async function resolveAccount(
       apiBaseUrl: session.api_base_url,
     };
   }
-  if (profile && (explicit || bound)) {
+  if (named && io.guard === undefined) {
     throw new BrokerRefusal(
       "account_session_missing",
       `Reconnect profile ${profile} before opening it.`,
@@ -450,7 +441,7 @@ async function connectRpcBroker(
     directSocket !== undefined
       ? await BrokerClient.connect(directSocket, { handshakeTimeoutMs: 5_000 })
       : await connectBroker(resolveBrokerSocket(), {
-          profile,
+          profile: profile === "default" ? undefined : profile,
           ...(account?.accountId !== undefined ? { accountId: account.accountId } : {}),
         });
   if (!supportsBrokerRpcV1(client.welcome)) {
@@ -970,7 +961,6 @@ async function executeScriptAgainstBroker(params: {
   resumeToken?: string | undefined;
   url?: string | undefined;
   profile?: string | undefined;
-  profileFromEnv?: boolean | undefined;
   ephemeral?: boolean | undefined;
   timeoutMs?: number | undefined;
   closeOnExit: boolean;
@@ -989,7 +979,7 @@ async function executeScriptAgainstBroker(params: {
     );
     return CLI_EXIT_USAGE_ERROR;
   }
-  if (params.profile !== undefined) {
+  if (params.profile !== undefined && params.profile !== "default") {
     try {
       validateNamedProfileSlug(params.profile);
     } catch (err) {
@@ -1002,7 +992,7 @@ async function executeScriptAgainstBroker(params: {
   let account: BrokerAccount | undefined;
   let client: BrokerClient;
   try {
-    account = await resolveAccount(params.io, params.profile, params.profileFromEnv === true);
+    account = await resolveAccount(params.io, params.profile);
     client = await connectRpcBroker(params.socketPath, params.io.env, account, params.profile);
   } catch (err) {
     const code = err instanceof BrokerRefusal ? err.code : "broker_unavailable";
@@ -1162,7 +1152,6 @@ async function runInteractiveRepl(params: {
   resumeToken?: string | undefined;
   url?: string | undefined;
   profile?: string | undefined;
-  profileFromEnv?: boolean | undefined;
   ephemeral?: boolean | undefined;
   timeoutMs?: number | undefined;
   closeOnExit: boolean;
@@ -1183,7 +1172,7 @@ async function runInteractiveRepl(params: {
     );
     return CLI_EXIT_USAGE_ERROR;
   }
-  if (params.profile !== undefined) {
+  if (params.profile !== undefined && params.profile !== "default") {
     try {
       validateNamedProfileSlug(params.profile);
     } catch (err) {
@@ -1196,7 +1185,7 @@ async function runInteractiveRepl(params: {
   let account: BrokerAccount | undefined;
   let client: BrokerClient;
   try {
-    account = await resolveAccount(params.io, params.profile, params.profileFromEnv === true);
+    account = await resolveAccount(params.io, params.profile);
     client = await connectRpcBroker(params.socketPath, params.io.env, account, params.profile);
   } catch (err) {
     const code = err instanceof BrokerRefusal ? err.code : "broker_unavailable";
@@ -1467,12 +1456,12 @@ async function runFetchSubcommand(
   try {
     // fetch opens no browser profile, but a pinned process still acts only as
     // that profile's account.
-    const fetchProfile: { profile?: string; ephemeral: boolean; profileFromEnv?: boolean } = {
+    const fetchProfile: { profile?: string; ephemeral: boolean } = {
       ephemeral: false,
     };
     const envError = applyEnvProfile(fetchProfile, io.env);
     if (envError) throw envError;
-    account = await resolveAccount(io, fetchProfile.profile, fetchProfile.profileFromEnv === true);
+    account = await resolveAccount(io, fetchProfile.profile);
     client = await connectRpcBroker(parsed.socketPath, io.env, account);
   } catch (err) {
     const code = err instanceof BrokerRefusal ? err.code : "broker_unavailable";
@@ -1589,7 +1578,6 @@ export async function runReplCli(argv: readonly string[], rawIo: ReplCliIo = {})
         resumeToken: parsed.resumeToken,
         url: parsed.url,
         profile: parsed.profile,
-        profileFromEnv: parsed.profileFromEnv,
         ephemeral: parsed.ephemeral,
         timeoutMs: parsed.timeoutMs,
         closeOnExit,
@@ -1605,7 +1593,6 @@ export async function runReplCli(argv: readonly string[], rawIo: ReplCliIo = {})
         resumeToken: parsed.resumeToken,
         url: parsed.url,
         profile: parsed.profile,
-        profileFromEnv: parsed.profileFromEnv,
         ephemeral: parsed.ephemeral,
         timeoutMs: parsed.timeoutMs,
         closeOnExit,
@@ -1631,7 +1618,6 @@ export async function runReplCli(argv: readonly string[], rawIo: ReplCliIo = {})
       resumeToken: parsed.resumeToken,
       url: parsed.url,
       profile: parsed.profile,
-      profileFromEnv: parsed.profileFromEnv,
       ephemeral: parsed.ephemeral,
       timeoutMs: parsed.timeoutMs,
       closeOnExit,
@@ -1701,7 +1687,6 @@ export async function runReplCli(argv: readonly string[], rawIo: ReplCliIo = {})
       resumeToken: parsed.resumeToken,
       url: parsed.url,
       profile: parsed.profile,
-      profileFromEnv: parsed.profileFromEnv,
       ephemeral: parsed.ephemeral,
       timeoutMs: parsed.timeoutMs,
       closeOnExit,

@@ -20,6 +20,7 @@ import {
 } from "./runtime.js";
 import type { BrokerTransportPort } from "./transport.js";
 import { namedTunnelConfig } from "../xvfb-display.js";
+import { normalizeProfileSelection, resolveDefaultProfileDir } from "../profile-path.js";
 import { currentProfileDir, profilePathIdentity, resolveNamedProfileDir } from "../profile.js";
 import type { ProxySettings } from "../browser-process-runtime.js";
 import { parseEnvProxyOverride, proxySettingsToUrl, validateProxyUrl } from "../proxy-url.js";
@@ -1345,6 +1346,21 @@ export class OperatorBroker implements BrokerTransportPort {
     return this.cancel(principal, requestId);
   }
 
+  profileDirectory(profile?: string): string {
+    return profile !== undefined && profile !== "default"
+      ? resolveNamedProfileDir(
+          profile,
+          this.config.profilesRootDir !== undefined
+            ? { profilesRootDir: this.config.profilesRootDir }
+            : undefined,
+        )
+      : resolveDefaultProfileDir(
+          this.config.defaultProfileDir,
+          currentProfileDir(),
+          this.config.profilesRootDir,
+        );
+  }
+
   private async resolveDurableProfile(
     input: {
       profile?: string | undefined;
@@ -1363,7 +1379,7 @@ export class OperatorBroker implements BrokerTransportPort {
         profiles: [],
       };
     }
-    const defaultProfileDir = this.config.defaultProfileDir ?? currentProfileDir();
+    const defaultProfileDir = this.profileDirectory();
     const resolvedDefault = await resolveDefaultDurableProfile({
       defaultProfileDir,
       ...(this.config.profilesRootDir !== undefined
@@ -1372,12 +1388,7 @@ export class OperatorBroker implements BrokerTransportPort {
       ...(accountId !== undefined ? { accountId } : {}),
     });
     if (input.profile !== undefined) {
-      const profileDir = resolveNamedProfileDir(
-        input.profile,
-        this.config.profilesRootDir !== undefined
-          ? { profilesRootDir: this.config.profilesRootDir }
-          : undefined,
-      );
+      const profileDir = this.profileDirectory(input.profile);
       return {
         profileDir,
         profile: input.profile,
@@ -1407,7 +1418,7 @@ export class OperatorBroker implements BrokerTransportPort {
     }
     if (this.fallbackCustody === undefined) {
       this.fallbackCustody = new MultiProfileBrokerCustody({
-        defaultProfileDir: this.config.defaultProfileDir ?? currentProfileDir(),
+        defaultProfileDir: this.profileDirectory(),
         ...(this.config.profilesRootDir !== undefined
           ? { profilesRootDir: this.config.profilesRootDir }
           : {}),
@@ -1423,21 +1434,16 @@ export class OperatorBroker implements BrokerTransportPort {
     _requestId: string,
     requestSignal?: AbortSignal,
   ): Promise<OpenResult> {
-    const input = openSchema.parse(params);
+    const parsed = openSchema.parse(params);
+    const profile = normalizeProfileSelection(parsed.profile);
+    const input = { ...parsed, profile: profile === "default" ? undefined : profile };
     if (input.profile !== undefined && input.ephemeral === true) {
       throw new BrokerRefusal(
         "invalid_arguments",
         "Cannot combine named durable profile with ephemeral: true",
       );
     }
-    if (input.profile !== undefined) {
-      resolveNamedProfileDir(
-        input.profile,
-        this.config.profilesRootDir !== undefined
-          ? { profilesRootDir: this.config.profilesRootDir }
-          : undefined,
-      );
-    }
+    if (input.profile !== undefined) this.profileDirectory(input.profile);
     return await this.openSquirewrightSession(principal, input, requestSignal);
   }
 

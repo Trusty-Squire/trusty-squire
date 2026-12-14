@@ -307,11 +307,17 @@ broker builds (and caches per connection) the API client for it at that call.
 Driving a tab names none. A ceremony open names none: enrollment CREATES an
 account rather than acting as one, so it passes through.
 
-Each MCP tool call reads the current machine session. A relay configured with
-`TRUSTY_SQUIRE_PROFILE` reads that named profile's current account binding.
-Browser opens use the broker's configured default directory unless the caller
-selects a profile or requests an ephemeral context. MCP REPL and vault results
-include `profile` and `account_id` for the call.
+Each MCP tool call reads the account bound to the browser profile it uses.
+Missing, blank, and `default` selections use the broker's main profile, normally
+`~/.trusty-squire/chrome-profile`. A named selection or a relay configured with
+`TRUSTY_SQUIRE_PROFILE` uses the named profile's binding. Signing into a
+different profile cannot change the account used by the main profile. MCP REPL
+and vault results include `profile` and `account_id`.
+
+Connect reserves the name `default` for the main profile. Leave the profile
+flags off to connect it. On startup the broker moves a legacy directory at
+`profiles/default` to `default-legacy` or the next available numbered name when
+the directory is free of browser and broker ownership.
 
 Broker clients send the account per call, so an existing session can use
 fresh enrollment credentials on its next account-acting call. The first open

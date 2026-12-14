@@ -3,8 +3,7 @@ import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { BrokerRefusal } from "./broker/refusal.js";
 
-export const CHROME_PROFILE_DIR =
-  process.env.TRUSTY_SQUIRE_PROFILE_DIR ?? join(homedir(), ".trusty-squire", "chrome-profile");
+export const CHROME_PROFILE_DIR = resolveDefaultProfileDir(process.env.TRUSTY_SQUIRE_PROFILE_DIR);
 
 /** Allowed slug grammar for named durable profiles under `~/.trusty-squire/profiles/<slug>`. */
 export const NAMED_PROFILE_SLUG_PATTERN = /^[a-z0-9][a-z0-9_-]{0,47}$/;
@@ -69,6 +68,9 @@ export function isSystemChromeDefaultProfileDir(candidateDir: string): boolean {
  * slug outside `[a-z0-9][a-z0-9_-]{0,47}` with a typed `invalid_profile` refusal.
  */
 export function validateNamedProfileSlug(profile: unknown): string {
+  if (profile === "default") {
+    throw new BrokerRefusal("invalid_profile", 'The name "default" is reserved for the main profile.');
+  }
   if (typeof profile !== "string" || profile.length === 0) {
     throw new BrokerRefusal(
       "invalid_profile",
@@ -158,8 +160,27 @@ export function resolveNamedProfileDir(
  * discovery and custody address the same profile.
  */
 export function currentProfileDir(): string {
-  const configured = (process.env.TRUSTY_SQUIRE_PROFILE_DIR ?? "").trim();
-  return configured.length > 0 ? configured : CHROME_PROFILE_DIR;
+  return resolveDefaultProfileDir(process.env.TRUSTY_SQUIRE_PROFILE_DIR, CHROME_PROFILE_DIR);
+}
+
+export function resolveDefaultProfileDir(
+  configured?: string,
+  fallback = join(homedir(), ".trusty-squire", "chrome-profile"),
+  profilesRootDir?: string,
+): string {
+  const dir = configured?.trim();
+  return !dir || isLegacyDefaultProfileDir(dir, profilesRootDir) ? fallback : dir;
+}
+
+export function isLegacyDefaultProfileDir(dir: string, profilesRootDir?: string): boolean {
+  const legacy = join(namedProfilesRootDir(profilesRootDir), "default");
+  return profilePathIdentity(dir) === profilePathIdentity(legacy);
+}
+
+/** Normalize a browser selection while retaining an explicit choice of the main profile. */
+export function normalizeProfileSelection(profile?: string): string | undefined {
+  const trimmed = profile?.trim();
+  return trimmed === "" || trimmed === "default" ? "default" : profile;
 }
 
 /** Resolve symlinked ancestors even when the profile directory does not exist yet. */

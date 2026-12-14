@@ -9,6 +9,7 @@ import { buildServer, createServerCallAdmission, runBoundedServerCleanup } from 
 import { shutdownDeadlineMs } from "../../server.js";
 import type { SessionData } from "../../session.js";
 import { createSessionGuard, type SessionGuard } from "../../session-guard.js";
+import { normalizeProfileSelection } from "../profile-path.js";
 import type { OperatorBroker } from "./operator.js";
 import { InProcessOperatorPrincipal } from "./mcp-principal.js";
 import { sharedMcpSocketPath } from "./mcp-socket-path.js";
@@ -61,7 +62,7 @@ export async function listenSharedMcp(
   path = sharedMcpSocketPath(),
   makeGuard: (options: {
     profile: string | null;
-    accountId?: string | undefined;
+    profileDirectory: (profile?: string) => string;
   }) => SessionGuard = createSessionGuard,
 ): Promise<{ close(): Promise<void> }> {
   const parent = dirname(path);
@@ -97,7 +98,9 @@ export async function listenSharedMcp(
       socket.off("data", readIdentity);
       const identity = decodeRelayIdentity(prefix.subarray(0, end).toString("utf8").trim());
       const agentId = identity?.agentId.trim() ?? "";
-      const profile = identity?.profile;
+      const handshakeProfile = identity?.profile;
+      const selectedProfile = normalizeProfileSelection(handshakeProfile);
+      const profile = selectedProfile === "default" ? undefined : selectedProfile;
       const rest = prefix.subarray(end + 1);
       prefix = Buffer.alloc(0);
       if (agentId.length === 0 || agentId.length > 128 || agentId.includes("\r")) {
@@ -106,24 +109,27 @@ export async function listenSharedMcp(
       }
       if (rest.length) socket.unshift(rest);
       void (async () => {
-        // Ignore launch-time account IDs from both the daemon and legacy relays.
-        // A named relay reads the current binding for its chosen profile.
-        const guard = makeGuard({ profile: profile ?? null, accountId: undefined });
-        if (profile !== undefined) socket.write(`${relayProfileAck(profile)}\n`);
+        // All tools use the account bound to their effective browser profile.
+        const guardForProfile = (name: string) => makeGuard({
+          profile: name === "default" ? null : name,
+          profileDirectory: (requested) => operator.profileDirectory(requested),
+        });
+        const guard = guardForProfile(profile ?? "default");
+        if (handshakeProfile !== undefined) socket.write(`${relayProfileAck(handshakeProfile)}\n`);
         const owner = new InProcessOperatorPrincipal(
           { agentId, clientId: randomUUID() },
           operator,
           guard,
           profile,
         );
-        const loadApi = async (session: SessionData | null) => {
+        const loadApi = async (session: SessionData | null, callGuard = guard) => {
           return session?.agent_session_token
             ? new ApiClient({
                 apiBaseUrl: session.api_base_url,
                 registryBaseUrl: registryBaseUrl(),
                 playbookBaseUrl: playbookBaseUrl(),
                 playbookConsent: async () => {
-                  const current = await guard.bind().catch(() => null);
+                  const current = await callGuard.bind().catch(() => null);
                   return (
                     current?.account_id === session.account_id &&
                     current?.consent_skillify_telemetry === true
@@ -149,6 +155,7 @@ export async function listenSharedMcp(
           approvalClaims,
           undefined,
           profile,
+          guardForProfile,
         );
         const transport = new StdioServerTransport(socket, socket);
         let retired = false;

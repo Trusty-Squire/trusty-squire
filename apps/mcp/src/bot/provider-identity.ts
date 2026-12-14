@@ -1,11 +1,6 @@
-// provider-identity.ts — Broker-owned discovery of signed-in provider
-// identities (Google multi-login slots, GitHub multi-account switcher + active
-// account) and per-profile / per-identity sign-in recency so agents and SDK
-// callers get a deterministic default when multiple accounts or profiles exist.
-//
-// Default rule when ambiguous: the latest signed-in profile/account wins unless
-// explicitly overridden by the user or caller. Secret cookies, tokens, and
-// inbox contents never leave the broker.
+// Discover Google and GitHub identities inside a selected browser profile.
+// Sign-in recency orders provider identities and the profile list. The broker
+// selects the default browser directory independently of sign-in history.
 
 import { randomBytes } from "node:crypto";
 import { mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";

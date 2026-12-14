@@ -39,6 +39,7 @@ import {
   readProcessArgv,
 } from "./singleton.js";
 import { listenBroker } from "./transport.js";
+import { migrateLegacyDefaultProfile } from "./profile-migration.js";
 import { listenSharedMcp } from "./mcp-socket.js";
 import { readBrokerUnitMarkerSync } from "./managed-marker.js";
 import { sharedMcpSocketPath } from "./mcp-socket-path.js";
@@ -441,6 +442,7 @@ export async function runBrokerDaemon(): Promise<void> {
     }
     await stopBrowserScope(CHROME_PROFILE_DIR);
     if (canTakeOver) await takeOverOldChrome(CHROME_PROFILE_DIR);
+    await migrateLegacyDefaultProfile().catch(() => undefined);
     await drainStaleNamedProfilesAtStartup().catch(() => undefined);
     // One-time upgrade cleanup. Old file leases are not consulted by this broker.
     await rm(join(dirname(profilePathIdentity(CHROME_PROFILE_DIR)), ".trusty-squire-broker-leases"), {

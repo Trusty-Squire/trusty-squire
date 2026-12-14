@@ -56,13 +56,19 @@ beforeEach(async () => {
   dir = await fs.mkdtemp(path.join(os.tmpdir(), "ts-profile-env-"));
   profilesRoot = path.join(dir, "profiles");
   await fs.mkdir(profilesRoot, { recursive: true });
+  const defaultDir = path.join(dir, "chrome-profile");
+  process.env.TRUSTY_SQUIRE_PROFILE_DIR = defaultDir;
+  await fs.mkdir(defaultDir);
+  await fs.writeFile(
+    brokerAccountBindingPath(defaultDir),
+    JSON.stringify({ version: 1, accountId: DEFAULT_ACCOUNT }),
+  );
   process.env.TRUSTY_SQUIRE_PROFILES_DIR = profilesRoot;
   process.env.XDG_CONFIG_HOME = path.join(dir, "config");
   sessionFile = path.join(dir, "config", "trusty-squire", "session.json");
   const store = new SessionStore(sessionFile);
-  await store.write(entry(TESTING_ACCOUNT, "tok_testing"));
-  // Written last, so it is the store's "current" (default) account.
   await store.write(entry(DEFAULT_ACCOUNT, "tok_default"));
+  await store.write(entry(TESTING_ACCOUNT, "tok_testing"));
 });
 
 afterEach(async () => {
@@ -159,11 +165,12 @@ describe("createSessionGuard with TRUSTY_SQUIRE_PROFILE", () => {
     expect(await guard.bind()).toMatchObject({ account_id: DEFAULT_ACCOUNT });
   });
 
-  it("lets TRUSTY_SQUIRE_ACCOUNT_ID win over the profile", async () => {
-    process.env.TRUSTY_SQUIRE_PROFILE = "missing";
+  it("uses the profile binding when the launch environment carries an old account ID", async () => {
+    await bindProfile("testing", TESTING_ACCOUNT);
+    process.env.TRUSTY_SQUIRE_PROFILE = "testing";
     process.env.TRUSTY_SQUIRE_ACCOUNT_ID = DEFAULT_ACCOUNT;
     const guard = createSessionGuard({ openStorage: async () => new SessionStore(sessionFile) });
-    expect(await guard.bind()).toMatchObject({ account_id: DEFAULT_ACCOUNT });
+    expect(await guard.bind()).toMatchObject({ account_id: TESTING_ACCOUNT });
   });
 
   it("lets a pinned account id win over an explicit profile", async () => {

@@ -7,7 +7,7 @@
 
 import { readBrokerAccountBinding } from "./bot/broker/account-binding.js";
 import { BrokerRefusal } from "./bot/broker/refusal.js";
-import { resolveNamedProfileDir, validateNamedProfileSlug } from "./bot/profile-path.js";
+import { normalizeProfileSelection, resolveNamedProfileDir, validateNamedProfileSlug } from "./bot/profile-path.js";
 
 export const PROFILE_ENV_VAR = "TRUSTY_SQUIRE_PROFILE";
 
@@ -20,8 +20,8 @@ export const PROFILE_ENV_VAR = "TRUSTY_SQUIRE_PROFILE";
 export function resolveProfileFromEnv(
   env: NodeJS.ProcessEnv | Readonly<Record<string, string | undefined>> = process.env,
 ): string | undefined {
-  const raw = (env[PROFILE_ENV_VAR] ?? "").trim();
-  if (raw.length === 0 || raw === "default") return undefined;
+  const raw = normalizeProfileSelection(env[PROFILE_ENV_VAR]?.trim());
+  if (raw === undefined || raw === "default") return undefined;
   try {
     return validateNamedProfileSlug(raw);
   } catch (err) {
@@ -37,9 +37,9 @@ export function resolveProfileFromEnv(
  */
 export async function resolveProfileAccountId(
   profile: string,
-  opts?: { profilesRootDir?: string },
+  opts?: { profilesRootDir?: string; profileDir?: string },
 ): Promise<string> {
-  const dir = resolveNamedProfileDir(profile, opts);
+  const dir = opts?.profileDir ?? resolveNamedProfileDir(profile, opts);
   const accountId = await readBrokerAccountBinding(dir);
   if (accountId === null) {
     throw new BrokerRefusal(

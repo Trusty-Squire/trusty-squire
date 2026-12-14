@@ -1,5 +1,5 @@
-// Resolve the current machine session for unpinned callers. Explicit account
-// selections and named profile bindings instead read their own account entry.
+// Read the account bound to the selected browser profile. Explicit account
+// selections are available to callers that already know the account to use.
 
 import {
   AccountSessionMissingError,
@@ -7,6 +7,8 @@ import {
   type SessionData,
   type SessionStore,
 } from "./session.js";
+import { readBrokerAccountBinding } from "./bot/broker/account-binding.js";
+import { currentProfileDir } from "./bot/profile-path.js";
 import { VERSION } from "./version.js";
 import { resolveProfileAccountId, resolveProfileFromEnv } from "./profile-env.js";
 import { AsyncLocalStorage } from "node:async_hooks";
@@ -82,16 +84,18 @@ export function createSessionGuard(
     /**
      * Named profile whose bound account this guard serves. `null` opts out of
      * TRUSTY_SQUIRE_PROFILE (the shared broker serves every profile). When
-     * omitted, TRUSTY_SQUIRE_PROFILE applies. A pinned account id (option or
-     * TRUSTY_SQUIRE_ACCOUNT_ID) always wins over either.
+     * omitted, TRUSTY_SQUIRE_PROFILE applies. An explicit accountId option
+     * takes precedence for callers that supply their own account.
      */
     profile?: string | null;
     profilesRootDir?: string;
+    /** Broker-owned directory resolver, including the broker's configured default. */
+    profileDirectory?: (profile?: string) => string;
   } = {},
 ): SessionGuard {
   const openStorage = options.openStorage ?? (async () => await openSessionStorage());
   const self = options.self ?? { pid: process.pid, version: VERSION };
-  const configured = "accountId" in options ? options.accountId : accountFromEnv();
+  const configured = options.accountId;
   let bound: string | null = configured ?? null;
   // A profile pin is resolved to its account lazily (it touches disk), but the
   // slug is checked here so a bad value is reported before any read.
@@ -118,20 +122,28 @@ export function createSessionGuard(
 
   const selectedAccountId = async (): Promise<string | undefined> => {
     if (profileError !== undefined) throw profileError;
-    return profile === undefined
-      ? configured
-      : await resolveProfileAccountId(
-          profile,
-          options.profilesRootDir !== undefined ? { profilesRootDir: options.profilesRootDir } : {},
-        );
+    if (configured !== undefined) return configured;
+    const profileDir = options.profileDirectory?.(profile);
+    if (profile === undefined) {
+      return (await readBrokerAccountBinding(profileDir ?? currentProfileDir())) ?? undefined;
+    }
+    return await resolveProfileAccountId(profile, {
+      ...(options.profilesRootDir !== undefined ? { profilesRootDir: options.profilesRootDir } : {}),
+      ...(profileDir !== undefined ? { profileDir } : {}),
+    });
   };
+  const readSelected = async (storage: SessionStore, accountId: string) =>
+    configured === undefined
+      ? await storage.readAccountFile(accountId)
+      : await storage.read(accountId);
 
   return {
     async bind(): Promise<SessionData | null> {
       const accountId = await selectedAccountId();
+      bound = accountId ?? null;
+      if (accountId === undefined) return null;
       const storage = await openStorage();
-      const data = await storage.read(accountId);
-      bound = accountId ?? data?.account_id ?? null;
+      const data = await readSelected(storage, accountId);
       served ||= data?.agent_session_token !== undefined && data.account_id !== undefined;
       return data;
     },
@@ -149,14 +161,14 @@ export function createSessionGuard(
       let data: SessionData | null;
       try {
         storage = await openStorage();
-        data = await storage.read(accountId);
+        data = await readSelected(storage, accountId);
       } catch {
         // A transient read failure is not evidence the account is gone. Stay
         // quiet and let the existing unauthenticated path report it.
         return { problem: null };
       }
       if (data !== null) return { problem: null };
-      const available = await storage.listAccounts().catch(() => []);
+      const available = configured === undefined ? [] : await storage.listAccounts().catch(() => []);
       const error = new AccountSessionMissingError(accountId, available, self);
       return { problem: { code: error.code, message: error.message } };
     },

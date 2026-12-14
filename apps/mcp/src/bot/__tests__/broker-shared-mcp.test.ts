@@ -1,7 +1,7 @@
 import { createServer, type Server as HttpServer } from "node:http";
 import { createConnection, createServer as createNetServer, type Socket } from "node:net";
 import { spawn } from "node:child_process";
-import { mkdir, mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
@@ -10,6 +10,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { afterEach, expect, it, vi } from "vitest";
+import { brokerAccountBindingPath } from "../broker/account-binding.js";
 import { OperatorBroker } from "../broker/operator.js";
 import { listenSharedMcp, sharedMcpSocketPath } from "../broker/mcp-socket.js";
 import { listenBroker } from "../broker/transport.js";
@@ -684,7 +685,7 @@ it("pins a TRUSTY_SQUIRE_PROFILE relay connection to its profile's guard and bro
   const guards: Array<{ profile: string | null }> = [];
   const path = join(root, "mcp.sock");
   const shared = await listenSharedMcp(operator, path, (options) => {
-    guards.push(options);
+    guards.push({ profile: options.profile });
     return {
       bind: async () =>
         ({
@@ -828,7 +829,7 @@ it("a TRUSTY_SQUIRE_PROFILE relay forwards MCP traffic once the broker acknowled
   const path = join(root, ".trusty-squire", "mcp.sock");
   const guards: Array<{ profile: string | null }> = [];
   const listener = await listenSharedMcp(operator, path, (options) => {
-    guards.push(options);
+    guards.push({ profile: options.profile });
     return {
       bind: async () => null,
       inspect: async () => ({ problem: null }),
@@ -882,8 +883,8 @@ it("a TRUSTY_SQUIRE_PROFILE relay forwards MCP traffic once the broker acknowled
   await new Promise<void>((resolve) => relay.once("exit", () => resolve()));
 });
 
-it("refreshes the machine account for vault and browser calls on one MCP connection", async () => {
-  const root = await mkdtemp(join(tmpdir(), "ts-relay-current-account-"));
+it("keeps the main account across named sign-ins and uses the selected profile's own account", async () => {
+  const root = await mkdtemp(join(tmpdir(), "ts-relay-profile-account-"));
   cleanup.push(async () => await rm(root, { recursive: true, force: true }));
   const authorizations: Array<string | undefined> = [];
   let responseStatus = 200;
@@ -898,70 +899,105 @@ it("refreshes the machine account for vault and browser calls on one MCP connect
   if (address === null || typeof address === "string") throw new Error("no API port");
 
   const store = new SessionStore(join(root, "session.json"));
-  const connectAccount = async (accountId: string) => await store.write({
-    account_id: accountId,
-    agent_session_token: `token-${accountId}`,
-    api_base_url: `http://127.0.0.1:${address.port}`,
-    saved_at: new Date().toISOString(),
-  });
-  await connectAccount("acct_before");
-  vi.stubEnv("TRUSTY_SQUIRE_ACCOUNT_ID", "acct_before");
-  cleanup.push(async () => {
-    vi.unstubAllEnvs();
-  });
+  const defaultProfileDir = join(root, "chrome-profile");
+  const profilesRootDir = join(root, "profiles");
+  const namedDir = join(profilesRootDir, "work");
+  const connectProfile = async (dir: string, accountId: string) => {
+    await mkdir(dir, { recursive: true });
+    await writeFile(brokerAccountBindingPath(dir), JSON.stringify({ version: 1, accountId }));
+    await store.write({
+      account_id: accountId,
+      agent_session_token: `token-${accountId}`,
+      api_base_url: `http://127.0.0.1:${address.port}`,
+      saved_at: new Date().toISOString(),
+    });
+  };
+  await connectProfile(defaultProfileDir, "acct_owner");
+  // An old profile named "default" must never become the main profile.
+  await connectProfile(join(profilesRootDir, "default"), "acct_legacy");
+  vi.stubEnv("TRUSTY_SQUIRE_ACCOUNT_ID", "acct_legacy");
+  cleanup.push(async () => { vi.unstubAllEnvs(); });
 
-  const operator = new OperatorBroker({ registryBaseUrl: "http://unused.test" });
+  const operator = new OperatorBroker({
+    registryBaseUrl: "http://unused.test", defaultProfileDir, profilesRootDir,
+  });
   mockReplOpen(operator, []);
   const rpc = vi.spyOn(operator, "rpc");
-  const path = join(root, "mcp.sock");
-  const listener = await listenSharedMcp(operator, path, (options) =>
+  const socketPath = join(root, "mcp.sock");
+  const listener = await listenSharedMcp(operator, socketPath, (options) =>
     createSessionGuard({ ...options, openStorage: async () => store }),
   );
   cleanup.push(async () => await listener.close());
 
-  const socket = createConnection(path);
-  const peer = new Peer(socket);
-  cleanup.push(async () => peer.close());
-  socket.write("agent-with-running-mcp\n");
-  await peer.ready();
-
+  const connect = async (identity: string) => {
+    const socket = createConnection(socketPath);
+    const peer = new Peer(socket);
+    cleanup.push(async () => peer.close());
+    socket.write(`${identity}\n`);
+    await peer.ready();
+    return peer;
+  };
+  const peer = await connect("agent-with-running-mcp");
   const firstList = await peer.tool("list_credentials", {});
-  expect(text(firstList)).toMatchObject({ profile: "default", account_id: "acct_before" });
+  expect(text(firstList)).toMatchObject({ profile: "default", account_id: "acct_owner" });
   const opened = text(await peer.tool("repl", {
     url: "https://example.test",
     code: "return await page.evaluate('tab');",
   }));
   expect(opened, JSON.stringify(opened.error)).toMatchObject({
-    ok: true, profile: "default", account_id: "acct_before",
+    ok: true, profile: "default", account_id: "acct_owner",
   });
-  expect(rpc.mock.lastCall?.[1]).toMatchObject({ account: { accountId: "acct_before" } });
+  expect(rpc.mock.lastCall?.[1]).toMatchObject({ account: { accountId: "acct_owner" } });
 
-  await connectAccount("acct_after");
-  expect(await store.read("acct_before")).not.toBeNull();
+  await connectProfile(namedDir, "acct_work");
+  expect(await store.currentAccountId()).toBe("acct_work");
 
   const secondList = await peer.tool("list_credentials", {});
-  expect(text(secondList)).toMatchObject({ profile: "default", account_id: "acct_after" });
-  expect(authorizations).toEqual(["Bearer token-acct_before", "Bearer token-acct_after"]);
+  expect(text(secondList)).toMatchObject({ profile: "default", account_id: "acct_owner" });
   const continued = text(await peer.tool("repl", {
     sessionId: opened.sessionId,
     code: "await page.evaluate('tab'); return await vault.list();",
     close: true,
   }));
   expect(continued, JSON.stringify(continued.error)).toMatchObject({
-    ok: true, profile: "default", account_id: "acct_after",
+    ok: true, profile: "default", account_id: "acct_owner",
   });
-  expect(rpc.mock.lastCall?.[1]).toMatchObject({
-    method: "vault.list",
-    account: { accountId: "acct_after" },
+  expect(authorizations).toEqual(Array(3).fill("Bearer token-acct_owner"));
+
+  const named = text(await peer.tool("repl", { profile: "work", code: "return await vault.list();" }));
+  expect(named, JSON.stringify(named.error)).toMatchObject({
+    ok: true, profile: "work", account_id: "acct_work",
   });
-  expect(authorizations).toEqual([
-    "Bearer token-acct_before",
-    "Bearer token-acct_after",
-    "Bearer token-acct_after",
+  expect(vi.mocked(operator.open).mock.lastCall?.[1]).toMatchObject({
+    profile: "work", account: { accountId: "acct_work" },
+  });
+  const namedRelay = await connect(encodeRelayIdentity({ agentId: "named-agent", profile: "work" }));
+  expect(text(await namedRelay.tool("list_credentials", {}))).toMatchObject({
+    profile: "work", account_id: "acct_work",
+  });
+
+  await connectProfile(namedDir, "acct_work_next");
+  const resumed = text(await peer.tool("repl", {
+    sessionId: named.sessionId,
+    code: "return await vault.list();",
+    close: true,
+  }));
+  expect(resumed).toMatchObject({ ok: true, profile: "work", account_id: "acct_work_next" });
+  expect(authorizations.slice(-3)).toEqual([
+    "Bearer token-acct_work", "Bearer token-acct_work", "Bearer token-acct_work_next",
   ]);
 
+  for (const profile of ["default", ""]) {
+    const alias = await connect(encodeRelayIdentity({ agentId: "alias", profile }));
+    expect(text(await alias.tool("list_credentials", {}))).toMatchObject({
+      profile: "default", account_id: "acct_owner",
+    });
+  }
+  expect(text(await namedRelay.tool("repl", {
+    profile: "default", code: "return await vault.list();", close: true,
+  }))).toMatchObject({ ok: true, profile: "default", account_id: "acct_owner" });
   responseStatus = 500;
   const failed = await peer.tool("list_credentials", {});
   expect(failed.isError).toBe(true);
-  expect(text(failed)).toMatchObject({ profile: "default", account_id: "acct_after" });
+  expect(text(failed)).toMatchObject({ profile: "default", account_id: "acct_owner" });
 }, 20_000);

@@ -54,6 +54,7 @@ import type {
 import { composeOperatorSignals } from "./bot/request-cancellation.js";
 import type { CallerCaptureSink, VaultProviderId } from "./bot/vault/types.js";
 import { createSessionGuard, type SessionGuard } from "./session-guard.js";
+import { normalizeProfileSelection } from "./bot/profile-path.js";
 import { resolveProfileFromEnv } from "./profile-env.js";
 
 export const CLIENT_SDK_VERSION = 1 as const;
@@ -622,7 +623,8 @@ export async function openSession(options: OpenClientSessionOptions): Promise<Sq
     options.profile === undefined && options.ephemeral !== true
       ? resolveProfileFromEnv()
       : undefined;
-  const profile = options.profile ?? envProfile;
+  const selection = normalizeProfileSelection(options.profile) ?? envProfile;
+  const profile = selection === "default" ? undefined : selection;
   let guard: Pick<SessionGuard, "bind"> | undefined = options.guard;
   // An injected transport owns account selection, so an explicit profile is
   // only bound here when openSession builds the transport itself. A profile
@@ -645,7 +647,9 @@ export async function openSession(options: OpenClientSessionOptions): Promise<Sq
     options.transport ??
     new OperatorForwarder(
       options.socketPath ?? resolveBrokerSocket(),
-      guard ?? defaultGuardForAccount(options.account),
+      guard ?? (options.account === undefined
+        ? createSessionGuard({ profile: null })
+        : defaultGuardForAccount(options.account)),
     );
 
   const wireDestination = toWireCaptureDestination(options.captureDestination);
