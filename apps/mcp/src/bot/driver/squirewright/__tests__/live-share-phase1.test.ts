@@ -258,7 +258,7 @@ describe("Model B Phase 1 — Live share security, popup adoption, cookie journa
     },
   );
 
-  it.each(["viewport", "touch"])("lets an in-flight screenshot finish before applying %s", async (next) => {
+  it.each(["viewport", "touch", "touch before resize"])("coordinates an in-flight screenshot with %s", async (next) => {
     const fake = createFakeDriver();
     const gateway = new ShareGateway({ env: { TRUSTY_SQUIRE_SHARE_LOCAL_ONLY: "1" } });
     cleanups.push(() => gateway.close());
@@ -274,9 +274,16 @@ describe("Model B Phase 1 — Live share security, popup adoption, cookie journa
         docGen: asDocumentGeneration(1),
       },
     });
-    const viewer = await openViewer(share.url, "w=390&h=750&dpr=3&m=1&kb=0");
+    const viewer = await openViewer(share.url, "w=390&h=750&dpr=3&m=1&kb=0&frameInput=1");
     cleanups.push(() => viewer.ws.close());
-    await viewer.waitFor((message) => message.type === "frame");
+    const initial = await viewer.waitFor((message) => message.type === "frame");
+    const viewport = {
+      type: "viewport", width: 390, height: 336, deviceScaleFactor: 3, mobile: true,
+      keyboardOpen: true, viewportId: 1,
+    };
+    const touch = { type: "touch", phase: "start", x: 0.25, y: 0.75 };
+    const sendToShare = (message: Record<string, unknown>) => viewer.ws.send(JSON.stringify(message));
+    const touchCommands = () => fake.sentCdp.filter(({ method }) => method === "Input.dispatchTouchEvent");
 
     let finishCapture!: () => void;
     const captureGate = new Promise<void>((resolve) => {
@@ -295,17 +302,15 @@ describe("Model B Phase 1 — Live share security, popup adoption, cookie journa
     try {
       await vi.waitFor(() => expect(capturePending).toBe(true));
       if (next === "viewport") {
-        viewer.ws.send(JSON.stringify({
-          type: "viewport", width: 390, height: 336, deviceScaleFactor: 3, mobile: true,
-          keyboardOpen: true, viewportId: 1,
-        }));
+        sendToShare(viewport);
         await vi.waitFor(() =>
           expect(commands.mock.calls.some(([method]) => method === "Page.stopScreencast")).toBe(true),
         );
         expect(commands.mock.calls.some(([method]) => method === "Emulation.setDeviceMetricsOverride"))
           .toBe(false);
       } else {
-        viewer.ws.send(JSON.stringify({ type: "touch", phase: "start", x: 0.25, y: 0.75 }));
+        sendToShare({ ...touch, frameRevision: initial.frameRevision });
+        if (next === "touch before resize") sendToShare(viewport);
         await new Promise<void>((resolve) => {
           viewer.ws.once("pong", () => resolve());
           viewer.ws.ping();
@@ -317,6 +322,26 @@ describe("Model B Phase 1 — Live share security, popup adoption, cookie journa
     }
     if (next === "viewport") {
       await viewer.waitFor((message) => message.type === "frame" && message.viewportId === 1);
+    } else if (next === "touch before resize") {
+      const fitted = await viewer.waitFor((message) => message.type === "frame" && message.viewportId === 1);
+      expect(fitted.frameRevision).not.toBe(initial.frameRevision);
+      sendToShare({ ...touch, frameRevision: initial.frameRevision });
+      sendToShare({ ...touch, frameRevision: fitted.frameRevision });
+      await vi.waitFor(() => expect(touchCommands().map(({ params }) => params)).toEqual([
+        { type: "touchStart", touchPoints: [{ x: 97.5, y: 252 }] },
+      ]));
+      // Resize while the accepted touch is down. Its eventual release cannot click.
+      sendToShare({ ...viewport, height: 400, viewportId: 2 });
+      const replacement = await viewer.waitFor((message) => message.type === "frame" && message.viewportId === 2);
+      sendToShare({ ...touch, phase: "end", frameRevision: fitted.frameRevision });
+      sendToShare({ ...touch, frameRevision: replacement.frameRevision });
+      sendToShare({ ...touch, phase: "end", frameRevision: replacement.frameRevision });
+      await vi.waitFor(() => expect(touchCommands().map(({ params }) => params)).toEqual([
+        { type: "touchStart", touchPoints: [{ x: 97.5, y: 252 }] },
+        { type: "touchCancel", touchPoints: [] },
+        { type: "touchStart", touchPoints: [{ x: 97.5, y: 300 }] },
+        { type: "touchEnd", touchPoints: [] },
+      ]));
     } else {
       await vi.waitFor(() =>
         expect(commands).toHaveBeenCalledWith(

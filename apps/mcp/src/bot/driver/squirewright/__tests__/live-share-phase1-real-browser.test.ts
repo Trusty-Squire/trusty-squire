@@ -379,6 +379,94 @@ describe.runIf(CHROME_BINARY !== null)(
       expect(await phone.evaluate(() => (window as unknown as { blanks: number[] }).blanks)).toEqual([]);
     }, 25_000);
 
+    it.each(["resize", "navigation"])("liveshare-stale-tap-1: rejects a retained frame's tap during %s", async (transition) => {
+      const fixture = await startFixtureServer((req, res) => {
+        res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+        res.end(`<!doctype html>
+          <meta name="viewport" content="width=device-width, initial-scale=1">
+          <style>
+            button { position: absolute; left: 20%; width: 60%; height: 20%; border: 0; }
+            #green { top: 15%; background: lime; }
+            #red { top: 65%; background: red; }
+            @media (max-height: 500px) { #green { top: 65%; } #red { top: 15%; } }
+            body.next #green { top: 65%; }
+            body.next #red { top: 15%; }
+          </style>
+          <body class="${req.url === "/next" ? "next" : ""}">
+            <button id="green">Green</button><button id="red">Red</button>
+            <script>
+              window.clicks = [];
+              document.addEventListener("click", event => window.clicks.push(event.target.id));
+            </script>
+          </body>`);
+      });
+      cleanups.push(fixture.close);
+      const target = await SquirewrightDriver.launch({ executablePath: CHROME_BINARY!, headless: true });
+      cleanups.push(() => target.close());
+      await target.navigate(fixture.origin, (await target.currentPage()).handle);
+      const handle = (await target.currentPage()).handle;
+      const gateway = new ShareGateway({ env: { TRUSTY_SQUIRE_SHARE_LOCAL_ONLY: "1" } });
+      cleanups.push(() => gateway.close());
+      const provider = createSquirewrightLiveShareProvider(target, { gateway });
+      cleanups.push(async () => { await provider.stopShare(); });
+      const share = await provider.startShare({ handle, mode: "takeover" });
+      const { browser, page: phone } = await launchMobileShareViewer(CHROME_BINARY!);
+      cleanups.push(() => browser.close());
+      await phone.addInitScript(() => {
+        const src = Object.getOwnPropertyDescriptor(HTMLImageElement.prototype, "src")!;
+        let holding = false;
+        let held: (() => void) | undefined;
+        Object.assign(window, {
+          holdFrame: () => { holding = true; },
+          frameHeld: () => !!held,
+          releaseFrame: () => {
+            holding = false;
+            held?.();
+            held = undefined;
+          },
+        });
+        Object.defineProperty(HTMLImageElement.prototype, "src", {
+          ...src,
+          set(value: string) {
+            if (holding && value.startsWith("data:image/jpeg;base64,")) {
+              held = () => src.set!.call(this, value);
+            } else {
+              src.set!.call(this, value);
+            }
+          },
+        });
+      });
+      await phone.goto(share.url);
+      const canvas = phone.locator("#canvas.has-frame");
+      const topColor = () => canvas.evaluate((el) => {
+        const bitmap = el as HTMLCanvasElement;
+        const data = bitmap.getContext("2d")!.getImageData(
+          bitmap.width * 0.4, bitmap.height * 0.25, 1, 1,
+        ).data;
+        return Array.from(data.slice(0, 3), (channel) => channel > 128 ? 255 : 0);
+      });
+      await vi.waitFor(async () => expect(await topColor()).toEqual([0, 255, 0]));
+      await phone.evaluate("holdFrame()");
+      if (transition === "resize") {
+        await phone.setViewportSize({ width: 390, height: 500 });
+        await vi.waitFor(async () => expect(await target.evaluate(handle, "innerHeight")).toBe(406));
+      } else {
+        await target.navigate(`${fixture.origin}/next`, handle);
+      }
+      await phone.waitForFunction("frameHeld()");
+      expect(await topColor()).toEqual([0, 255, 0]);
+      const bounds = (await canvas.boundingBox())!;
+      const tapAt = (fraction: number) => canvas.tap({
+        position: { x: bounds.width * 0.4, y: bounds.height * fraction },
+      });
+      await tapAt(0.25);
+      await phone.evaluate("releaseFrame()");
+      await vi.waitFor(async () => expect(await topColor()).toEqual([255, 0, 0]));
+      await tapAt(0.75);
+      const active = (await target.currentPage()).handle;
+      await vi.waitFor(async () => expect(await target.evaluate(active, "window.clicks")).toEqual(["green"]));
+    }, 20_000);
+
     it("real Chrome viewer: supports clipboard, reconnect, phone keyboard, history, handback and zero-URL handoff", async () => {
       const fixture = await startFixtureServer((req, res) => {
         if (req.url === "/install/channels") {

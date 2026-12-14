@@ -541,6 +541,8 @@ export function createSquirewrightLiveShareProvider(
       let lastBlankedSent = false;
       let streamGeneration = 0;
       let readyGeneration = 0;
+      let frameRevision = 0;
+      let canvasTouchSession: string | null = null;
       let viewportGeneration = 0;
       let pendingViewport: ViewerViewport | null = null;
       let viewerViewportId: number | undefined;
@@ -565,6 +567,40 @@ export function createSquirewrightLiveShareProvider(
       const isFrameBlanked = (): boolean =>
         driver.isCardMaskActive() || driver.isCeremonySilenced();
 
+      const withChromeSurface = <T>(sessionId: string, action: () => Promise<T>) => {
+        const session = active?.configuredSessions.get(sessionId);
+        if (!session) return action();
+        const result = session.surfaceTail.then(action);
+        session.surfaceTail = result.then(() => undefined, () => undefined);
+        return result;
+      };
+
+      const cancelCanvasTouch = () => {
+        const sessionId = canvasTouchSession;
+        if (sessionId === null) return;
+        canvasTouchSession = null;
+        // Ending a stale touch would synthesize a click in the new layout.
+        void withChromeSurface(sessionId, () =>
+          driver.client.send("Input.dispatchTouchEvent", {
+            type: "touchCancel",
+            touchPoints: [],
+          }, { sessionId, timeoutMs: 2_000 }),
+        ).catch(() => undefined);
+      };
+
+      const invalidateCanvasInput = () => {
+        ++frameRevision;
+        latestFrameData = null;
+        cancelCanvasTouch();
+      };
+
+      const updateUnfittedGeometry = (width: number, height: number) => {
+        if (frameWidth === width && frameHeight === height) return;
+        invalidateCanvasInput();
+        frameWidth = width;
+        frameHeight = height;
+      };
+
       const checkHandoffPage = (url: string | undefined): boolean => {
         if (
           !handoffPending &&
@@ -573,7 +609,7 @@ export function createSquirewrightLiveShareProvider(
           validateFixedChannelsHandoffUrl(url, resolvedHandoffBaseUrl) !== null
         ) {
           handoffPending = true;
-          latestFrameData = null;
+          invalidateCanvasInput();
           broadcast({ type: "handoff_pending" });
           options.onHandoffPageReached();
         }
@@ -595,8 +631,7 @@ export function createSquirewrightLiveShareProvider(
           const vh =
             metrics.cssVisualViewport?.clientHeight ?? metrics.visualViewport?.clientHeight ?? 0;
           if (valid() && !active?.viewport && vw > 0 && vh > 0) {
-            frameWidth = Math.max(1, vw);
-            frameHeight = Math.max(1, vh);
+            updateUnfittedGeometry(Math.max(1, vw), Math.max(1, vh));
           }
         } catch {
           // Keep current viewport size until screencast metadata updates it.
@@ -613,18 +648,12 @@ export function createSquirewrightLiveShareProvider(
       const framePayload = (data: string) => ({
         type: "frame",
         data,
+        frameRevision,
         ...(active?.viewport && viewerViewportId !== undefined
           ? { viewportId: viewerViewportId }
           : {}),
       });
       const getActiveCdpSessionId = (): string => active?.activeCdpSessionId ?? initialCdpSessionId;
-      const withChromeSurface = <T>(sessionId: string, action: () => Promise<T>) => {
-        const session = active?.configuredSessions.get(sessionId);
-        if (!session) return action();
-        const result = session.surfaceTail.then(action);
-        session.surfaceTail = result.then(() => undefined, () => undefined);
-        return result;
-      };
 
       const buildDialogsPayload = (): Record<string, unknown> => ({
         type: "native_dialogs",
@@ -959,6 +988,7 @@ export function createSquirewrightLiveShareProvider(
         lastCastData = null;
         if (!lastBlankedSent) {
           lastBlankedSent = true;
+          invalidateCanvasInput();
           broadcast({ type: "blank" });
         }
         return true;
@@ -987,6 +1017,7 @@ export function createSquirewrightLiveShareProvider(
         if (current.control !== "human" || current.releasing) return;
         // Fence reconnects and popup adoption before waiting for any pending CDP calls.
         current.releasing = true;
+        invalidateCanvasInput();
         ++viewportGeneration;
         pendingViewport = null;
         current.viewport = null;
@@ -1244,7 +1275,7 @@ export function createSquirewrightLiveShareProvider(
         // broadcast, and closing the pending target invalidates this switch.
         const nextGen = ++streamGeneration;
         current.pendingTargetPageId = nextPageId;
-        latestFrameData = null;
+        invalidateCanvasInput();
         if (prevCdpSessionId !== nextCdpSessionId) {
           const stopPromise = driver.client
             .send("Page.stopScreencast", undefined, {
@@ -1347,6 +1378,7 @@ export function createSquirewrightLiveShareProvider(
         raw: string,
         sourceSocket: WebSocket,
         expectedGen: number,
+        frameBoundInput: boolean,
       ): Promise<void> => {
         const isCurrentSocket = (): boolean =>
           !life.stopped && active !== null && active.controllingSocket === sourceSocket;
@@ -1372,6 +1404,16 @@ export function createSquirewrightLiveShareProvider(
         }
         if (!isTargetStillValid()) return;
         const boundCdpSid = getActiveCdpSessionId();
+        const paintedRevision = msg.frameRevision;
+        const usesPaintedFrame = frameBoundInput || paintedRevision !== undefined;
+        const isCanvasInputCurrent = () =>
+          isTargetStillValid(boundCdpSid) &&
+          (!usesPaintedFrame ||
+            (pendingViewport === null &&
+              !isDocumentViewportUnverified() &&
+              !handoffPending &&
+              !isFrameBlanked() &&
+              paintedRevision === frameRevision));
         // A full-resolution screenshot can temporarily change Chrome's scale,
         // which also changes where CDP delivers coordinate input.
         const dispatchCoordinateInput = (
@@ -1379,12 +1421,21 @@ export function createSquirewrightLiveShareProvider(
           params: Record<string, unknown>,
         ) =>
           withChromeSurface(boundCdpSid, async () => {
-            if (!isTargetStillValid(boundCdpSid)) return;
+            if (!isCanvasInputCurrent()) return;
+            if (usesPaintedFrame && method === "Input.dispatchTouchEvent") {
+              if (params.type === "touchStart") {
+                if (canvasTouchSession !== null) return;
+                canvasTouchSession = boundCdpSid;
+              } else {
+                if (canvasTouchSession !== boundCdpSid) return;
+                if (params.type === "touchEnd") canvasTouchSession = null;
+              }
+            }
             await driver.client.send(method, params, { sessionId: boundCdpSid, timeoutMs: 2_000 });
           });
         const inspectSelectAtPoint = (x: number, y: number) =>
           withChromeSurface(boundCdpSid, async () =>
-            isTargetStillValid(boundCdpSid) && typeof driver.inspectSelectAtPoint === "function"
+            isCanvasInputCurrent() && typeof driver.inspectSelectAtPoint === "function"
               ? driver.inspectSelectAtPoint(getActivePageId(), x, y)
               : null,
           );
@@ -1423,8 +1474,9 @@ export function createSquirewrightLiveShareProvider(
         ) {
           const phase = String(msg.phase);
           if (phase !== "down" && phase !== "move" && phase !== "up") return;
+          if (!isCanvasInputCurrent()) return;
           await claimHumanControl();
-          if (!isTargetStillValid(boundCdpSid)) return;
+          if (!isCanvasInputCurrent()) return;
           const button = msg.button === "middle" || msg.button === "right" ? msg.button : "left";
           if (phase === "up" && suppressNextPointerUp) {
             suppressNextPointerUp = false;
@@ -1438,7 +1490,7 @@ export function createSquirewrightLiveShareProvider(
               broadcast(buildSelectPayload(current));
             }
             const selectMenu = await inspectSelectAtPoint(msg.x * frameWidth, msg.y * frameHeight);
-            if (!isTargetStillValid(boundCdpSid)) return;
+            if (!isCanvasInputCurrent()) return;
             if (selectMenu !== null && current !== null) {
               suppressNextPointerUp = true;
               current.pendingSelect = {
@@ -1471,8 +1523,8 @@ export function createSquirewrightLiveShareProvider(
           Number.isFinite(msg.delta_x) &&
           Number.isFinite(msg.delta_y)
         ) {
+          if (!isCanvasInputCurrent()) return;
           await claimHumanControl();
-          if (!isTargetStillValid(boundCdpSid)) return;
           await dispatchCoordinateInput("Input.dispatchMouseEvent", {
             type: "mouseWheel",
             x: msg.x * frameWidth,
@@ -1489,9 +1541,14 @@ export function createSquirewrightLiveShareProvider(
           isNormalizedCoordinate(msg.y)
         ) {
           const phase = String(msg.phase);
+          if (!isCanvasInputCurrent()) return;
+          if (phase === "cancel" && usesPaintedFrame) {
+            cancelCanvasTouch();
+            return;
+          }
           if (phase !== "start" && phase !== "move" && phase !== "end") return;
           await claimHumanControl();
-          if (!isTargetStillValid(boundCdpSid)) return;
+          if (!isCanvasInputCurrent()) return;
           if (phase === "end" && suppressNextTouchEnd) {
             suppressNextTouchEnd = false;
             return;
@@ -1504,7 +1561,7 @@ export function createSquirewrightLiveShareProvider(
               broadcast(buildSelectPayload(current));
             }
             const selectMenu = await inspectSelectAtPoint(msg.x * frameWidth, msg.y * frameHeight);
-            if (!isTargetStillValid(boundCdpSid)) return;
+            if (!isCanvasInputCurrent()) return;
             if (selectMenu !== null && current !== null) {
               suppressNextTouchEnd = true;
               current.pendingSelect = {
@@ -1634,6 +1691,7 @@ export function createSquirewrightLiveShareProvider(
         const captureGen = streamGeneration;
         const captureViewportGen = viewportGeneration;
         const captureDocumentGen = documentGeneration;
+        let shotRevision: number | undefined;
         const cdpSid = getActiveCdpSessionId();
         const valid = () =>
           isTargetReady() &&
@@ -1648,6 +1706,7 @@ export function createSquirewrightLiveShareProvider(
             if (!valid() || emitBlankIfSensitive()) return;
             if (!active?.viewport) await syncViewportGeometry(cdpSid, valid);
             if (!valid() || emitBlankIfSensitive()) return;
+            shotRevision = frameRevision;
             return driver.client.send<{ data?: string }>(
               "Page.captureScreenshot",
               {
@@ -1662,7 +1721,7 @@ export function createSquirewrightLiveShareProvider(
           // Chrome can restore the device metrics it saved when the screenshot
           // began. Keep captures and metric changes on the same session queue.
           const shot = await withChromeSurface(cdpSid, takeShot);
-          if (!valid() || emitBlankIfSensitive()) return;
+          if (!valid() || shotRevision !== frameRevision || emitBlankIfSensitive()) return;
           if (typeof shot?.data === "string" && shot.data.length > 0) {
             lastFrameAt = Date.now();
             latestFrameData = shot.data;
@@ -1702,7 +1761,7 @@ export function createSquirewrightLiveShareProvider(
         // Hold frames as soon as the request arrives, including while earlier
         // input or a capture is still in flight.
         pendingViewport = viewport;
-        latestFrameData = null;
+        invalidateCanvasInput();
         const revision = ++viewportGeneration;
         let stoppedGeneration: number | undefined;
         const settle = () => {
@@ -1777,7 +1836,11 @@ export function createSquirewrightLiveShareProvider(
               ws.send(JSON.stringify({ type: "handoff" }));
               return;
             }
+            cancelCanvasTouch();
             current.controllingSocket = ws;
+            // Older stream clients can still send coordinate input without negotiating frames.
+            const query = new URLSearchParams(req.url?.split("?", 2)[1]);
+            const frameBoundInput = query.get("frameInput") === "1";
             const initialViewport = parseInitialViewport(req.url ?? "");
             viewerViewportId = initialViewport ? 0 : undefined;
             if (initialViewport) queueViewport(current, initialViewport);
@@ -1822,6 +1885,7 @@ export function createSquirewrightLiveShareProvider(
             ws.on("close", () => {
               if (current.controllingSocket === ws) {
                 current.controllingSocket = null;
+                cancelCanvasTouch();
               }
               if (life.stopped || active !== current) return;
               if (current.control === "human") {
@@ -2260,7 +2324,7 @@ export function createSquirewrightLiveShareProvider(
               }
 
               inputTail = inputTail
-                .then(() => handleViewerInput(raw, ws, expectedGen))
+                .then(() => handleViewerInput(raw, ws, expectedGen, frameBoundInput))
                 .catch(() => {
                   if (current.controllingSocket === ws && ws.readyState === WebSocket.OPEN) {
                     ws.close(1011);
@@ -2316,8 +2380,7 @@ export function createSquirewrightLiveShareProvider(
           const dw = typeof metadata?.deviceWidth === "number" ? metadata.deviceWidth : 0;
           const dh = typeof metadata?.deviceHeight === "number" ? metadata.deviceHeight : 0;
           if (!active?.viewport && dw > 0 && dh > 0) {
-            frameWidth = Math.max(1, dw);
-            frameHeight = Math.max(1, dh);
+            updateUnfittedGeometry(dw, dh);
           }
           latestFrameData = data;
           broadcast(framePayload(data));
@@ -2436,9 +2499,9 @@ export function createSquirewrightLiveShareProvider(
         else unverifiedDocuments.delete(sid);
         if (sid !== current.activeCdpSessionId) return;
         ++documentGeneration;
+        castStartedAt = Date.now() / 1_000;
         const viewport = pendingViewport ?? current.viewport;
-        if (current.control !== "human" || !viewport) return;
-        queueViewport(current, viewport, true);
+        if (!viewport || !queueViewport(current, viewport, true)) invalidateCanvasInput();
       });
 
       const offLifecycle = driver.onPageLifecycle((event) => {
