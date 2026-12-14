@@ -1,21 +1,5 @@
-// A server's account-scoped view of the session store.
-//
-// The store keeps one entry per account, so a `connect` under a second account
-// no longer overwrites the first account's binding. What remains is telling the
-// server WHICH account it is: it binds one at startup and reads only that
-// entry, so it can never fall back to another account's scope, and it says so
-// loudly if its own entry is removed.
-//
-// The account a server binds comes from TRUSTY_SQUIRE_ACCOUNT_ID — `connect`
-// writes it into the host agent's MCP config env, so an already-running server
-// keeps the account it was launched for even after a later connect installs a
-// different one. Without that env (a config written before this existed) it
-// falls back to the store's most recently connected account.
-//
-// TRUSTY_SQUIRE_PROFILE=<name> (when no account id is pinned) binds the account
-// recorded in that named profile's broker binding instead. A profile-pinned
-// guard never reads the store's current account: a missing profile or binding
-// is a refusal, not a fallback to the default.
+// Read the account bound to the selected browser profile. Explicit account
+// selections are available to callers that already know the account to use.
 
 import {
   AccountSessionMissingError,
@@ -23,6 +7,8 @@ import {
   type SessionData,
   type SessionStore,
 } from "./session.js";
+import { readBrokerAccountBinding } from "./bot/broker/account-binding.js";
+import { currentProfileDir } from "./bot/profile-path.js";
 import { VERSION } from "./version.js";
 import { resolveProfileAccountId, resolveProfileFromEnv } from "./profile-env.js";
 import { AsyncLocalStorage } from "node:async_hooks";
@@ -38,25 +24,26 @@ export interface SessionGuardReport {
 }
 
 export interface SessionGuard {
-  /** Read this server's account entry, adopting an account on first success. */
+  /** Read the session selected for this call. */
   bind(): Promise<SessionData | null>;
   /** Per-tool-call check; never throws. */
   inspect(): Promise<SessionGuardReport>;
-  /** The account this server is serving, once bound. */
+  /** The explicit binding or the account returned by the latest read. */
   boundAccountId(): string | null;
 }
 
-// The account THIS process is acting for, published by whoever owns the guard.
-//
-// Tools must read it from here and must NEVER fall back to the store's
-// current-account pointer: a server launched from a pre-pin config binds by
-// fallback, and re-resolving later would hand it whichever account connected
-// most recently — the original "acting as an account it never bound to"
-// defect. The launch env is a different thing and is a legitimate source: it
-// is the pinned value the guard itself starts from, and operator/CI paths
-// (skill CLI, direct registry publishes) run with no guard at all.
+// Account identity for tool handlers, scoped to the individual call.
 let servingAccount: string | null = null;
 const callAccount = new AsyncLocalStorage<string | null>();
+const callSession = new AsyncLocalStorage<SessionData | null>();
+
+export function withCallSession<T>(session: SessionData | null, work: () => T): T {
+  return callSession.run(session, work);
+}
+
+export function currentCallSession(): SessionData | null | undefined {
+  return callSession.getStore();
+}
 
 export async function withServingAccountId<T>(
   id: string | null,
@@ -97,16 +84,18 @@ export function createSessionGuard(
     /**
      * Named profile whose bound account this guard serves. `null` opts out of
      * TRUSTY_SQUIRE_PROFILE (the shared broker serves every profile). When
-     * omitted, TRUSTY_SQUIRE_PROFILE applies. A pinned account id (option or
-     * TRUSTY_SQUIRE_ACCOUNT_ID) always wins over either.
+     * omitted, TRUSTY_SQUIRE_PROFILE applies. An explicit accountId option
+     * takes precedence for callers that supply their own account.
      */
     profile?: string | null;
     profilesRootDir?: string;
+    /** Broker-owned directory resolver, including the broker's configured default. */
+    profileDirectory?: (profile?: string) => string;
   } = {},
 ): SessionGuard {
   const openStorage = options.openStorage ?? (async () => await openSessionStorage());
   const self = options.self ?? { pid: process.pid, version: VERSION };
-  const configured = "accountId" in options ? options.accountId : accountFromEnv();
+  const configured = options.accountId;
   let bound: string | null = configured ?? null;
   // A profile pin is resolved to its account lazily (it touches disk), but the
   // slug is checked here so a bad value is reported before any read.
@@ -131,57 +120,56 @@ export function createSessionGuard(
   // no "not installed yet" state: the profile already names its account.
   let served = false;
 
-  const resolvePinned = async (): Promise<void> => {
+  const selectedAccountId = async (): Promise<string | undefined> => {
     if (profileError !== undefined) throw profileError;
-    if (profile !== undefined && bound === null) {
-      bound = await resolveProfileAccountId(
-        profile,
-        options.profilesRootDir !== undefined ? { profilesRootDir: options.profilesRootDir } : {},
-      );
+    if (configured !== undefined) return configured;
+    const profileDir = options.profileDirectory?.(profile);
+    if (profile === undefined) {
+      return (await readBrokerAccountBinding(profileDir ?? currentProfileDir())) ?? undefined;
     }
+    return await resolveProfileAccountId(profile, {
+      ...(options.profilesRootDir !== undefined ? { profilesRootDir: options.profilesRootDir } : {}),
+      ...(profileDir !== undefined ? { profileDir } : {}),
+    });
   };
-
-  const readOwn = async (storage: SessionStore): Promise<SessionData | null> =>
-    bound === null ? await storage.read() : await storage.read(bound);
+  const readSelected = async (storage: SessionStore, accountId: string) =>
+    configured === undefined
+      ? await storage.readAccountFile(accountId)
+      : await storage.read(accountId);
 
   return {
     async bind(): Promise<SessionData | null> {
-      await resolvePinned();
+      const accountId = await selectedAccountId();
+      bound = accountId ?? null;
+      if (accountId === undefined) return null;
       const storage = await openStorage();
-      const data = await readOwn(storage);
-      if (
-        data !== null &&
-        data.agent_session_token !== undefined &&
-        data.account_id !== undefined
-      ) {
-        bound = data.account_id;
-        served = true;
-      }
+      const data = await readSelected(storage, accountId);
+      served ||= data?.agent_session_token !== undefined && data.account_id !== undefined;
       return data;
     },
 
     async inspect(): Promise<SessionGuardReport> {
-      if (pinned) {
-        try {
-          await resolvePinned();
-        } catch (err) {
-          return { problem: problemFrom(err) };
-        }
+      if (!pinned && (configured === undefined || !served)) return { problem: null };
+      let accountId: string | undefined;
+      try {
+        accountId = await selectedAccountId();
+      } catch (err) {
+        return { problem: problemFrom(err) };
       }
-      if (bound === null || (!served && !pinned)) return { problem: null };
+      if (accountId === undefined) return { problem: null };
       let storage: SessionStore;
       let data: SessionData | null;
       try {
         storage = await openStorage();
-        data = await storage.read(bound);
+        data = await readSelected(storage, accountId);
       } catch {
         // A transient read failure is not evidence the account is gone. Stay
         // quiet and let the existing unauthenticated path report it.
         return { problem: null };
       }
       if (data !== null) return { problem: null };
-      const available = await storage.listAccounts().catch(() => []);
-      const error = new AccountSessionMissingError(bound, available, self);
+      const available = configured === undefined ? [] : await storage.listAccounts().catch(() => []);
+      const error = new AccountSessionMissingError(accountId, available, self);
       return { problem: { code: error.code, message: error.message } };
     },
 

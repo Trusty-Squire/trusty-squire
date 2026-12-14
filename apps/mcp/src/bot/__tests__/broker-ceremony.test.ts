@@ -155,6 +155,13 @@ function harness(overrides: Partial<CeremonyHostDeps> = {}): Harness {
 }
 
 describe("broker-owned connect ceremony", () => {
+  it("refuses a reserved default profile in a named connect request before opening a tab", async () => {
+    const h = harness();
+    await expect(h.host.call(startRequest({ profile: "default", reservedProfile: true })))
+      .rejects.toMatchObject({ code: "invalid_profile", message: expect.stringContaining("reserved") });
+    expect(h.tabs).toEqual([]);
+  });
+
   it("writes the session on the claim and closes the window only on Finish", async () => {
     const h = harness();
     const view = await h.host.call(startRequest());

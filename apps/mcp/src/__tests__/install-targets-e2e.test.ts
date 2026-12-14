@@ -2142,11 +2142,16 @@ describe("connect profile selection", () => {
       await connect(parseArgs(["connect", "--json"]));
       expect(channel.terminal()).toMatchObject({ account: { id: "acct_A" } });
       expect(channel.terminal()).not.toHaveProperty("profile_name");
-      await connect(parseArgs(["connect", "--profile=default", "--json"]));
-      expect(channel.terminal()).toMatchObject({
-        profile_name: "default",
-        account: { id: "acct_A" },
-      });
+      const previousSelection = process.env.TRUSTY_SQUIRE_PROFILE;
+      process.env.TRUSTY_SQUIRE_PROFILE = "default";
+      try {
+        await connect(parseArgs(["connect", "--json"]));
+        expect(channel.terminal()).toMatchObject({ account: { id: "acct_A" } });
+        expect(channel.terminal()).not.toHaveProperty("profile_name");
+      } finally {
+        if (previousSelection === undefined) delete process.env.TRUSTY_SQUIRE_PROFILE;
+        else process.env.TRUSTY_SQUIRE_PROFILE = previousSelection;
+      }
       await connect(parseArgs([...named, "--force-relogin"]));
       expect(clearBrowserProfile).toHaveBeenLastCalledWith(work);
       expect(clearProviderCookies).toHaveBeenLastCalledWith(work);
@@ -2170,7 +2175,10 @@ describe("connect profile selection", () => {
     });
     const error = vi.spyOn(console, "error").mockImplementation(() => {});
     try {
-      await connect(parseArgs(["connect", "--new-profile=desk", "--no-wait"]));
+      await connect(parseArgs(["connect", "--new-profile=desk", "--target=codex", "--no-wait"]));
+      expect(lastCeremonyStart().finalize.agentConfigs).toEqual([
+        expect.objectContaining({ target: "codex", profileName: "desk" }),
+      ]);
       const output = error.mock.calls.flat().join("\n");
       expect(output).toContain("Profile: desk");
       expect(output).toContain(lastCeremonyStart().confirmUrl);

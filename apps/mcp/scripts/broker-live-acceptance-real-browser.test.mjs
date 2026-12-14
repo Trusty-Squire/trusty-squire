@@ -178,10 +178,15 @@ describeRealChrome("broker-live-acceptance local browser fixture (v2 repl / rpcV
     const profileDir = join(fixtureRoot, "profile");
     const configHome = join(fixtureRoot, "config");
     await mkdir(profileDir, { recursive: true, mode: 0o700 });
-    await mkdir(join(configHome, "trusty-squire"), { recursive: true, mode: 0o700 });
+    await mkdir(join(configHome, "trusty-squire", "sessions"), { recursive: true, mode: 0o700 });
     await writeFile(join(profileDir, "Local State"), "{}", "utf8");
     await writeFile(
-      join(configHome, "trusty-squire", "session.json"),
+      join(profileDir, "trusty-squire-broker-account.json"),
+      JSON.stringify({ version: 1, accountId: "acct-fixture-1" }),
+      { encoding: "utf8", mode: 0o600 },
+    );
+    await writeFile(
+      join(configHome, "trusty-squire", "sessions", "acct-fixture-1.json"),
       JSON.stringify({
         account_id: "acct-fixture-1",
         agent_session_token: "tok-fixture-1",

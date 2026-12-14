@@ -1,3 +1,4 @@
+import { isLegacyDefaultProfileDir } from "../profile-path.js";
 import { randomUUID } from "node:crypto";
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { hostname } from "node:os";
@@ -677,6 +678,9 @@ export class MultiProfileBrokerCustody implements BrokerBrowserCustody {
   }
 
   private getOrCreateCell(profileDir: string, profileName?: string): ProfileCell {
+    if (isLegacyDefaultProfileDir(profileDir, this.profilesRootDir)) {
+      throw new BrokerRefusal("invalid_profile", 'The name "default" is reserved for the main profile.');
+    }
     const key = profileDeviceIdentity(profileDir);
     const existing = this.cells.get(key);
     if (existing !== undefined) {

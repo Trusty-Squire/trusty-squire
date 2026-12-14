@@ -713,9 +713,15 @@ describe("Milestone 1: capability negotiation, repl MCP tool, CLI, and WAL downg
     tempDirs.push(cliHome);
     const cfgDir = join(cliHome, ".config", "trusty-squire");
     const { mkdirSync } = await import("node:fs");
-    mkdirSync(cfgDir, { recursive: true });
+    const cliProfile = join(cliHome, ".trusty-squire", "chrome-profile");
+    mkdirSync(cliProfile, { recursive: true });
     writeFileSync(
-      join(cfgDir, "session.json"),
+      join(cliProfile, "trusty-squire-broker-account.json"),
+      JSON.stringify({ version: 1, accountId: "acct_m1" }),
+    );
+    mkdirSync(join(cfgDir, "sessions"), { recursive: true });
+    writeFileSync(
+      join(cfgDir, "sessions", "acct_m1.json"),
       JSON.stringify({
         account_id: "acct_m1",
         agent_session_token: "t",
@@ -774,7 +780,11 @@ describe("Milestone 1: capability negotiation, repl MCP tool, CLI, and WAL downg
         "--socket",
         sock2,
       ],
-      { HOME: cliHome, XDG_CONFIG_HOME: join(cliHome, ".config") },
+      {
+        HOME: cliHome,
+        XDG_CONFIG_HOME: join(cliHome, ".config"),
+        TRUSTY_SQUIRE_PROFILE_DIR: cliProfile,
+      },
     );
     expect(swallowedExec.exitCode, swallowedExec.stderr || swallowedExec.stdout).toBe(
       CLI_EXIT_OUTCOME_UNKNOWN,

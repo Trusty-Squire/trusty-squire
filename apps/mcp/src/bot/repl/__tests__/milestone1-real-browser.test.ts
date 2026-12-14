@@ -882,9 +882,15 @@ describe("Milestone 1 real-Chromium default-provider signup/login/checkout & com
       const cliHome = mkdtempSync(join(tmpdir(), "ts-m1-cli-resume-"));
       tempDirs.push(cliHome);
       const cfgDir = join(cliHome, ".config", "trusty-squire");
-      mkdirSync(cfgDir, { recursive: true });
+      const cliProfile = join(cliHome, ".trusty-squire", "chrome-profile");
+      mkdirSync(cliProfile, { recursive: true });
       writeFileSync(
-        join(cfgDir, "session.json"),
+        join(cliProfile, "trusty-squire-broker-account.json"),
+        JSON.stringify({ version: 1, accountId: "acct_m1_real" }),
+      );
+      mkdirSync(join(cfgDir, "sessions"), { recursive: true });
+      writeFileSync(
+        join(cfgDir, "sessions", "acct_m1_real.json"),
         JSON.stringify({
           account_id: "acct_m1_real",
           agent_session_token: "tok_m1_real",
@@ -895,6 +901,7 @@ describe("Milestone 1 real-Chromium default-provider signup/login/checkout & com
       const cliEnv = {
         HOME: cliHome,
         XDG_CONFIG_HOME: join(cliHome, ".config"),
+        TRUSTY_SQUIRE_PROFILE_DIR: cliProfile,
         TRUSTY_SQUIRE_AGENT_IDENTITY: "cli-resume-agent",
       };
 

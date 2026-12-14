@@ -335,7 +335,8 @@ function sameConfig(a: AgentConfigPlan, b: AgentConfigPlan): boolean {
     a.configPath === b.configPath &&
     a.skillPath === b.skillPath &&
     a.agentIdentity === b.agentIdentity &&
-    a.profileDir === b.profileDir
+    a.profileDir === b.profileDir &&
+    a.profileName === b.profileName
   );
 }
 

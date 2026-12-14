@@ -9,6 +9,7 @@
 
 import path from "node:path";
 import { z } from "zod";
+import { normalizeProfileSelection, validateNamedProfileSlug } from "../bot/profile-path.js";
 import { recordProfileSignIn } from "../bot/provider-identity.js";
 import { openSessionStorage, type PendingLocalPreferences, type SessionData } from "../session.js";
 import { AGENTS, writeAgentSkill, writeClaudeCodePermissions, type AgentTarget } from "./agents.js";
@@ -34,6 +35,7 @@ export const agentConfigPlanSchema = z
     skillPath: z.string().min(1).optional(),
     agentIdentity: z.string().min(1).optional(),
     profileDir: z.string().min(1).optional(),
+    profileName: z.string().transform(validateNamedProfileSlug).optional(),
     // Auto-detected harnesses preserve any pre-existing explicit binding to a
     // different account/profile rather than silently rewriting it.
     preserveExistingBinding: z.boolean().optional(),
@@ -114,10 +116,9 @@ export async function writeAgentConfig(
     TRUSTY_SQUIRE_AGENT_IDENTITY: plan.agentIdentity ?? plan.target,
   };
   if (plan.profileDir !== undefined) env.TRUSTY_SQUIRE_PROFILE_DIR = plan.profileDir;
-  // Which account this host agent's server serves. Sessions are stored one per
-  // account, so pinning it here is what keeps an ALREADY-RUNNING server on the
-  // account it was launched for after someone connects a different one: the old
-  // process keeps its launch env, the new config names the new account.
+  if (plan.profileName !== undefined) env.TRUSTY_SQUIRE_PROFILE = plan.profileName;
+  // Retain the account ID for connect's existing harness configuration metadata.
+  // MCP calls resolve the selected profile's on-disk binding.
   const boundAccount = session.account_id;
   if (boundAccount !== undefined && boundAccount.length > 0) {
     env.TRUSTY_SQUIRE_ACCOUNT_ID = boundAccount;
@@ -237,7 +238,10 @@ export async function writeCeremonyAgentConfigs(
         config.profileDir !== undefined &&
         config.profileDir.length > 0 &&
         existingProfile !== config.profileDir;
-      if (accountConflict || profileConflict) {
+      const existingName = normalizeProfileSelection(existing.TRUSTY_SQUIRE_PROFILE);
+      const namedProfileConflict =
+        existingName !== undefined && existingName !== "default" && existingName !== config.profileName;
+      if (accountConflict || profileConflict || namedProfileConflict) {
         ui.info(
           `Preserving existing ${agent.display_name} binding; pass --target=${config.target} to reconfigure it.`,
         );

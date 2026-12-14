@@ -20,6 +20,7 @@ import {
 } from "./runtime.js";
 import type { BrokerTransportPort } from "./transport.js";
 import { namedTunnelConfig } from "../xvfb-display.js";
+import { normalizeProfileSelection, resolveDefaultProfileDir } from "../profile-path.js";
 import { currentProfileDir, profilePathIdentity, resolveNamedProfileDir } from "../profile.js";
 import type { ProxySettings } from "../browser-process-runtime.js";
 import { parseEnvProxyOverride, proxySettingsToUrl, validateProxyUrl } from "../proxy-url.js";
@@ -562,8 +563,6 @@ export class OperatorBroker implements BrokerTransportPort {
       vaultRevealApprover?: VaultRevealApprover;
       /** Optional default durable Chrome profile dir for non-ephemeral Squirewright sessions (defaults to `currentProfileDir()`). */
       defaultProfileDir?: string;
-      /** When true, pin `defaultProfileDir` even if a managed named profile has a newer recorded sign-in. */
-      pinDefaultProfileDir?: boolean;
       /** Driver backend (Squirewright-only). */
       driverBackend?: DriverBackendKind;
       /** Optional remote CDP endpoint for Squirewright (overrides `BOT_CDP_ENDPOINT`). */
@@ -1347,11 +1346,25 @@ export class OperatorBroker implements BrokerTransportPort {
     return this.cancel(principal, requestId);
   }
 
+  profileDirectory(profile?: string): string {
+    return profile !== undefined && profile !== "default"
+      ? resolveNamedProfileDir(
+          profile,
+          this.config.profilesRootDir !== undefined
+            ? { profilesRootDir: this.config.profilesRootDir }
+            : undefined,
+        )
+      : resolveDefaultProfileDir(
+          this.config.defaultProfileDir,
+          currentProfileDir(),
+          this.config.profilesRootDir,
+        );
+  }
+
   private async resolveDurableProfile(
     input: {
       profile?: string | undefined;
       ephemeral?: boolean | undefined;
-      ceremony?: boolean | undefined;
     },
     accountId?: string | null,
   ): Promise<{
@@ -1366,32 +1379,16 @@ export class OperatorBroker implements BrokerTransportPort {
         profiles: [],
       };
     }
-    const defaultProfileDir = this.config.defaultProfileDir ?? currentProfileDir();
-    // Both installed and on-demand brokers set `TRUSTY_SQUIRE_PROFILE_DIR` to
-    // identify the startup profile they serve, so it is startup config, never a
-    // user pin. Only connect ceremonies (which bind and finalize the broker's
-    // own profile), explicit config (`pinDefaultProfileDir`), or
-    // `TRUSTY_SQUIRE_PIN_PROFILE=1` pin `defaultProfileDir` against newer
-    // named-profile sign-ins.
-    const pinDefaultProfileDir =
-      input.ceremony === true ||
-      this.config.pinDefaultProfileDir === true ||
-      /^(?:1|true)$/i.test((process.env.TRUSTY_SQUIRE_PIN_PROFILE ?? "").trim());
+    const defaultProfileDir = this.profileDirectory();
     const resolvedDefault = await resolveDefaultDurableProfile({
       defaultProfileDir,
       ...(this.config.profilesRootDir !== undefined
         ? { profilesRootDir: this.config.profilesRootDir }
         : {}),
       ...(accountId !== undefined ? { accountId } : {}),
-      pinDefaultProfileDir,
     });
     if (input.profile !== undefined) {
-      const profileDir = resolveNamedProfileDir(
-        input.profile,
-        this.config.profilesRootDir !== undefined
-          ? { profilesRootDir: this.config.profilesRootDir }
-          : undefined,
-      );
+      const profileDir = this.profileDirectory(input.profile);
       return {
         profileDir,
         profile: input.profile,
@@ -1421,7 +1418,7 @@ export class OperatorBroker implements BrokerTransportPort {
     }
     if (this.fallbackCustody === undefined) {
       this.fallbackCustody = new MultiProfileBrokerCustody({
-        defaultProfileDir: this.config.defaultProfileDir ?? currentProfileDir(),
+        defaultProfileDir: this.profileDirectory(),
         ...(this.config.profilesRootDir !== undefined
           ? { profilesRootDir: this.config.profilesRootDir }
           : {}),
@@ -1437,21 +1434,16 @@ export class OperatorBroker implements BrokerTransportPort {
     _requestId: string,
     requestSignal?: AbortSignal,
   ): Promise<OpenResult> {
-    const input = openSchema.parse(params);
+    const parsed = openSchema.parse(params);
+    const profile = normalizeProfileSelection(parsed.profile);
+    const input = { ...parsed, profile: profile === "default" ? undefined : profile };
     if (input.profile !== undefined && input.ephemeral === true) {
       throw new BrokerRefusal(
         "invalid_arguments",
         "Cannot combine named durable profile with ephemeral: true",
       );
     }
-    if (input.profile !== undefined) {
-      resolveNamedProfileDir(
-        input.profile,
-        this.config.profilesRootDir !== undefined
-          ? { profilesRootDir: this.config.profilesRootDir }
-          : undefined,
-      );
-    }
+    if (input.profile !== undefined) this.profileDirectory(input.profile);
     return await this.openSquirewrightSession(principal, input, requestSignal);
   }
 
