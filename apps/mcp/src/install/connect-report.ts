@@ -68,6 +68,7 @@ export interface ConnectAccount {
 }
 
 interface ConnectReportFields {
+  profile_name?: string;
   // False while the run is still going, true on the line that ends it. Every
   // line is complete on its own; this says whether another one is coming.
   terminal: boolean;
@@ -125,6 +126,7 @@ export type ConnectOutcome =
   | { kind: "run_failed" };
 
 export interface ConnectReportInput {
+  profileName?: string;
   outcome: ConnectOutcome;
   holder: ConnectHolder;
   browser_location: ConnectBrowserLocation;
@@ -173,6 +175,11 @@ function connectedAccount(account_id: string, providers: OAuthProviderId[] | nul
  * existing success / preflight / busy / placement answers already decided.
  */
 export function buildConnectReport(input: ConnectReportInput): ConnectReport {
+  const report = classifyReport(input);
+  return input.profileName ? { ...report, profile_name: input.profileName } : report;
+}
+
+function classifyReport(input: ConnectReportInput): ConnectReport {
   // A placed ceremony tab runs in the broker's Chrome. Its SingletonLock is
   // the browser serving this run, not a competing holder of the profile.
   // Keep operation-lease holders visible: they can still block other work.

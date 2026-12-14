@@ -145,8 +145,8 @@ import { brokerConnectionTarget } from "../bot/broker/discovery.js";
 import { BrokerRefusal } from "../bot/broker/refusal.js";
 import { installInitiate, installPoll, issueMachineToken } from "../api-client.js";
 import { captureMachineChannel } from "./machine-channel.js";
-import { installBrokerService } from "../install/broker-service.js";
-import { connect, settings } from "../install/cli.js";
+import { installBrokerService, rebindBrokerProfileAccount } from "../install/broker-service.js";
+import { connect, parseArgs, settings } from "../install/cli.js";
 import { AGENTS, bundledSkillPath } from "../install/agents.js";
 import { openSessionStorage } from "../session.js";
 import { VERSION } from "../version.js";
@@ -1315,6 +1315,7 @@ describe("connect --target=<agent> writes a valid config", () => {
   });
 
   it("replaces stale GitHub TTY reconnect prompt with a non-blocking hint", async () => {
+    await rebindBrokerProfileAccount(process.env.TRUSTY_SQUIRE_PROFILE_DIR!, "acct_tty_hint");
     const storage = await openSessionStorage();
     await storage.write({
       api_base_url: "https://test.invalid",
@@ -1986,5 +1987,79 @@ describe("connect --target=<agent> writes a valid config", () => {
       true,
       "acct_concurrent_prefs",
     );
+  });
+});
+
+describe("connect profile selection", () => {
+  it("uses the single broker, isolates relogin and settles against each binding", async () => {
+    const root = process.env.TRUSTY_SQUIRE_PROFILE_DIR!;
+    const work = path.join(tmpHome, ".trusty-squire", "profiles", "work");
+    const storage = await openSessionStorage();
+    await rebindBrokerProfileAccount(root, "acct_A");
+    const session = {
+      api_base_url: "https://test.invalid",
+      saved_at: new Date().toISOString(),
+      machine_token: "fixture",
+      agent_session_token: "fixture",
+      account_id: "acct_A",
+      consent_skillify_telemetry: true,
+      consent_operator_inbox_otp: true,
+    };
+    await storage.write(session);
+    const fetchSpy = vi
+      .spyOn(globalThis, "fetch")
+      .mockImplementation(async () => new Response("[]"));
+    vi.mocked(requestBrokerCeremony).mockImplementation(async (_, request) =>
+      emulateBrokerCeremony(work, request),
+    );
+    const channel = captureMachineChannel();
+    try {
+      const named = ["connect", "--profile=work", "--json"];
+      await connect(parseArgs(named));
+      expect(installBrokerService).toHaveBeenLastCalledWith(root);
+      expect(requestBrokerCeremony).toHaveBeenLastCalledWith(
+        root,
+        expect.objectContaining({ action: "start", profile: "work" }),
+      );
+      expect(channel.reports().map((r) => r.profile_name)).toEqual(["work", "work", "work"]);
+      expect(await readBrokerAccountBinding(work)).toBe("acct_test");
+      await connect(parseArgs(named));
+      expect(channel.terminal()).toMatchObject({
+        profile_name: "work",
+        account: { id: "acct_test" },
+      });
+      await connect(parseArgs(["connect", "--json"]));
+      expect(channel.terminal()).toMatchObject({ account: { id: "acct_A" } });
+      await connect(parseArgs([...named, "--force-relogin"]));
+      expect(clearBrowserProfile).toHaveBeenLastCalledWith(work);
+      expect(clearProviderCookies).toHaveBeenLastCalledWith(work);
+      expect(await readBrokerAccountBinding(root)).toBe("acct_A");
+    } finally {
+      channel.restore();
+      fetchSpy.mockRestore();
+    }
+  });
+
+  it("retains detached reservations and releases failed starts without reusing an occupied name", async () => {
+    const root = path.join(tmpHome, ".trusty-squire", "profiles");
+    const fresh = () => connect(parseArgs(["connect", "--new-profile", "--no-wait"]));
+    vi.mocked(requestBrokerCeremony).mockImplementation(async (_, request) =>
+      request.action === "start"
+        ? {
+            state: "live",
+            reused: false,
+            confirm_url: request.confirmUrl,
+            browser_location: { kind: "none" },
+          }
+        : { state: "none" },
+    );
+    await fresh();
+    expect(lastCeremonyStart().profile).toBe("profile-1");
+    refuseCeremonyStart(new Error("start failed"));
+    await expect(fresh()).rejects.toThrow("start failed");
+    expect(lastCeremonyStart().profile).toBe("profile-2");
+    expect((await fs.readdir(root)).filter((name) => name.startsWith("profile-"))).toEqual([
+      "profile-1",
+    ]);
   });
 });

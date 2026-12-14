@@ -9,6 +9,7 @@ import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { WebSocket } from "ws";
 import { CLI_EXIT_OK, CLI_EXIT_RUNTIME_ERROR, runReplCli } from "../../../cli/repl-cli.js";
+import { openSessionStorage } from "../../../session.js";
 import type { SessionGuard } from "../../../session-guard.js";
 import { ReplToolRuntime } from "../../../tools/repl.js";
 import {
@@ -391,7 +392,17 @@ describe.skipIf(!CHROMIUM_EXECUTABLE)(
 
         // 5b. Exercise the built `dist/bin.js` binary directly against the live broker with `--profile work` and `--ephemeral`.
         if (existsSync(DIST_BIN)) {
-          const builtWork = await spawnCompiledCli([
+          // A different account connected last. The CLI must still use work's binding.
+          const storage = await openSessionStorage();
+          for (const account_id of ["acct_m2_real", "acct_personal"]) {
+            await storage.write({
+              account_id,
+              agent_session_token: "test-" + account_id,
+              api_base_url: "https://api.m2.test",
+              saved_at: new Date().toISOString(),
+            });
+          }
+          const workArgs = [
             "exec",
             "--socket",
             socketPath,
@@ -402,7 +413,17 @@ describe.skipIf(!CHROMIUM_EXECUTABLE)(
             "--json",
             "-e",
             `return await page.evaluate("({ cookie: document.cookie, ls: localStorage.getItem('bucket') })");`,
-          ]);
+          ];
+          const profileEnv = {
+            TRUSTY_SQUIRE_PROFILES_DIR: profilesRootDir,
+            TRUSTY_SQUIRE_ACCOUNT_ID: "",
+          };
+          const builtWork = await spawnCompiledCli(workArgs, profileEnv);
+          const refused = await spawnCompiledCli(workArgs, {
+            ...profileEnv,
+            TRUSTY_SQUIRE_ACCOUNT_ID: "acct_personal",
+          });
+          expect(JSON.parse(refused.stdout).error.code).toBe("account_mismatch");
           expect(builtWork.exitCode).toBe(CLI_EXIT_OK);
           expect(JSON.parse(builtWork.stdout).value).toEqual({ cookie: "who=work", ls: "work" });
 

@@ -29,7 +29,14 @@
 // entrypoint guard, no top-level execution.
 
 import process from "node:process";
-import { cpSync, rmSync } from "node:fs";
+import {
+  namedProfilesRootDir,
+  resolveNamedProfileDir,
+  validateNamedProfileSlug,
+} from "../bot/profile-path.js";
+import { resolveDefaultDurableProfile } from "../bot/provider-identity.js";
+import { readBrokerAccountBinding } from "../bot/broker/account-binding.js";
+import { cpSync, mkdirSync, rmdirSync, rmSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { loadHarvesterEnvFile } from "../operator-env.js";
@@ -50,6 +57,7 @@ import { detectAsn } from "../bot/index.js";
 import {
   detectProviderSessionsFromProfile,
   confirmLiveGoogleProviderSnapshot,
+  probeGoogleSessionInBroker,
   hasDisplay,
   probeProviderSessionsAfterCeremony,
   requestBrokerCeremony,
@@ -61,6 +69,7 @@ import { type OAuthProviderId } from "../bot/oauth-providers.js";
 import { clearBrowserProfile, clearProviderCookies } from "../bot/login-state.js";
 import {
   CHROME_PROFILE_DIR,
+  currentProfileHolderPid,
   PROFILE_BUSY_MESSAGE,
   ProfileBusyError,
   profilePathIdentity,
@@ -98,6 +107,8 @@ const DEFAULT_API_BASE = process.env.TRUSTY_SQUIRE_API_BASE ?? "https://trusty-s
 type ProviderArg = "google" | "github";
 
 type Argv = {
+  profileName?: string;
+  newProfile?: boolean;
   command: string;
   target?: AgentTarget;
   apiBase: string;
@@ -149,7 +160,19 @@ function commandFromArgv(argv: readonly string[]): string {
 }
 
 const VALID_FLAGS = {
-  connect: ["--target", "--force-relogin", "--skip-browser", "--no-wait", "--json", "--help", "-h"],
+  profiles: ["--json", "--help", "-h"],
+  connect: [
+    "--profile-name",
+    "--profile",
+    "--new-profile",
+    "--target",
+    "--force-relogin",
+    "--skip-browser",
+    "--no-wait",
+    "--json",
+    "--help",
+    "-h",
+  ],
   settings: ["--target", "--help", "-h"],
   logout: ["--account", "--help", "-h"],
   help: ["--help", "-h"],
@@ -174,7 +197,9 @@ function parseArgs(argv: string[]): Argv {
     );
   }
   if (!Object.hasOwn(VALID_FLAGS, command)) {
-    rejectUsage(`unknown command '${command}'. Valid commands: connect, settings, logout, help`);
+    rejectUsage(
+      `unknown command '${command}'. Valid commands: connect, profiles, settings, logout, help`,
+    );
   }
   const parsedCommand = command as keyof typeof VALID_FLAGS;
   const tokens = command === argv[0] ? argv.slice(1) : argv;
@@ -185,6 +210,7 @@ function parseArgs(argv: string[]): Argv {
   let forceReloginProvider: ProviderArg | undefined;
   let json = false;
   let account: string | undefined;
+  let profileName: string | undefined;
   let showHelp = false;
   const seen = new Set<string>();
   for (let i = 0; i < tokens.length; i++) {
@@ -242,6 +268,19 @@ function parseArgs(argv: string[]): Argv {
       return value;
     };
     switch (flag) {
+      case "--profile":
+      case "--profile-name": {
+        if (profileName !== undefined) rejectUsage("Specify a profile only once.");
+        const value = attached ?? tokens[++i];
+        try {
+          profileName = validateNamedProfileSlug(value);
+        } catch {
+          rejectUsage(
+            "Invalid profile name. Use lowercase letters, digits, underscores or hyphens, starting with a letter or digit (1–48 characters).",
+          );
+        }
+        break;
+      }
       case "--target": {
         const value = requiredValue();
         if (!isAgentTarget(value)) {
@@ -270,6 +309,7 @@ function parseArgs(argv: string[]): Argv {
         forceReloginProvider = value;
         break;
       }
+      case "--new-profile":
       case "--skip-browser":
       case "--no-wait":
       case "--json":
@@ -284,7 +324,12 @@ function parseArgs(argv: string[]): Argv {
         break;
     }
   }
+  if (seen.has("--new-profile") && profileName !== undefined) {
+    rejectUsage("--new-profile cannot be combined with --profile-name or --profile.");
+  }
   const args: Argv = {
+    ...(profileName && profileName !== "default" ? { profileName } : {}),
+    ...(seen.has("--new-profile") ? { newProfile: true } : {}),
     command: showHelp ? "help" : parsedCommand,
     apiBase: DEFAULT_API_BASE,
     skipBrowser,
@@ -415,6 +460,9 @@ export async function runCli(argv: string[]): Promise<void> {
     switch (args.command) {
       case "connect":
         await connect(args, argv);
+        return;
+      case "profiles":
+        await listProfiles(args.json);
         return;
       case "logout":
         await logout(args);
@@ -612,12 +660,100 @@ async function resolveConnectTargets(
   return await detectInstalledAgents();
 }
 
+async function listProfiles(json = false): Promise<void> {
+  const storage = await openSessionStorage();
+  const local = await resolveDefaultDurableProfile({ defaultProfileDir: CHROME_PROFILE_DIR });
+  const profiles = await Promise.all(
+    local.profiles
+      .filter((p) => p.name !== "default")
+      .map(async (p) => {
+        const dir = p.name ? resolveNamedProfileDir(p.name) : CHROME_PROFILE_DIR;
+        const account = await readBrokerAccountBinding(dir);
+        const session =
+          account && p.name
+            ? await storage.readAccountFile(account)
+            : account
+              ? await storage.read(account)
+              : null;
+        return {
+          name: p.name ?? "default",
+          is_default: p.isDefault,
+          connected: Boolean(
+            session?.machine_token && session.agent_session_token && session.account_id === account,
+          ),
+          account_id: account,
+          google_email: p.defaultGoogleEmail ?? null,
+          github_username: p.defaultGitHubUsername ?? null,
+          signed_in_at: p.signedInAt,
+        };
+      }),
+  );
+  profiles.sort((a, b) =>
+    a.name === "default" ? -1 : b.name === "default" ? 1 : a.name.localeCompare(b.name),
+  );
+  if (json) {
+    console.log(JSON.stringify({ profiles }));
+    return;
+  }
+  console.log("Trusty Squire\n");
+  if (!profiles.some((p) => p.connected)) {
+    console.log("No profiles connected yet. Run npx @trusty-squire/mcp connect.");
+    return;
+  }
+  const rows = profiles.map((p) => ({
+    name: (p.is_default ? "* " : "  ") + p.name,
+    identity: p.connected
+      ? (p.google_email ?? (p.github_username ? "@" + p.github_username : p.account_id!))
+      : "",
+  }));
+  const width = ui.termWidth();
+  const nameWidth = Math.max(...rows.map((row) => row.name.length)) + 2;
+  const identityWidth = Math.max(...rows.map((row) => row.identity.length)) + 3;
+  for (const row of rows) {
+    const status = row.identity ? "connected" : "not connected";
+    const line =
+      row.name.padEnd(nameWidth) +
+      (row.identity ? row.identity.padEnd(identityWidth) : "") +
+      status;
+    if (line.length <= width) console.log(line);
+    else console.log([row.name, row.identity, status].filter(Boolean).join("\n    "));
+  }
+}
+
+function reserveProfile(): string {
+  mkdirSync(namedProfilesRootDir(), { recursive: true, mode: 0o700 });
+  for (let index = 1; ; index++) {
+    const name = `profile-${index}`;
+    try {
+      mkdirSync(resolveNamedProfileDir(name), { mode: 0o700 });
+      return name;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+    }
+  }
+}
+
 async function connect(args: Argv, argv: readonly string[] = []): Promise<void> {
   beginConnectRun();
   let reportProfileDir = CHROME_PROFILE_DIR;
+  let reservation: string | undefined;
+  const release = () => {
+    if (!reservation) return;
+    try {
+      rmdirSync(reservation);
+    } catch {
+      // Only an empty, unclaimed reservation is safe to remove.
+    }
+    reservation = undefined;
+  };
   const placed: BrowserPlacementSlot = { value: null, ownBrowserPid: null };
   try {
     await ensureLatestVersion(argv);
+    if (args.newProfile) {
+      args = { ...args, profileName: reserveProfile() };
+      reservation = resolveNamedProfileDir(args.profileName);
+      process.once("exit", release);
+    }
     const { agents, wantInteractive } = await prepareConnect(args);
     const explicitTarget = args.target !== undefined;
     let context: ConnectTargetContext;
@@ -703,6 +839,7 @@ async function connect(args: Argv, argv: readonly string[] = []): Promise<void> 
       // never rewrites another harness's account binding.
       targetAgents = [];
       for (const entry of inspected) {
+        if (args.profileName && (entry.accountId || entry.profileDir)) continue;
         const accountDiffers =
           entry.accountId !== undefined &&
           (chosenAccount === undefined || entry.accountId !== chosenAccount);
@@ -716,13 +853,21 @@ async function connect(args: Argv, argv: readonly string[] = []): Promise<void> 
         targetAgents.push(entry.agent);
       }
     }
-    const canonicalProfileDir = profilePathIdentity(context.profileDir);
+    const brokerProfileDir = profilePathIdentity(
+      args.profileName ? CHROME_PROFILE_DIR : context.profileDir,
+    );
+    const canonicalProfileDir = args.profileName
+      ? resolveNamedProfileDir(args.profileName)
+      : brokerProfileDir;
+    const binding = await readBrokerAccountBinding(canonicalProfileDir);
+    if (binding) context.accountId = binding;
+    else if (args.profileName) delete context.accountId;
     reportProfileDir = canonicalProfileDir;
     const agentConfigs: AgentConfigPlan[] = targetAgents.map((agent) => ({
       target: agent.target,
       configPath: agent.config_path(),
       skillPath: agent.skill_path(),
-      profileDir: canonicalProfileDir,
+      profileDir: brokerProfileDir,
       agentIdentity: targetAgents.length === 1 ? context.agentIdentity : agent.target,
       ...(!explicitTarget ? { preserveExistingBinding: true } : {}),
     }));
@@ -730,7 +875,7 @@ async function connect(args: Argv, argv: readonly string[] = []): Promise<void> 
     const configuredTargetsLabel = targetAgents.length > 0 ? targetsLabel : undefined;
     await withConnectTargetEnvironment(
       {
-        profileDir: canonicalProfileDir,
+        profileDir: brokerProfileDir,
         ...(context.accountId !== undefined ? { accountId: context.accountId } : {}),
         agentIdentity: context.agentIdentity,
       },
@@ -740,13 +885,24 @@ async function connect(args: Argv, argv: readonly string[] = []): Promise<void> 
           profileDir: canonicalProfileDir,
           browser_location: { kind: "none" },
         });
+        const settle = () =>
+          settleAlreadyConnected(
+            args,
+            agentConfigs,
+            targetsLabel,
+            canonicalProfileDir,
+            context.accountId,
+          );
+        // A paired named profile needs no service startup or new browser.
+        // Default connect retains its existing live-ceremony join priority.
+        if (args.profileName && (await settle())) return;
         let live: Extract<CeremonyView, { state: "live" }> | null;
         const brokerSpinner = ui.startTransientSpinner("Starting sign-in…", {
           disabled: args.json === true,
         });
         try {
-          await installBrokerService(canonicalProfileDir);
-          live = await liveBrokerCeremony(canonicalProfileDir, agentConfigs);
+          await installBrokerService(brokerProfileDir);
+          live = await liveBrokerCeremony(brokerProfileDir, agentConfigs, args.profileName);
         } finally {
           brokerSpinner.stop();
         }
@@ -760,16 +916,7 @@ async function connect(args: Argv, argv: readonly string[] = []): Promise<void> 
           );
           return;
         }
-        if (
-          await settleAlreadyConnected(
-            args,
-            agentConfigs,
-            targetsLabel,
-            canonicalProfileDir,
-            context.accountId,
-          )
-        )
-          return;
+        if (!args.profileName && (await settle())) return;
         await runConnectInstall(
           args,
           agentConfigs,
@@ -783,6 +930,7 @@ async function connect(args: Argv, argv: readonly string[] = []): Promise<void> 
       },
     );
   } catch (err) {
+    release();
     if (err instanceof ProfileBusyError || err instanceof BrokerRefusal) {
       const contended = err instanceof ProfileBusyError || isBrowserContentionRefusal(err);
       emitConnectStatus(args, {
@@ -805,6 +953,8 @@ async function connect(args: Argv, argv: readonly string[] = []): Promise<void> 
       ownBrowserPid: placed.ownBrowserPid,
     });
     throw err;
+  } finally {
+    process.off("exit", release);
   }
 }
 
@@ -875,6 +1025,7 @@ function emitConnectStatus(
 ): void {
   emitConnectReport(
     buildConnectReport({
+      ...(args.profileName ? { profileName: args.profileName } : {}),
       outcome: input.outcome,
       holder: snapshotConnectHolder(input.profileDir, input.ownBrowserPid ?? null),
       browser_location: input.browser_location,
@@ -925,15 +1076,18 @@ async function settleAlreadyConnected(
   profileDir: string,
   accountId: string | undefined,
 ): Promise<boolean> {
-  if (args.forceRelogin) return false;
-  const preflight = await checkAlreadyProvisioned(profileDir, accountId);
+  if (args.forceRelogin || args.newProfile || (args.profileName && !accountId)) return false;
+  const preflight = await checkAlreadyProvisioned(profileDir, accountId, args.profileName);
   if (preflight.kind === "ceremony") return false;
   ui.divider();
   await hydrateArgsFromStoredPreferences(args, accountId);
   await ensureConsentRecorded(consentFromArgs(args), args.advancedConfigured === true, accountId);
   const providers = preflight.providers;
   const reconnectGithub =
-    providers !== null && !providers.includes("github") && (await offerGithubReloginIfDead(args));
+    !args.profileName &&
+    providers !== null &&
+    !providers.includes("github") &&
+    (await offerGithubReloginIfDead(args));
   if (!reconnectGithub) {
     await writeCeremonyAgentConfigs(agentConfigs, preflight.session);
     emitConnectStatus(args, {
@@ -945,9 +1099,13 @@ async function settleAlreadyConnected(
       profileDir,
       browser_location: { kind: "none" },
     });
-    ui.success(alreadyConnectedMessage(providers, targetsLabel));
+    ui.success(
+      args.profileName
+        ? `Already connected (profile: ${args.profileName}).`
+        : alreadyConnectedMessage(providers, targetsLabel),
+    );
     printProviderState(providers);
-    if (providers === null || !providers.includes("google")) {
+    if (!args.profileName && (providers === null || !providers.includes("google"))) {
       ui.hint(
         `Sites needing Google sign-in will prompt lazily via live-share ` +
           `(or run ${ui.code("npx @trusty-squire/mcp connect --force-relogin")} to warm the bot browser).`,
@@ -1062,7 +1220,9 @@ async function runConnectInstall(
     };
     claim = await runInstallClaim(args.apiBase, agentIdentity, baseSession, args.skipBrowser, {
       applyServerPrefs: true,
-      profileDir,
+      profileDir: args.profileName ? CHROME_PROFILE_DIR : profileDir,
+      ...(args.profileName ? { profile: args.profileName } : {}),
+      ...(args.newProfile ? { reservedProfile: true } : {}),
       agentConfigs: [...agentConfigs],
       placed,
       ...(args.forceReloginProvider === undefined
@@ -1188,12 +1348,14 @@ async function runConnectInstall(
 async function liveBrokerCeremony(
   profileDir: string,
   agentConfigs: readonly AgentConfigPlan[],
+  profile?: string,
 ): Promise<Extract<CeremonyView, { state: "live" }> | null> {
   // No listening broker, no live ceremony: do not wait for one to start.
   if (!(await liveUnixSocket(resolveBrokerSocket(profileDir)))) return null;
   try {
     const view = await requestBrokerCeremony(profileDir, {
       action: "join",
+      ...(profile ? { profile } : {}),
       agentConfigs: [...agentConfigs],
     });
     // From this connect's side, a ceremony that was already running is reused.
@@ -1214,6 +1376,7 @@ export interface CeremonyWaitResult {
 const CEREMONY_WAIT_POLL_MS = 1_500;
 
 export async function waitForBrokerCeremony(options: {
+  profileName?: string;
   profileDir: string;
   ceremony: Extract<CeremonyView, { state: "live" }>;
   targetsLabel?: string;
@@ -1310,9 +1473,11 @@ export async function waitForBrokerCeremony(options: {
     if (settledView.outcome === "completed") {
       const configured = options.targetsLabel?.trim();
       ui.success(
-        configured !== undefined && configured.length > 0
-          ? `Connected — configured ${configured}.`
-          : "Connected.",
+        options.profileName
+          ? `Connected — profile ${options.profileName}${configured ? ` (configured ${configured})` : ""}.`
+          : configured !== undefined && configured.length > 0
+            ? `Connected — configured ${configured}.`
+            : "Connected.",
       );
       return { outcome: "connected" };
     }
@@ -1341,6 +1506,7 @@ async function reportCeremonyHandedOff(
     browser_location: ceremony.browser_location,
     ownBrowserPid: placed.ownBrowserPid,
   });
+  if (args.profileName) console.error(`Profile: ${args.profileName}\n`);
   if (ceremony.reused) ui.info("Sign-in already open:");
   if (ceremony.browser_location.kind === "virtual") {
     printRemoteSignInBanner(ceremony.browser_location.url);
@@ -1358,7 +1524,8 @@ async function reportCeremonyHandedOff(
   }
 
   const result = await waitForBrokerCeremony({
-    profileDir,
+    profileDir: args.profileName ? CHROME_PROFILE_DIR : profileDir,
+    ...(args.profileName ? { profileName: args.profileName } : {}),
     ceremony,
     ...(targetsLabel !== undefined ? { targetsLabel } : {}),
   });
@@ -1459,14 +1626,18 @@ type CheckedConnectPreflight =
 async function checkAlreadyProvisioned(
   profileDir: string,
   accountId?: string,
+  profileName?: string,
 ): Promise<CheckedConnectPreflight> {
   try {
     const storage = await openSessionStorage();
-    const session = await storage.read(accountId);
+    const session =
+      profileName && accountId
+        ? await storage.readAccountFile(accountId)
+        : await storage.read(accountId);
     if (
       session === null ||
-      session.machine_token === undefined ||
-      session.agent_session_token === undefined ||
+      !session.machine_token ||
+      !session.agent_session_token ||
       session.account_id === undefined
     ) {
       return { kind: "ceremony" };
@@ -1485,8 +1656,16 @@ async function checkAlreadyProvisioned(
     let providers: OAuthProviderId[] | null = null;
     try {
       const snapshot = await detectProviderSessionsFromProfile(profileDir);
-      const liveProviders = await confirmLiveGoogleProviderSnapshot(profileDir, snapshot);
-      providers = liveProviders;
+      providers =
+        profileName && currentProfileHolderPid(profileDir) === null
+          ? snapshot
+          : await confirmLiveGoogleProviderSnapshot(
+              profileDir,
+              snapshot,
+              profileName
+                ? () => probeGoogleSessionInBroker(CHROME_PROFILE_DIR, profileName)
+                : undefined,
+            );
     } catch {
       providers = null;
     }
@@ -1579,6 +1758,8 @@ async function runInstallClaim(
   skipBrowser: boolean,
   options: {
     applyServerPrefs: boolean;
+    profile?: string;
+    reservedProfile?: boolean;
     profileDir: string;
     agentConfigs: AgentConfigPlan[];
     requestedProvider?: OAuthProviderId;
@@ -1603,6 +1784,8 @@ async function runInstallClaim(
   // blocks in the foreground waiting for a pending claim.
   const view = await requestBrokerCeremony(options.profileDir, {
     action: "start",
+    ...(options.profile ? { profile: options.profile } : {}),
+    ...(options.reservedProfile ? { reservedProfile: true as const } : {}),
     confirmUrl: initiate.confirm_url,
     setupCode: initiate.setup_code,
     ...(typeof handoffCapability === "string" && handoffCapability.length > 0 && !skipBrowser
@@ -1696,11 +1879,16 @@ function printHelp(): void {
   console.warn("");
   console.warn(`${chalk.bold("Commands")}`);
   console.warn(`  ${ui.code("connect")}                       set up this machine (default)`);
+  console.warn("  profiles [--json]               list local browser profiles and accounts");
   console.warn(`  ${ui.code("settings")}                      edit registry and OTP choices`);
   console.warn(`  ${ui.code("logout [--account=<id>]")}       clear ONE account's local session`);
   console.warn(`  ${ui.code("help")}                          show this help`);
   console.warn("");
   console.warn(`${chalk.bold("Flags for connect")}`);
+  console.warn(
+    "  --profile-name=<name>          select a profile (alias --profile, default: default)",
+  );
+  console.warn("  --new-profile                  allocate a new browser profile");
   console.warn(`  --target=<${Object.keys(AGENTS).join("|")}>`);
   console.warn(
     `  --skip-browser               sign in with your own browser instead of the bot's Chrome`,

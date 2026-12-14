@@ -330,6 +330,38 @@ describe("broker-owned connect ceremony", () => {
     await h.host.shutdown();
   });
 
+  it("only joins the live profile and finalizes its own directory", async () => {
+    const h = harness();
+    const openTab = vi.spyOn(h.deps, "openTab");
+    await h.host.call({ action: "probe_google", profile: "work" });
+    expect(openTab).toHaveBeenCalledWith("about:blank", { profile: "work" });
+    const request = startRequest({ profile: "work" });
+    await h.host.call(request);
+    try {
+      expect(openTab).toHaveBeenLastCalledWith(
+        CONFIRM_URL,
+        expect.objectContaining({ profile: "work" }),
+      );
+      await expect(h.host.call({ action: "join", agentConfigs: [] })).resolves.toEqual({
+        state: "none",
+      });
+      await expect(
+        h.host.call({ action: "join", profile: "work", agentConfigs: [] }),
+      ).resolves.toMatchObject({ reused: true });
+      await expect(h.host.call(startRequest())).rejects.toMatchObject({ code: "ceremony_active" });
+      h.setStatus(CLAIMED);
+      await vi.waitFor(() =>
+        expect(h.finalize).toHaveBeenCalledWith(
+          request.finalize,
+          expect.anything(),
+          expect.stringMatching(/profiles[/]work$/),
+        ),
+      );
+    } finally {
+      await h.host.shutdown();
+    }
+  });
+
   it("hands a second connect the same window instead of opening a competing tab", async () => {
     const h = harness();
     const first = await h.host.call(startRequest());
@@ -893,30 +925,36 @@ describe("operatorCeremonyTab", () => {
     };
   }
 
-  it("opens the confirm page as a ceremony session and drives it via rpcV1", async () => {
-    const operator = fakeOperator({ sessionId: "s-1" });
-    const tab = await operatorCeremonyTab(operator as never)(CONFIRM_URL, { background: false });
-    expect(operator.open).toHaveBeenCalledWith(
-      expect.objectContaining({ agentId: "connect-ceremony" }),
-      { serviceUrl: CONFIRM_URL, ceremony: true, repl: true, background: false },
-      expect.any(String),
-    );
-    await expect(tab.observe()).resolves.toEqual([
-      { ref: "el_1", role: "button", label: "Sign out" },
-    ]);
-    expect(operator.rpc).toHaveBeenCalledWith(
-      expect.anything(),
-      { rpcVersion: 1, sessionId: "s-1", method: "page.observe", params: { mode: "ax" } },
-      expect.any(String),
-    );
-    await tab.close();
-    expect(operator.closeSession).toHaveBeenCalledWith(
-      expect.anything(),
-      { sessionId: "s-1" },
-      expect.any(String),
-    );
-    expect(operator.disconnect).toHaveBeenCalledWith(expect.anything(), true);
-  });
+  it.each([{}, { profile: "work" }])(
+    "opens the confirm page as a ceremony session and drives it via rpcV1 (%j)",
+    async (options) => {
+      const operator = fakeOperator({ sessionId: "s-1" });
+      const tab = await operatorCeremonyTab(operator as never)(CONFIRM_URL, {
+        background: false,
+        ...options,
+      });
+      expect(operator.open).toHaveBeenCalledWith(
+        expect.objectContaining({ agentId: "connect-ceremony" }),
+        { serviceUrl: CONFIRM_URL, ceremony: true, repl: true, background: false, ...options },
+        expect.any(String),
+      );
+      await expect(tab.observe()).resolves.toEqual([
+        { ref: "el_1", role: "button", label: "Sign out" },
+      ]);
+      expect(operator.rpc).toHaveBeenCalledWith(
+        expect.anything(),
+        { rpcVersion: 1, sessionId: "s-1", method: "page.observe", params: { mode: "ax" } },
+        expect.any(String),
+      );
+      await tab.close();
+      expect(operator.closeSession).toHaveBeenCalledWith(
+        expect.anything(),
+        { sessionId: "s-1" },
+        expect.any(String),
+      );
+      expect(operator.disconnect).toHaveBeenCalledWith(expect.anything(), true);
+    },
+  );
 
   it("fails at once, in the broker's own words, when no live session was minted", async () => {
     const operator = fakeOperator({

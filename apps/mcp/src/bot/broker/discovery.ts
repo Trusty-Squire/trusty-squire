@@ -1,3 +1,5 @@
+import { readdir } from "node:fs/promises";
+import { namedProfilesRootDir, resolveNamedProfileDir } from "../profile-path.js";
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { existsSync, lstatSync } from "node:fs";
@@ -400,9 +402,27 @@ async function assertJoinAccount(
   // Enrollment creates the account. Its ceremony must reach the profile's
   // browser even when a previous connect left a different binding behind.
   if (options.ceremony === true) return;
+  // The marker describes the root profile. A named profile can be enrolled
+  // to another account without running a separate service.
+  if (options.profile !== undefined) {
+    const target = await readBrokerAccountBinding(resolveNamedProfileDir(options.profile));
+    if (target !== null) declared = target;
+  }
   if (declared === null) return;
   const clientBinding =
     options.accountId ?? (await readBrokerAccountBinding(profilePathIdentity(profileDir)));
+  if (clientBinding !== declared && clientBinding && options.profile === undefined) {
+    const entries = await readdir(namedProfilesRootDir(), { withFileTypes: true }).catch(() => []);
+    for (const entry of entries) {
+      if (!entry.isDirectory()) continue;
+      try {
+        if ((await readBrokerAccountBinding(resolveNamedProfileDir(entry.name))) === clientBinding)
+          return;
+      } catch {
+        // Invalid or aliased directories cannot authorize an account.
+      }
+    }
+  }
   if (clientBinding !== declared) {
     throw new BrokerRefusal(
       "account_mismatch",
@@ -468,6 +488,7 @@ export async function brokerConnectionTarget(
 }
 
 export interface BrokerConnectOptions {
+  profile?: string | undefined;
   accountId?: string | undefined;
   ceremony?: boolean;
   /** When true (the default), a machine with no user service manager may start the broker once. */

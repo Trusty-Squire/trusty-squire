@@ -11,9 +11,12 @@
 // reports the person's Finish (the daemon closes the window). `connect` asks
 // for the ceremony, prints where it is, and returns.
 //
-// One ceremony at a time per broker. A second `connect` while it is live gets
-// the same sign-in back instead of a competing tab on the same display.
+// One ceremony at a time per broker. Only callers targeting the same
+// profile can join a live sign-in.
 
+import { resolveNamedProfileDir, validateNamedProfileSlug } from "../profile-path.js";
+import { BrokerRefusal } from "./refusal.js";
+import { rmdir } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import type { InteractiveElement } from "../driver/types.js";
@@ -45,9 +48,13 @@ import type { OperatorBroker } from "./operator.js";
 
 const oauthProvider = z.enum(["google", "github"]);
 
+const ceremonyProfile = z.string().transform(validateNamedProfileSlug).optional();
+
 export const ceremonyStartSchema = z
   .object({
     action: z.literal("start"),
+    profile: ceremonyProfile,
+    reservedProfile: z.literal(true).optional(),
     confirmUrl: z.string().url(),
     setupCode: z.string().min(1),
     // Short-lived install-scoped capability minted by /v1/mcp/install/initiate
@@ -84,8 +91,14 @@ export type CeremonyStartRequest = z.infer<typeof ceremonyStartSchema>;
 const ceremonyRequestSchema = z.union([
   ceremonyStartSchema,
   z.object({ action: z.literal("get"), confirmUrl: z.string().url().optional() }).strict(),
-  z.object({ action: z.literal("join"), agentConfigs: z.array(agentConfigPlanSchema) }).strict(),
-  z.object({ action: z.literal("probe_google") }).strict(),
+  z
+    .object({
+      action: z.literal("join"),
+      profile: ceremonyProfile,
+      agentConfigs: z.array(agentConfigPlanSchema),
+    })
+    .strict(),
+  z.object({ action: z.literal("probe_google"), profile: ceremonyProfile }).strict(),
 ]);
 export type CeremonyRequest = z.infer<typeof ceremonyRequestSchema>;
 
@@ -198,7 +211,7 @@ export interface CeremonyHostDeps {
   profileDir: string;
   openTab(
     url: string,
-    options?: { background?: boolean; callerHasDisplay?: boolean },
+    options?: { profile?: string; background?: boolean; callerHasDisplay?: boolean },
   ): Promise<CeremonyTab>;
   logoutProviders(
     tab: CeremonyTab,
@@ -247,6 +260,7 @@ export interface CeremonyHostDeps {
 }
 
 interface LiveCeremony {
+  profileDir: string;
   request: CeremonyStartRequest;
   finalize: CeremonyFinalizePlan;
   view: Extract<CeremonyView, { state: "live" }>;
@@ -349,11 +363,11 @@ export class BrokerCeremonyHost {
   async call(params: Record<string, unknown>): Promise<CeremonyView | CeremonyGoogleProbeResult> {
     const request = ceremonyRequestSchema.parse(params);
     if (request.action === "get") return this.current(request.confirmUrl);
-    if (request.action === "probe_google") return await this.probeGoogle();
+    if (request.action === "probe_google") return await this.probeGoogle(request.profile);
     if (request.action === "join") {
       await this.starting?.catch(() => undefined);
       while (this.live?.ended) await this.live.ended;
-      return this.live === null
+      return this.live === null || this.live.request.profile !== request.profile
         ? { state: "none" }
         : await this.join(this.live, request.agentConfigs);
     }
@@ -362,10 +376,10 @@ export class BrokerCeremonyHost {
 
   /** Probe Google's server-side session through the broker's shared Chrome cookie jar.
    * Account and inbox content stay inside the broker. */
-  async probeGoogle(): Promise<CeremonyGoogleProbeResult> {
+  async probeGoogle(profile?: string): Promise<CeremonyGoogleProbeResult> {
     let tab: CeremonyTab | null = null;
     try {
-      tab = await this.deps.openTab("about:blank");
+      tab = await this.deps.openTab("about:blank", profile ? { profile } : undefined);
       const feed = await tab.fetchText(GMAIL_FEED_URL);
       if (feed !== null && googleSessionFromFeed(feed.status, feed.bodyText) === true) {
         return { state: "signed_in" };
@@ -421,6 +435,9 @@ export class BrokerCeremonyHost {
   async start(request: CeremonyStartRequest): Promise<CeremonyView> {
     while (this.live?.ended) await this.live.ended;
     if (this.live !== null) {
+      if (this.live.request.profile !== request.profile) {
+        throw new BrokerRefusal("ceremony_active", "Finish sign-in on the other profile first.");
+      }
       return await this.join(
         this.live,
         request.finalize.agentConfigs,
@@ -499,6 +516,9 @@ export class BrokerCeremonyHost {
   }
 
   private async open(request: CeremonyStartRequest): Promise<CeremonyView> {
+    const profileDir = request.profile
+      ? resolveNamedProfileDir(request.profile)
+      : this.deps.profileDir;
     const deadline = this.now() + request.ttlMs;
     this.recentOutcomes.delete(request.confirmUrl);
     if (request.skipBrowser === true) {
@@ -508,6 +528,7 @@ export class BrokerCeremonyHost {
       });
       const live: LiveCeremony = {
         request,
+        profileDir,
         finalize: request.finalize,
         view: {
           state: "live",
@@ -540,6 +561,7 @@ export class BrokerCeremonyHost {
     // an SSH or headless caller (`callerHasDisplay: false`) talking to an
     // already-running desktop broker must never pop a foreground window on the desktop.
     const tab = await this.deps.openTab(request.confirmUrl, {
+      ...(request.profile ? { profile: request.profile } : {}),
       background: !request.callerHasDisplay,
       callerHasDisplay: request.callerHasDisplay,
     });
@@ -636,7 +658,7 @@ export class BrokerCeremonyHost {
       };
 
       exposure = await this.deps.expose({
-        profileDir: this.deps.profileDir,
+        profileDir,
         callerHasDisplay: request.callerHasDisplay,
         ...(request.namedTunnel !== undefined ? { namedTunnel: request.namedTunnel } : {}),
         confirmUrl: request.confirmUrl,
@@ -706,6 +728,7 @@ export class BrokerCeremonyHost {
       });
       live = {
         request,
+        profileDir,
         finalize: request.finalize,
         view: {
           state: "live",
@@ -841,7 +864,7 @@ export class BrokerCeremonyHost {
       if (live.session === null) {
         const plan = live.finalize;
         const session = await runWithCeremonyWriteSignal(live.writeAbortController.signal, () =>
-          this.deps.finalize(plan, live.claim!, this.deps.profileDir),
+          this.deps.finalize(plan, live.claim!, live.profileDir),
         );
         if (live.writeAbortController.signal.aborted) return;
         const trackedSession: SessionData = { ...session };
@@ -946,7 +969,7 @@ export class BrokerCeremonyHost {
   private async requestedProviderPresent(live: LiveCeremony): Promise<boolean> {
     if (live.request.requestedProvider !== "github") return true;
     const providers = await this.deps
-      .detectProviders(this.deps.profileDir)
+      .detectProviders(live.profileDir)
       .catch((): readonly OAuthProviderId[] => []);
     return providers.includes("github");
   }
@@ -1022,7 +1045,7 @@ export class BrokerCeremonyHost {
     }
 
     if (signedInGoogleEmails.length === 0 && signedInGitHubUsernames.length === 0) return;
-    await recordProfileSignIn(this.deps.profileDir, {
+    await recordProfileSignIn(live.profileDir, {
       signedInAt: new Date(this.now()).toISOString(),
       ...(live.session.account_id !== undefined ? { accountId: live.session.account_id } : {}),
       ...(signedInGoogleEmails.length > 0 ? { signedInGoogleEmails } : {}),
@@ -1080,6 +1103,10 @@ export class BrokerCeremonyHost {
       // The display and the browser stay with the broker.
       await live.stopExposure?.().catch(() => undefined);
       await live.tab?.close().catch(() => undefined);
+      if (reason !== "finished" && live.request.reservedProfile && live.request.profile) {
+        // A detached CLI cannot release an expired reservation. Only remove empty directories.
+        await rmdir(live.profileDir).catch(() => undefined);
+      }
       // Wait for any join config writes that started before or during handoff,
       // strictly bounded by the pairing deadline so a stalled write never holds
       // the ceremony or CLI waiter past expiry. When the ceremony is already
@@ -1359,7 +1386,7 @@ export function operatorCeremonyTab(
     Partial<Pick<OperatorBroker, "ceremonyPostJson" | "ceremonyStartShare">>,
 ): (
   url: string,
-  options?: { background?: boolean; callerHasDisplay?: boolean },
+  options?: { profile?: string; background?: boolean; callerHasDisplay?: boolean },
 ) => Promise<CeremonyTab> {
   return async (url, options) => {
     const principal = { agentId: "connect-ceremony", clientId: `ceremony-${randomUUID()}` };
@@ -1370,6 +1397,7 @@ export function operatorCeremonyTab(
         {
           serviceUrl: url,
           ceremony: true,
+          ...(options?.profile ? { profile: options.profile } : {}),
           repl: true,
           ...(options?.background !== undefined ? { background: options.background } : {}),
           ...(options?.callerHasDisplay !== undefined

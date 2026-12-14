@@ -23,6 +23,18 @@ const noneHolder: ConnectHolder = { kind: "none" };
 const otherHolder: ConnectHolder = { kind: "other", code: "singleton_lock", pid: 4242 };
 const noBrowser = { kind: "none" as const };
 
+it("includes the profile only on named reports", () => {
+  const input = {
+    outcome: { kind: "starting" as const },
+    holder: noneHolder,
+    browser_location: noBrowser,
+  };
+  expect(buildConnectReport({ ...input, profileName: "work" })).toEqual({
+    ...buildConnectReport(input),
+    profile_name: "work",
+  });
+});
+
 function classify(
   partial: Omit<ConnectReportInput, "holder" | "browser_location"> & {
     holder?: ConnectHolder;
