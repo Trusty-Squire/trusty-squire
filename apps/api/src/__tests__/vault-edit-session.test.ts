@@ -538,11 +538,28 @@ describe("single-ceremony edit_token and unified PATCH /v1/vault/credentials/:id
     const opened2 = await completeFetchApproval({ cookie }, cred.reference);
 
     const origRecord = deps.vaultAuditStore.record.bind(deps.vaultAuditStore);
+    const origFind = deps.credentialStore.findByIdForAccount.bind(deps.credentialStore);
     let rejectFirstAudit!: (err: Error) => void;
     let firstAuditEntered!: () => void;
     const firstAuditReady = new Promise<void>((resolve) => {
       firstAuditEntered = resolve;
     });
+    let secondSnapshotEntered!: () => void;
+    const secondSnapshotReady = new Promise<void>((resolve) => {
+      secondSnapshotEntered = resolve;
+    });
+
+    let findCalls = 0;
+    const findSpy = vi
+      .spyOn(deps.credentialStore, "findByIdForAccount")
+      .mockImplementation(async (id, acctId) => {
+        const res = await origFind(id, acctId);
+        findCalls += 1;
+        if (findCalls === 2) {
+          secondSnapshotEntered();
+        }
+        return res;
+      });
 
     let interceptedFirst = false;
     const spy = vi.spyOn(deps.vaultAuditStore, "record").mockImplementation(async (event) => {
@@ -569,8 +586,9 @@ describe("single-ceremony edit_token and unified PATCH /v1/vault/credentials/:id
     });
     await firstAuditReady;
 
-    // 2. While Save 1 is paused, Save 2 commits and returns 200.
-    const save2 = await server.inject({
+    // 2. Start Save 2 concurrently while Save 1 is paused; wait until Save 2
+    //    has read the pre-commit snapshot and queued behind the commit lock.
+    const save2Promise = server.inject({
       method: "PATCH",
       url: `/v1/vault/credentials/${cred.id}`,
       headers: { cookie, "content-type": "application/json" },
@@ -580,19 +598,26 @@ describe("single-ceremony edit_token and unified PATCH /v1/vault/credentials/:id
         fields: { password: "save-2-value" },
       },
     });
-    expect(save2.statusCode).toBe(200);
+    await secondSnapshotReady;
+    await new Promise((resolve) => setImmediate(resolve));
 
-    // 3. Fail Save 1's paused Activity write -> Save 1 returns 500.
+    // 3. Fail Save 1's paused Activity write -> Save 1 returns 500 and Save 2 commits 200.
     rejectFirstAudit(new Error("simulated_audit_failure_after_overlap"));
-    const save1 = await save1Promise;
+    const [save1, save2] = await Promise.all([save1Promise, save2Promise]);
     expect(save1.statusCode).toBe(500);
+    expect(save2.statusCode).toBe(200);
     spy.mockRestore();
+    findSpy.mockRestore();
 
-    // 4. Save 2's committed value and metadata MUST still be intact!
+    // 4. Save 2's committed value and metadata MUST still be intact, with only Save 2's Activity!
     const stored = await deps.credentialStore.findActive(cred.reference);
     expect(stored?.label).toBe("save-2-label");
     const revealed = await completeFetchApproval({ cookie }, cred.reference);
     expect(revealed.fields).toEqual({ password: "save-2-value" });
+    const audits = await deps.vaultAuditStore.list(accountId, { reference: cred.reference });
+    const rotations = audits.filter((e) => e.type === VAULT_AUDIT_TYPES.rotated);
+    expect(rotations).toHaveLength(1);
+    expect(rotations[0]?.payload.approval_id).toBe(opened2.approvalId);
   });
 
   it("leaves the original credential intact when two overlapping Saves both fail at Activity write", async () => {
@@ -607,16 +632,33 @@ describe("single-ceremony edit_token and unified PATCH /v1/vault/credentials/:id
     const opened2 = await completeFetchApproval({ cookie }, cred.reference);
 
     const origRecord = deps.vaultAuditStore.record.bind(deps.vaultAuditStore);
+    const origFind = deps.credentialStore.findByIdForAccount.bind(deps.credentialStore);
     let rejectFirstAudit!: (err: Error) => void;
     let rejectSecondAudit!: (err: Error) => void;
     let firstAuditEntered!: () => void;
     let secondAuditEntered!: () => void;
+    let secondSnapshotEntered!: () => void;
     const firstAuditReady = new Promise<void>((resolve) => {
       firstAuditEntered = resolve;
     });
     const secondAuditReady = new Promise<void>((resolve) => {
       secondAuditEntered = resolve;
     });
+    const secondSnapshotReady = new Promise<void>((resolve) => {
+      secondSnapshotEntered = resolve;
+    });
+
+    let findCalls = 0;
+    const findSpy = vi
+      .spyOn(deps.credentialStore, "findByIdForAccount")
+      .mockImplementation(async (id, acctId) => {
+        const res = await origFind(id, acctId);
+        findCalls += 1;
+        if (findCalls === 2) {
+          secondSnapshotEntered();
+        }
+        return res;
+      });
 
     let interceptedFirst = false;
     let interceptedSecond = false;
@@ -651,7 +693,8 @@ describe("single-ceremony edit_token and unified PATCH /v1/vault/credentials/:id
     });
     await firstAuditReady;
 
-    // 2. Start Save 2 while Save 1 is paused and pause Save 2 at its Activity write.
+    // 2. Start Save 2 concurrently while Save 1 is paused and wait until Save 2
+    //    has read its snapshot so both Saves overlap.
     const save2Promise = server.inject({
       method: "PATCH",
       url: `/v1/vault/credentials/${cred.id}`,
@@ -662,24 +705,29 @@ describe("single-ceremony edit_token and unified PATCH /v1/vault/credentials/:id
         fields: { password: "save-2-value" },
       },
     });
-    await secondAuditReady;
+    await secondSnapshotReady;
+    await new Promise((resolve) => setImmediate(resolve));
 
-    // 3. Fail the earlier Save, then fail the later Save; both return 500.
+    // 3. Fail the earlier Save, then fail the later Save once it enters Activity; both return 500.
     rejectFirstAudit(new Error("simulated_audit_failure_1"));
     const save1 = await save1Promise;
     expect(save1.statusCode).toBe(500);
 
+    await secondAuditReady;
     rejectSecondAudit(new Error("simulated_audit_failure_2"));
     const save2 = await save2Promise;
     expect(save2.statusCode).toBe(500);
     spy.mockRestore();
+    findSpy.mockRestore();
 
-    // 4. Neither failed Save may remain in the Vault.
+    // 4. Neither failed Save may remain in the Vault or Activity.
     const stored = await deps.credentialStore.findActive(cred.reference);
     expect(stored?.label).toBe("default");
     expect(stored?.rotated_at).toBeNull();
     const revealed = await completeFetchApproval({ cookie }, cred.reference);
     expect(revealed.fields).toEqual({ password: "initial-value" });
+    const audits = await deps.vaultAuditStore.list(accountId, { reference: cred.reference });
+    expect(audits.filter((e) => e.type === VAULT_AUDIT_TYPES.rotated)).toHaveLength(0);
 
     // 5. Retrying with an aborted edit_token succeeds cleanly once Activity recovers.
     const retrySave = await server.inject({
@@ -695,6 +743,121 @@ describe("single-ceremony edit_token and unified PATCH /v1/vault/credentials/:id
     expect(retrySave.statusCode).toBe(200);
     const afterRetry = await completeFetchApproval({ cookie }, cred.reference);
     expect(afterRetry.fields).toEqual({ password: "retry-value" });
+  });
+
+  it("leaves no Activity entry and keeps edit_token usable when an overlapping Save is rejected with 409", async () => {
+    const cred = await createCred(cookie, {
+      service: "lulu.com",
+      label: "default",
+      fields: { password: "initial-value" },
+      observed_hosts: ["lulu.com"],
+    });
+
+    const opened1 = await completeFetchApproval({ cookie }, cred.reference);
+    const opened2 = await completeFetchApproval({ cookie }, cred.reference);
+
+    const origRecord = deps.vaultAuditStore.record.bind(deps.vaultAuditStore);
+    const origFind = deps.credentialStore.findByIdForAccount.bind(deps.credentialStore);
+
+    let firstAuditEntered!: () => void;
+    let releaseFirstAudit!: () => void;
+    const firstAuditReady = new Promise<void>((resolve) => {
+      firstAuditEntered = resolve;
+    });
+    const firstAuditGate = new Promise<void>((resolve) => {
+      releaseFirstAudit = resolve;
+    });
+
+    let secondSnapshotEntered!: () => void;
+    const secondSnapshotReady = new Promise<void>((resolve) => {
+      secondSnapshotEntered = resolve;
+    });
+
+    let findCalls = 0;
+    const findSpy = vi
+      .spyOn(deps.credentialStore, "findByIdForAccount")
+      .mockImplementation(async (id, acctId) => {
+        const res = await origFind(id, acctId);
+        findCalls += 1;
+        if (findCalls === 2) {
+          secondSnapshotEntered();
+        }
+        return res;
+      });
+
+    let interceptedFirst = false;
+    const recordSpy = vi.spyOn(deps.vaultAuditStore, "record").mockImplementation(async (event) => {
+      if (!interceptedFirst && event.payload.approval_id === opened1.approvalId) {
+        interceptedFirst = true;
+        firstAuditEntered();
+        await firstAuditGate;
+      }
+      return await origRecord(event);
+    });
+
+    // 1. Start Save 1 and pause at its Activity write.
+    const save1Promise = server.inject({
+      method: "PATCH",
+      url: `/v1/vault/credentials/${cred.id}`,
+      headers: { cookie, "content-type": "application/json" },
+      payload: {
+        edit_token: opened1.editToken,
+        label: "save-1-label",
+        fields: { password: "save-1-value" },
+      },
+    });
+    await firstAuditReady;
+
+    // 2. Start Save 2 concurrently while Save 1 is in flight and wait until Save 2
+    //    has read the pre-commit snapshot so both Saves truly overlap.
+    const save2Promise = server.inject({
+      method: "PATCH",
+      url: `/v1/vault/credentials/${cred.id}`,
+      headers: { cookie, "content-type": "application/json" },
+      payload: {
+        edit_token: opened2.editToken,
+        label: "save-2-label",
+        fields: { password: "save-2-value" },
+      },
+    });
+    await secondSnapshotReady;
+    await new Promise((resolve) => setImmediate(resolve));
+
+    // 3. Resume Save 1 and wait for both overlapping Saves to settle.
+    releaseFirstAudit();
+    const [save1, save2] = await Promise.all([save1Promise, save2Promise]);
+    recordSpy.mockRestore();
+    findSpy.mockRestore();
+
+    expect(save1.statusCode).toBe(200);
+    expect(save2.statusCode).toBe(409);
+    expect((save2.json() as { error: string }).error).toBe("credential_metadata_changed");
+
+    // 4. Vault holds Save 1's edit, and Activity has ONLY Save 1's rotation (zero for rejected Save 2).
+    const stored = await deps.credentialStore.findActive(cred.reference);
+    expect(stored?.label).toBe("save-1-label");
+    const revealed = await completeFetchApproval({ cookie }, cred.reference);
+    expect(revealed.fields).toEqual({ password: "save-1-value" });
+
+    const audits = await deps.vaultAuditStore.list(accountId, { reference: cred.reference });
+    const rotations = audits.filter((e) => e.type === VAULT_AUDIT_TYPES.rotated);
+    expect(rotations).toHaveLength(1);
+    expect(rotations[0]?.payload.approval_id).toBe(opened1.approvalId);
+
+    // 5. Rejected Save 2's edit_token remains usable for retry.
+    const retrySave2 = await server.inject({
+      method: "PATCH",
+      url: `/v1/vault/credentials/${cred.id}`,
+      headers: { cookie, "content-type": "application/json" },
+      payload: {
+        edit_token: opened2.editToken,
+        label: "save-2-label",
+        fields: { password: "save-2-value" },
+      },
+    });
+    expect(retrySave2.statusCode).toBe(200);
+    const afterRetry = await completeFetchApproval({ cookie }, cred.reference);
+    expect(afterRetry.fields).toEqual({ password: "save-2-value" });
   });
 
   it("preserves untouched existing field names with surrounding whitespace during unified Edit", async () => {

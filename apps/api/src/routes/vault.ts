@@ -297,6 +297,29 @@ export const registerVaultRoute: FastifyPluginAsync<{
   // Defaults to an env-configured forwarder (no-op when RESEND_API_KEY is
   // unset); tests inject a stub. Powers the "new key added" notification.
   const forwarder = buildEmailForwarder(opts.emailForwarder);
+
+  // Per-account critical-section queue for the non-Prisma (in-memory) unified
+  // edit commit path so precondition checks, Activity recording, and credential
+  // mutations commit atomically without interleaving across overlapping Saves.
+  const inMemoryAccountEditLocks = new Map<string, Promise<void>>();
+  const withAccountEditLock = async <T>(accountId: string, fn: () => Promise<T>): Promise<T> => {
+    const prev = inMemoryAccountEditLocks.get(accountId) ?? Promise.resolve();
+    let release!: () => void;
+    const current = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const tail = prev.then(() => current);
+    inMemoryAccountEditLocks.set(accountId, tail);
+    await prev;
+    try {
+      return await fn();
+    } finally {
+      release();
+      if (inMemoryAccountEditLocks.get(accountId) === tail) {
+        inMemoryAccountEditLocks.delete(accountId);
+      }
+    }
+  };
   // ── list (web + agent): metadata only, no secret values ──────
   fastify.get("/v1/vault/credentials", { preHandler: opts.requireAny }, async (req, reply) => {
     const auth = req.auth!;
@@ -650,9 +673,10 @@ export const registerVaultRoute: FastifyPluginAsync<{
       };
 
       // Commit fields, metadata, and the attributed Activity event atomically:
-      // Prisma uses one DB transaction; the in-memory path stages credential
-      // mutations until the Activity write succeeds so failed or overlapping
-      // Saves never leak uncommitted state or corrupt rollback snapshots.
+      // Prisma uses one DB transaction; the in-memory path serializes the
+      // precondition check, Activity write, and staged credential mutations per
+      // account so failed or rejected Saves never leave partial state or orphan
+      // Activity entries.
       let metadataWritten = false;
       let secretWritten = false;
       try {
@@ -690,40 +714,94 @@ export const registerVaultRoute: FastifyPluginAsync<{
           }
           notifyVaultAuditAfterCommit(opts.deps.vaultAuditStore, auditEvent);
         } else {
-          // Record Activity before mutating the in-memory store so an audit
-          // outage or overlapping Save never exposes uncommitted edits.
-          await opts.deps.vaultAuditStore.record(auditEvent);
+          const committed = await withAccountEditLock(auth.account_id, async () => {
+            const current = await opts.deps.credentialStore.findActive(target.reference);
+            if (current === null) {
+              throw new CredentialNotFoundError(target.reference);
+            }
+            const metadataMatches =
+              current.label === target.label &&
+              current.allowed_hosts.length === target.allowed_hosts.length &&
+              current.allowed_hosts.every((host, index) => host === target.allowed_hosts[index]) &&
+              JSON.stringify(current.metadata) === JSON.stringify(target.metadata);
+            if (!metadataMatches) return "changed" as const;
 
-          if (metadataChanged && nextMetadataObject !== undefined) {
-            const updated = await opts.deps.credentialStore.updateMetadata(
-              target.reference,
-              {
-                label: target.label,
-                allowed_hosts: target.allowed_hosts,
-                metadata: target.metadata,
-              },
-              {
-                label: nextMeta.label,
-                allowed_hosts: nextMeta.allowed_hosts,
-                metadata: nextMetadataObject,
-              },
-            );
-            if (updated === "conflict") {
-              opts.deps.credentialEditTokens.abortCommit(editTokenPayload.tokenId);
-              reply.code(409).send({ error: "credential_name_conflict" });
-              return;
+            if (
+              metadataChanged &&
+              nextMeta.label !== target.label &&
+              typeof target.metadata.service === "string"
+            ) {
+              const collision = await opts.deps.credentialStore.findActiveByServiceLabel(
+                auth.account_id,
+                target.metadata.service,
+                nextMeta.label,
+              );
+              if (collision !== null && collision.id !== target.id) {
+                return "conflict" as const;
+              }
             }
-            if (updated === "changed") {
-              opts.deps.credentialEditTokens.abortCommit(editTokenPayload.tokenId);
-              reply.code(409).send({ error: "credential_metadata_changed" });
-              return;
+
+            // Record Activity only after preconditions hold under the per-account
+            // lock, then apply staged metadata and secret updates before releasing
+            // the lock so credential changes and Activity commit together.
+            await opts.deps.vaultAuditStore.record(auditEvent);
+
+            try {
+              if (metadataChanged && nextMetadataObject !== undefined) {
+                const updated = await opts.deps.credentialStore.updateMetadata(
+                  target.reference,
+                  {
+                    label: target.label,
+                    allowed_hosts: target.allowed_hosts,
+                    metadata: target.metadata,
+                  },
+                  {
+                    label: nextMeta.label,
+                    allowed_hosts: nextMeta.allowed_hosts,
+                    metadata: nextMetadataObject,
+                  },
+                );
+                if (updated !== "updated") return updated;
+                metadataWritten = true;
+              }
+
+              if (secretUpdate !== undefined) {
+                await opts.deps.credentialStore.replaceSecret(target.reference, secretUpdate);
+                secretWritten = true;
+              }
+              return "updated" as const;
+            } catch (writeErr) {
+              if (metadataWritten && nextMetadataObject !== undefined) {
+                await opts.deps.credentialStore
+                  .updateMetadata(
+                    target.reference,
+                    {
+                      label: nextMeta.label,
+                      allowed_hosts: nextMeta.allowed_hosts,
+                      metadata: nextMetadataObject,
+                    },
+                    {
+                      label: target.label,
+                      allowed_hosts: target.allowed_hosts,
+                      metadata: target.metadata,
+                    },
+                  )
+                  .catch(() => undefined);
+                metadataWritten = false;
+              }
+              throw writeErr;
             }
-            metadataWritten = true;
+          });
+
+          if (committed === "conflict") {
+            opts.deps.credentialEditTokens.abortCommit(editTokenPayload.tokenId);
+            reply.code(409).send({ error: "credential_name_conflict" });
+            return;
           }
-
-          if (secretUpdate !== undefined) {
-            await opts.deps.credentialStore.replaceSecret(target.reference, secretUpdate);
-            secretWritten = true;
+          if (committed === "changed") {
+            opts.deps.credentialEditTokens.abortCommit(editTokenPayload.tokenId);
+            reply.code(409).send({ error: "credential_metadata_changed" });
+            return;
           }
         }
 
