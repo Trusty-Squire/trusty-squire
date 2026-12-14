@@ -5,7 +5,8 @@ import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent a
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { AppShell } from "../components/AppShell";
-import { CardDetails } from "../components/CardDetails";
+import { errorText } from "../lib/error-text";
+import { CardDetails, unlockCard, type RevealedCard } from "../components/CardDetails";
 import {
   BitwardenIcon,
   ChevronDownIcon,
@@ -704,7 +705,15 @@ interface RowMenuItem {
   danger?: boolean;
 }
 
-function OverflowMenu({ items, label }: { items: RowMenuItem[]; label: string }) {
+function OverflowMenu({
+  items,
+  label,
+  disabled,
+}: {
+  items: RowMenuItem[];
+  label: string;
+  disabled: boolean;
+}) {
   const [open, setOpen] = useState(false);
   const wrapRef = useRef<HTMLDivElement>(null);
 
@@ -732,6 +741,7 @@ function OverflowMenu({ items, label }: { items: RowMenuItem[]; label: string })
         type="button"
         className={`${styles.btn} ${styles.btnSm} ${styles.btnIcon}`}
         aria-label={label}
+        disabled={disabled}
         aria-haspopup="menu"
         aria-expanded={open}
         onClick={() => setOpen((v) => !v)}
@@ -776,10 +786,30 @@ function CardRow({
   const [editing, setEditing] = useState(false);
   const [labelDraft, setLabelDraft] = useState(card.label);
   const [confirmDelete, setConfirmDelete] = useState(false);
-  const [detailsOpen, setDetailsOpen] = useState(false);
+  const [revealed, setRevealed] = useState<RevealedCard | null>(null);
+  const [revealing, setRevealing] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<{ message: string; needsEnroll: boolean } | null>(null);
   const legacy = isLegacyCard(card);
+
+  async function revealOrHide() {
+    if (revealed) {
+      setRevealed(null);
+      return;
+    }
+    if (revealing || busy) return;
+    setEditing(false);
+    setConfirmDelete(false);
+    setRevealing(true);
+    setError(null);
+    try {
+      setRevealed(await unlockCard(card.id));
+    } catch (err) {
+      setError({ message: errorText(err, "Couldn't reveal this card."), needsEnroll: false });
+    } finally {
+      setRevealing(false);
+    }
+  }
 
   const cancelEdit = useCallback(() => {
     setEditing(false);
@@ -849,17 +879,17 @@ function CardRow({
 
   return (
     <div className={styles.rowStack}>
-      <div className={styles.rowTop}>
+      <div className={`${styles.rowTop} ${styles.cardRowTop}`}>
         <div className={styles.rowMain}>
-          <span className={`${styles.tag} ${styles.tagPay}`}>Payment</span>
           <div className={styles.rowCopy}>
             <div className={styles.rowTitle}>
               <button
                 type="button"
                 className={styles.rowTitleBtn}
-                aria-expanded={detailsOpen}
+                aria-expanded={revealed !== null}
+                disabled={revealing || (busy && !revealed)}
                 aria-label={`Details for ${card.label}`}
-                onClick={() => setDetailsOpen((v) => !v)}
+                onClick={revealOrHide}
               >
                 <span>{cardDisplayTitle}</span>
               </button>
@@ -870,20 +900,19 @@ function CardRow({
         </div>
         <div className={styles.rowEnd}>
           <OverflowMenu
+            disabled={revealing || busy}
             label={`Actions for ${card.label}`}
             items={[
               {
                 key: "details",
-                label: detailsOpen ? "Hide details" : "View details",
-                onClick: () => {
-                  setEditing(false);
-                  setDetailsOpen((v) => !v);
-                },
+                label: revealed ? "Hide details" : "Show details",
+                onClick: revealOrHide,
               },
               {
                 key: "rename",
                 label: "Rename card",
                 onClick: () => {
+                  setRevealed(null);
                   setLabelDraft(card.label);
                   setConfirmDelete(false);
                   setEditing(true);
@@ -894,6 +923,7 @@ function CardRow({
                 label: "Delete card",
                 onClick: () => {
                   setEditing(false);
+                  setRevealed(null);
                   setConfirmDelete(true);
                 },
                 danger: true,
@@ -903,9 +933,10 @@ function CardRow({
         </div>
       </div>
 
-      {!editing && detailsOpen && (
+      {revealing && <div className={styles.rowSub} role="status">Revealing…</div>}
+      {revealed && (
         <div className={styles.inlineBox}>
-          <CardDetails card={card} />
+          <CardDetails card={card} revealed={revealed} onHide={revealOrHide} />
         </div>
       )}
 

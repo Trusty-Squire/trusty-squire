@@ -1,8 +1,4 @@
 // @vitest-environment happy-dom
-// Card detail view — everything but the CVV. Clicking a wallet row opens
-// the inline particulars; `reveal` runs the passkey ceremony and decrypts
-// the sealed blob CLIENT-side. The load-bearing assertion: the decrypted
-// CVV never reaches the DOM, in any form.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { cleanup, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
@@ -98,20 +94,35 @@ async function openDetails() {
 }
 
 describe("card detail view", () => {
-  it("clicking the row opens the details: added date + masked PAN + reveal", async () => {
-    await openDetails();
-    expect(screen.getByText(/added /)).toBeTruthy();
-    expect(screen.getByText("•••• •••• •••• 4242")).toBeTruthy();
-    expect(screen.getByRole("button", { name: "reveal" })).toBeTruthy();
-    // Nothing sealed is fetched until the user asks.
-    expect(api.apiGet).not.toHaveBeenCalledWith("/v1/vault/e2e/card_a");
+  it("starts one unlock and disables both entry points until it finishes", async () => {
+    let finish!: (key: Uint8Array) => void;
+    passkey.evaluatePrf.mockReturnValueOnce(new Promise<Uint8Array>((resolve) => {
+      finish = resolve;
+    }));
+    const user = await openDetails();
+    const title = screen.getByRole("button", { name: "Details for Personal" });
+    const menu = screen.getByRole("button", { name: "Actions for Personal" });
+    expect(screen.getByText("Revealing…")).toBeTruthy();
+    expect(title.hasAttribute("disabled")).toBe(true);
+    expect(menu.hasAttribute("disabled")).toBe(true);
+    await user.click(title);
+    await user.click(menu);
+    expect(api.apiGet.mock.calls.filter(([path]) => path === "/v1/vault/e2e/card_a")).toHaveLength(1);
+    expect(passkey.evaluatePrf).toHaveBeenCalledTimes(1);
+    expect(title.getAttribute("aria-expanded")).toBe("false");
+    expect(document.querySelector(".card-details")).toBeNull();
+    finish(new Uint8Array(32));
+    await screen.findByText("Ada Lovelace");
+    expect(title.getAttribute("aria-expanded")).toBe("true");
   });
 
-  it("reveal runs the passkey ceremony and shows the particulars — but never the CVV", async () => {
-    const user = await openDetails();
-    await user.click(screen.getByRole("button", { name: "reveal" }));
-
-    await waitFor(() => expect(screen.getByText("4242 4242 4242 4242")).toBeTruthy());
+  it("reveals directly from the title and never displays the CVV", async () => {
+    const key = new Uint8Array(32).fill(7);
+    passkey.evaluatePrf.mockResolvedValueOnce(key);
+    await openDetails();
+    await screen.findByText("4242 4242 4242 4242");
+    expect(key).toEqual(new Uint8Array(32));
+    expect(screen.getByText(/added /)).toBeTruthy();
     expect(passkey.evaluatePrf).toHaveBeenCalledTimes(1);
     expect(e2e.decryptCard).toHaveBeenCalledTimes(1);
     expect(screen.getByText("Ada Lovelace")).toBeTruthy();
@@ -124,35 +135,51 @@ describe("card detail view", () => {
     expect(document.body.textContent?.toLowerCase()).not.toContain("cvv");
   });
 
-  it("hide collapses the revealed values back to the mask", async () => {
-    const user = await openDetails();
-    await user.click(screen.getByRole("button", { name: "reveal" }));
-    await waitFor(() => expect(screen.getByText("4242 4242 4242 4242")).toBeTruthy());
-
-    await user.click(screen.getByRole("button", { name: "hide" }));
-    expect(screen.queryByText("4242 4242 4242 4242")).toBeNull();
-    expect(screen.getByText("•••• •••• •••• 4242")).toBeTruthy();
+  it("shares reveal and collapse across the menu, title and Hide button", async () => {
+    render(<VaultPage />);
+    const user = userEvent.setup();
+    const menu = await screen.findByRole("button", { name: "Actions for Personal" });
+    const title = screen.getByRole("button", { name: "Details for Personal" });
+    await user.click(menu);
+    await user.click(screen.getByRole("menuitem", { name: "Show details" }));
+    await screen.findByText("Ada Lovelace");
+    await user.click(title);
+    expect(document.querySelector(".card-details")).toBeNull();
+    await user.click(title);
+    await user.click(menu);
+    await user.click(screen.getByRole("menuitem", { name: "Hide details" }));
+    expect(document.querySelector(".card-details")).toBeNull();
+    await user.click(title);
+    await user.click(await screen.findByRole("button", { name: "Hide" }));
+    expect(document.querySelector(".card-details")).toBeNull();
+    expect(passkey.evaluatePrf).toHaveBeenCalledTimes(3);
   });
 
   it("surfaces a friendly error when the passkey ceremony fails", async () => {
     passkey.evaluatePrf.mockRejectedValue(new Error("NotAllowedError"));
-    const user = await openDetails();
-    await user.click(screen.getByRole("button", { name: "reveal" }));
+    await openDetails();
     await waitFor(() =>
       expect(
         screen.getByText("This device can't use passkeys, or the request was cancelled."),
       ).toBeTruthy(),
     );
+    expect(document.querySelector(".card-details")).toBeNull();
+    expect(screen.getByRole("alert")).toBeTruthy();
+    expect(screen.getByLabelText("Details for Personal").hasAttribute("disabled")).toBe(false);
     expect(screen.queryByText("4242 4242 4242 4242")).toBeNull();
   });
 
   it("explains an empty WebCrypto decrypt failure without destroying the old card", async () => {
+    const key = new Uint8Array(32).fill(3);
+    passkey.evaluatePrf.mockResolvedValueOnce(key);
     e2e.decryptCard.mockRejectedValue(new DOMException("", "OperationError"));
-    const user = await openDetails();
-    await user.click(screen.getByRole("button", { name: "reveal" }));
+    await openDetails();
     await screen.findByText(
       "This card was saved with a different passkey. Open this link where you saved it, or add the card again here.",
     );
-    expect(document.querySelector(".form-err")?.textContent).not.toContain("remove the card");
+    expect(key).toEqual(new Uint8Array(32));
+    expect(document.querySelector(".card-details")).toBeNull();
+    expect(screen.queryByText("4242 4242 4242 4242")).toBeNull();
+    expect(screen.getByRole("alert").textContent).not.toContain("remove the card");
   });
 });

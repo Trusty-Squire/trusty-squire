@@ -152,6 +152,7 @@ describe("vault console v4 — Payment Cards, Credentials & Approvals", () => {
     mockLists([FULL_CARD], [SAMPLE_CRED]);
     const { container } = render(<VaultPage />);
     await waitFor(() => expect(screen.getByText("Payment Cards")).toBeTruthy());
+    expect(screen.queryByText("Payment")).toBeNull();
     expect(screen.queryByText(/Already keep logins/)).toBeNull();
     const text = container.textContent ?? "";
     expect(text.indexOf("Payment Cards")).toBeGreaterThanOrEqual(0);
