@@ -317,7 +317,8 @@
         outline: none;
       }
       #canvas:not(.has-frame) {
-        visibility: hidden;
+        opacity: 0;
+        pointer-events: none;
       }
       #canvas[hidden] {
         display: none;
@@ -1127,6 +1128,9 @@
       const mobile = matchMedia("(max-width: 640px)");
       const viewport = window.visualViewport;
       let human = false;
+      let viewerControlsViewport = false;
+      let measuredViewport = null;
+      let viewportId = 0;
       let historyState = {};
       function updateNavigation() {
         for (const button of navigation.querySelectorAll("button")) {
@@ -1169,6 +1173,7 @@
         scheduleViewport();
       }
       function scheduleViewport() {
+        if (!updateViewport()) return;
         clearTimeout(resizeTimer);
         resizeTimer = setTimeout(sendViewport, 150);
       }
@@ -1182,8 +1187,19 @@
           keyboardOpen,
         };
       }
+      function updateViewport() {
+        const next = measureViewport();
+        if (measuredViewport && Object.keys(next).every((key) => measuredViewport[key] === next[key]))
+          return false;
+        measuredViewport = next;
+        viewportId++;
+        if (viewerControlsViewport) clearFrame();
+        return true;
+      }
       function sendViewport() {
-        if (human) send({ type: "viewport", ...measureViewport() });
+        if (!human) return;
+        updateViewport();
+        send({ type: "viewport", ...measuredViewport, viewportId });
       }
       new ResizeObserver(scheduleViewport).observe(stage);
       viewport?.addEventListener("resize", resizeStage);
@@ -1194,14 +1210,16 @@
         for (let offset = 0; offset < value.length; offset += 500)
           send({ type: "text", text: value.slice(offset, offset + 500) });
       }
-      function paint(data) {
-        nextFrame = data;
+      function paint(frame) {
+        if (human && frame.viewportId !== viewportId) return;
+        nextFrame = frame;
         if (drawing) return;
         drawing = true;
         const epoch = frameEpoch;
         const image = new Image();
         image.onload = () => {
-          if (epoch !== frameEpoch) {
+          if (human) scheduleViewport();
+          if (epoch !== frameEpoch || (human && frame.viewportId !== viewportId)) {
             drawing = false;
             const queued = nextFrame;
             nextFrame = null;
@@ -1215,16 +1233,17 @@
           drawing = false;
           const queued = nextFrame;
           nextFrame = null;
-          if (queued && queued !== data) paint(queued);
+          if (queued && queued !== frame) paint(queued);
         };
         image.onerror = () => {
           drawing = false;
         };
-        image.src = "data:image/jpeg;base64," + data;
+        image.src = "data:image/jpeg;base64," + frame.data;
       }
       function clearFrame() {
         frameEpoch++;
         nextFrame = null;
+        canvas.classList.remove("has-frame");
         context.clearRect(0, 0, canvas.width, canvas.height);
       }
       function setWsState(nextState) {
@@ -1262,12 +1281,15 @@
         if (document.body.dataset.wsState !== "reconnecting") {
           setWsState("connecting");
         }
-        const initial = measureViewport();
+        updateViewport();
+        const initial = measuredViewport;
+        viewportId = 0;
         endpoint.search = new URLSearchParams({
           w: initial.width,
           h: initial.height,
           dpr: initial.deviceScaleFactor,
           m: initial.mobile ? 1 : 0,
+          kb: initial.keyboardOpen ? 1 : 0,
         });
         const ws = new WebSocket(endpoint);
         socket = ws;
@@ -1464,7 +1486,7 @@
               updateScreenInert();
             }
           }
-          if (message.type === "frame" && handoffPending.hidden) paint(message.data);
+          if (message.type === "frame" && handoffPending.hidden) paint(message);
           if (message.type === "blank") clearFrame();
           if (message.type === "navigation") {
             historyState = message;
@@ -1477,6 +1499,8 @@
           }
           if (message.type === "control") {
             human = message.state === "human" && handoffPending.hidden;
+            if (human && !viewerControlsViewport) clearFrame();
+            viewerControlsViewport = human;
             updateNavigation();
             clearTimeout(resizeTimer);
             sendViewport();
@@ -1488,6 +1512,7 @@
           }
           if (message.type === "handoff_pending") {
             human = false;
+            viewerControlsViewport = false;
             updateNavigation();
             clearFrame();
             canvas.hidden = true;
@@ -1505,6 +1530,8 @@
         };
         ws.onclose = (event) => {
           if (socket !== ws) return;
+          frameEpoch++;
+          nextFrame = null;
           if (event.code === 1000 || event.code === 4000) {
             permanentEnd = true;
             setWsState("ended");
@@ -1636,8 +1663,10 @@
       });
       document.getElementById("focus").onclick = () => keyboard.focus({ preventScroll: true });
       keyboard.addEventListener("focus", () => send({ type: "ensure_focused_visible" }));
-      document.getElementById("hide-keyboard").onclick = () =>
+      document.getElementById("hide-keyboard").onclick = () => {
+        keyboard.blur();
         canvas.focus({ preventScroll: true });
+      };
       handbackBtn.onclick = () => {
         send({ type: "handback" });
         state.textContent = "Returned control to agent";

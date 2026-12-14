@@ -65,15 +65,30 @@ describe.runIf(CHROME_BINARY !== null)(
 
     it("liveshare-mobile-settle: paints the phone viewport at full DPR and keeps channels off the canvas", async () => {
       const fixture = await startFixtureServer((req, res) => {
-        const channels = new URL(req.url!, "http://localhost").pathname === "/install/channels";
+        const path = new URL(req.url!, "http://localhost").pathname;
+        if (path === "/delayed.js") {
+          setTimeout(() => {
+            res.writeHead(200, { "Content-Type": "text/javascript" });
+            res.end("");
+          }, 450);
+          return;
+        }
+        const channels = path === "/install/channels";
+        const noViewport = path === "/no-viewport";
+        const popup = path === "/popup";
         res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
-        res.end(`<!doctype html><meta name="viewport" content="width=device-width, initial-scale=1">
+        res.end(`<!doctype html>
+            ${noViewport ? '<script defer src="/delayed.js"></script>' : '<meta name="viewport" content="width=device-width, initial-scale=1">'}
             <style>
               body { margin: 0; background: ${channels ? "#ff00ff" : "#ff0000"}; }
-              @media (max-width: 500px) { body.install { background: #00ff00; } }
+              @media (max-width: 500px) { body.install { background: ${popup ? "#ffff00" : noViewport ? "#00ffff" : "#00ff00"}; } }
               a { display: grid; place-items: center; width: 100vw; height: 100vh; }
             </style>
-            ${channels ? "<h1>Approvals &amp; Alerts</h1>" : '<body class="install"><a href="/install/channels">Finish</a>'}`);
+            ${channels
+              ? "<h1>Approvals &amp; Alerts</h1>"
+              : '<body class="install">' + (popup
+                ? '<a href="#" onclick="window.close(); return false">Close popup</a>'
+                : '<a href="/install/channels">Finish</a>')}`);
       });
       cleanups.push(fixture.close);
       const target = await SquirewrightDriver.launch({
@@ -154,6 +169,38 @@ describe.runIf(CHROME_BINARY !== null)(
       await vi.waitFor(async () => {
         const updated = (await paints()).find(({ color }) => color[0]! < 10 && color[2]! > 245);
         expect(updated).toMatchObject(resizedSize);
+      });
+      const beforeNavigation = (await paints()).length;
+      await target.navigate(`${fixture.origin}/no-viewport`, (await target.currentPage()).handle);
+      await vi.waitFor(async () => {
+        expect((await paints()).slice(beforeNavigation).some(({ color }) =>
+          color[0]! < 10 && color[1]! > 245 && color[2]! > 245,
+        )).toBe(true);
+      });
+      expect.soft((await paints()).slice(beforeNavigation).filter(({ color }) =>
+        color[0]! > 245 && color[1]! < 10 && color[2]! < 10,
+      )).toEqual([]);
+      const opener = (await target.currentPage()).handle;
+      const beforePopup = (await paints()).length;
+      await target.evaluate(opener, `document.querySelector("a").addEventListener("click", (event) => {
+        event.preventDefault();
+        window.open("/popup", "approval-popup");
+      }, { once: true })`);
+      await canvas.click({ timeout: 4_000 });
+      await vi.waitFor(async () => {
+        expect(await phone.locator("#origin-bar").getAttribute("title")).toContain("/popup");
+        expect(await canvas.evaluate((el) => el.classList.contains("has-frame"))).toBe(true);
+      }, { timeout: 5_000 });
+      const popupPaints = (await paints()).slice(beforePopup);
+      expect(popupPaints.at(-1)).toMatchObject(resizedSize);
+      expect(popupPaints.at(-1)?.color[0]).toBeGreaterThan(245);
+      expect(popupPaints.at(-1)?.color[1]).toBeGreaterThan(245);
+      const beforePopupClose = (await paints()).length;
+      await canvas.click();
+      await vi.waitFor(async () => {
+        const returned = (await paints()).slice(beforePopupClose).find(({ color }) => color[0]! < 10 &&
+          color[1]! > 245 && color[2]! > 245);
+        expect(returned).toMatchObject(resizedSize);
       });
       await canvas.click();
       await vi.waitFor(
@@ -354,6 +401,16 @@ describe.runIf(CHROME_BINARY !== null)(
         `(() => {
           window.__viewerMarker = "no-reload";
           window.__mobileReconnectSnapshot = null;
+          window.__mismatchedPhonePaints = [];
+          const draw = CanvasRenderingContext2D.prototype.drawImage;
+          CanvasRenderingContext2D.prototype.drawImage = function (...args) {
+            Reflect.apply(draw, this, args);
+            const { id, width, height, clientWidth, clientHeight } = this.canvas;
+            if (id === "canvas" && (width !== clientWidth * devicePixelRatio ||
+                height !== clientHeight * devicePixelRatio)) {
+              window.__mismatchedPhonePaints.push([width, height, clientWidth, clientHeight]);
+            }
+          };
           document.getElementById("paste-toggle").click();
           const observer = new MutationObserver(() => {
             if (document.body.dataset.wsState === "reconnecting") {
@@ -396,6 +453,11 @@ describe.runIf(CHROME_BINARY !== null)(
       expect(firstSocket).not.toBeNull();
       // Force-drop the controlling socket with transient close code 1012 (network/mobile blip).
       firstSocket!.close(1012);
+      await viewerChrome.client.send(
+        "Emulation.setDeviceMetricsOverride",
+        { width: 410, height: 800, deviceScaleFactor: 2, mobile: true },
+        { sessionId: viewerSid },
+      );
 
       // Wait until the viewer opens a BRAND-NEW WebSocket automatically without reloading.
       await vi.waitFor(
@@ -571,6 +633,7 @@ describe.runIf(CHROME_BINARY !== null)(
 
       // The top document sees the iframe as active. Only the child can center its field.
       await vi.waitFor(async () => expect(await target("innerHeight")).toBe(750), { timeout: 5000 });
+      expect(await view("window.__mismatchedPhonePaints")).toEqual([]);
       await target(`(() => {
           document.querySelector("#otp").remove();
           const frame = document.createElement("iframe");
@@ -583,15 +646,16 @@ describe.runIf(CHROME_BINARY !== null)(
       await resizePhone(420);
       await vi.waitFor(
         async () => {
-          expect(
-            await target(`(() => {
+          const focus = await target(`(() => {
             const frame = document.activeElement;
-            const field = frame.contentDocument.activeElement.getBoundingClientRect();
-            const y = frame.getBoundingClientRect().top + field.top;
-            return innerHeight === 336 && field.top >= 0 && field.bottom <= frame.clientHeight &&
-              y >= 96 && y + field.height <= innerHeight;
-          })()`),
-          ).toBe(true);
+            const field = frame.contentDocument?.activeElement.getBoundingClientRect();
+            const y = field && frame.getBoundingClientRect().top + field.top;
+            return { height: innerHeight, visible: !!field && field.top >= 0 &&
+              field.bottom <= frame.clientHeight && y >= 96 && y + field.height <= innerHeight };
+          })()`);
+          expect(focus, JSON.stringify(await view(`({
+            keyboardOpen, human, measuredViewport, viewportId, focused: document.activeElement.id
+          })`))).toEqual({ height: 336, visible: true });
         },
         { timeout: 3000 },
       );

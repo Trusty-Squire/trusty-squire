@@ -9,7 +9,7 @@
 // closes the bot window and hands off to Screen 2 (/install/channels) in the
 // user's real browser or phone.
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useState, useSyncExternalStore } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { ApiError, apiGet, apiPost } from "../lib/api";
@@ -27,6 +27,7 @@ type Provider = "google" | "github";
 type InstallPairingStatus = "pending" | "claimed" | "delivered" | "expired";
 
 const TOS_VERSION = "2026-12";
+const subscribeToHydration = () => () => {};
 
 interface InstallStatus {
   status: InstallPairingStatus;
@@ -48,6 +49,7 @@ function isInstallConfirmed(status: InstallStatus["status"]): boolean {
 
 export default function InstallPage() {
   const router = useRouter();
+  const canReadUrl = useSyncExternalStore(subscribeToHydration, () => true, () => false);
   const token = useQueryParam("token");
   const [page, setPage] = useState<PageState>("loading");
   const [agent, setAgent] = useState<string | null>(null);
@@ -61,6 +63,16 @@ export default function InstallPage() {
   const returnedFromAuth = useQueryParam("claim") === "1";
   const returnedFromGithub = useQueryParam("gh") === "1";
   const [githubSessionFresh, setGithubSessionFresh] = useState(false);
+  const [claimRejectedToken, setClaimRejectedToken] = useState<string | null>(null);
+  const hasGoogle = identities.includes("google");
+  const githubLinked = identities.includes("github");
+  const confirmingClaim =
+    token !== null &&
+    token !== claimRejectedToken &&
+    page === "wizard" &&
+    returnedFromAuth &&
+    hasGoogle &&
+    !installClaimed;
 
   useEffect(() => {
     if (token === null) return;
@@ -100,15 +112,7 @@ export default function InstallPage() {
   }, [token]);
 
   useEffect(() => {
-    if (
-      !returnedFromAuth ||
-      token === null ||
-      page !== "wizard" ||
-      installClaimed ||
-      !identities.includes("google")
-    ) {
-      return;
-    }
+    if (!confirmingClaim || token === null) return;
     let cancelled = false;
     void (async () => {
       const claimUrl = `/v1/mcp/install/${encodeURIComponent(token)}/claim`;
@@ -139,6 +143,7 @@ export default function InstallPage() {
         } catch (err) {
           if (cancelled) return;
           if (err instanceof ApiError && err.status === 401) {
+            setClaimRejectedToken(token);
             return;
           }
           if (
@@ -159,13 +164,13 @@ export default function InstallPage() {
           if (err instanceof ApiError && err.status === 409) {
             const state = await apiGet<InstallStatus>(
               `/v1/mcp/install/${encodeURIComponent(token)}/state`,
-            );
+            ).catch(() => null);
             if (cancelled) return;
-            if (state.status === "expired") {
+            if (state?.status === "expired") {
               setPage("expired");
               return;
             }
-            if (isInstallConfirmed(state.status)) {
+            if (state && isInstallConfirmed(state.status)) {
               setInstallClaimed(true);
               router.replace(`/install?token=${encodeURIComponent(token)}`);
               return;
@@ -180,19 +185,10 @@ export default function InstallPage() {
     return () => {
       cancelled = true;
     };
-  }, [
-    returnedFromAuth,
-    token,
-    page,
-    installClaimed,
-    identities,
-    agent,
-    router,
-  ]);
+  }, [confirmingClaim, token, agent, router]);
 
   useEffect(() => {
-    if (page !== "wizard") return;
-    if (identities.includes("github")) return;
+    if (page !== "wizard" || confirmingClaim || githubLinked) return;
     let cancelled = false;
     const tick = async () => {
       try {
@@ -210,7 +206,7 @@ export default function InstallPage() {
       cancelled = true;
       window.clearInterval(id);
     };
-  }, [page, identities]);
+  }, [page, confirmingClaim, githubLinked]);
 
   const startGoogle = useCallback(() => {
     if (token === null) return;
@@ -252,7 +248,7 @@ export default function InstallPage() {
     setFinishing(false);
   }, [router, token, finishing]);
 
-  if (token === null) {
+  if (canReadUrl && token === null) {
     return (
       <Shell>
         <h1 className={styles.installTitle}>Invalid install link</h1>
@@ -265,11 +261,12 @@ export default function InstallPage() {
     );
   }
 
-  if (page === "loading") {
+  if (page === "loading" || confirmingClaim) {
     return (
       <Shell>
-        <p className={styles.installLoading}>
-          <span className={styles.spinner} aria-hidden="true" /> Loading setup&hellip;
+        <p className={styles.installLoading} role="status">
+          <span className={styles.spinner} aria-hidden="true" />{" "}
+          {confirmingClaim ? "Confirming setup…" : "Loading setup…"}
         </p>
       </Shell>
     );
@@ -297,8 +294,7 @@ export default function InstallPage() {
     );
   }
 
-  const step1Done = installClaimed && identities.includes("google");
-  const githubLinked = identities.includes("github");
+  const step1Done = installClaimed && hasGoogle;
   const step2Done = githubSessionFresh;
 
   return (

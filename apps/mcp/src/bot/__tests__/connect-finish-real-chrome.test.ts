@@ -561,6 +561,11 @@ describe.runIf(process.platform === "linux" && resolveSquirewrightChromeBinary()
         let failedPosts = 0;
         let finishSuffix = "";
         let handoffSuffix = "";
+        let claimRequestPending = false;
+        let releaseClaim!: () => void;
+        const claimGate = new Promise<void>((resolve) => {
+          releaseClaim = resolve;
+        });
         let handoffAttempts = 0;
         let stalledFirstHandoffAborted = false;
         let outerExchangeSuccess = 0;
@@ -603,14 +608,20 @@ describe.runIf(process.platform === "linux" && resolveSquirewrightChromeBinary()
               headers[k] = Array.isArray(v) ? v.join(", ") : v;
             }
             const body = chunks.length > 0 ? Buffer.concat(chunks) : undefined;
-            void fetch(`${apiOrigin}${urlPath}`, {
-              method: req.method ?? "GET",
-              headers,
-              ...(body !== undefined && req.method !== "GET" && req.method !== "HEAD"
-                ? { body }
-                : {}),
-              redirect: "manual",
-            })
+            const waitForClaim =
+              req.method === "POST" && /^\/v1\/mcp\/install\/[^/]+\/claim$/.test(urlPath);
+            if (waitForClaim) claimRequestPending = true;
+            void (waitForClaim ? claimGate : Promise.resolve())
+              .then(() =>
+                fetch(`${apiOrigin}${urlPath}`, {
+                  method: req.method ?? "GET",
+                  headers,
+                  ...(body !== undefined && req.method !== "GET" && req.method !== "HEAD"
+                    ? { body }
+                    : {}),
+                  redirect: "manual",
+                }),
+              )
               .then(async (upstream) => {
                 const respHeaders: Record<string, string | string[]> = {};
                 upstream.headers.forEach((value, key) => {
@@ -802,6 +813,11 @@ describe.runIf(process.platform === "linux" && resolveSquirewrightChromeBinary()
         if (!code) throw new Error(`missing setup code in ${confirmUrl}`);
         finishSuffix = `/v1/mcp/install/${encodeURIComponent(code)}/finish`;
         handoffSuffix = `/v1/mcp/install/${encodeURIComponent(code)}/handoff`;
+        const returnPage = await fetch(`${nextOrigin}/install?token=${encodeURIComponent(code)}&claim=1`);
+        expect(returnPage.ok).toBe(true);
+        const returnMarkup = await returnPage.text();
+        expect(returnMarkup).toContain("Loading setup");
+        expect(returnMarkup).not.toContain("Invalid install link");
 
         const browserLocation = terminalReport?.browser_location as { kind: string; url?: string };
         expect(browserLocation.url).toMatch(
@@ -931,6 +947,19 @@ describe.runIf(process.platform === "linux" && resolveSquirewrightChromeBinary()
         await phone.goto(outerShareUrl);
         await waitFor(() => outerWsConnected, 20_000);
         await phone.locator("#canvas.has-frame").waitFor({ state: "visible" });
+
+        try {
+          const claimScreen = () => latestDomState?.bodyText ?? "";
+          await waitFor(() =>
+            claimRequestPending && /Confirming setup|Agree & Continue with Google/.test(claimScreen()),
+          );
+          expect(claimScreen()).toContain("Confirming setup");
+          expect(claimScreen()).not.toContain("Agree & Continue with Google");
+          const claimProof = process.env.TRUSTY_SQUIRE_CLAIM_PROOF_PATH;
+          if (claimProof) await phone.screenshot({ path: claimProof });
+        } finally {
+          releaseClaim();
+        }
 
         // Wait for the real wizard in Chrome to claim the install and the production
         // daemon to persist the claimed session, while keeping the ceremony open until Finish.

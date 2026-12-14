@@ -148,6 +148,17 @@ async function openViewer(shareUrl: string, viewportQuery = "") {
   streamUrl.protocol = "ws:";
   streamUrl.search = viewportQuery;
   const origin = new URL(shareUrl).origin;
+  return {
+    res,
+    html,
+    cookieHeader,
+    streamUrl,
+    origin,
+    ...(await connectViewer(streamUrl, cookieHeader, origin)),
+  };
+}
+
+async function connectViewer(streamUrl: URL, cookieHeader: string, origin: string) {
   const ws = new WebSocket(streamUrl.toString(), {
     headers: { cookie: cookieHeader, origin },
   });
@@ -183,7 +194,7 @@ async function openViewer(shareUrl: string, viewportQuery = "") {
       waiters.add(check);
     });
   };
-  return { res, html, cookieHeader, streamUrl, origin, ws, messages, waitFor };
+  return { ws, messages, waitFor };
 }
 
 describe("Model B Phase 1 — Live share security, popup adoption, cookie journal & coalescing", () => {
@@ -193,6 +204,62 @@ describe("Model B Phase 1 — Live share security, popup adoption, cookie journa
     while (cleanups.length > 0) {
       await cleanups.pop()?.();
     }
+  });
+
+  it("holds cached frames when reconnecting with a changed phone viewport and an open keyboard", async () => {
+    let unblockResize!: () => void;
+    const resizeGate = new Promise<void>((resolve) => {
+      unblockResize = resolve;
+    });
+    let holdResize = false;
+    const fake = createFakeDriver(async () => {
+      if (holdResize) await resizeGate;
+    });
+    const handle = {
+      contextId: asOpaqueContextId("ctx"),
+      pageId: asOpaquePageId("page"),
+      docGen: asDocumentGeneration(1),
+    };
+    const probeFocus = vi.fn(async () => "centered");
+    Object.assign(fake.driver, {
+      listPages: async () => [{ handle }],
+      listFrames: async () => [{ frameId: "main", isMainFrame: true }],
+      probeFrameIsolatedWorld: probeFocus,
+    });
+    const gateway = new ShareGateway({ env: { TRUSTY_SQUIRE_SHARE_LOCAL_ONLY: "1" } });
+    cleanups.push(() => gateway.close());
+    const provider = createSquirewrightLiveShareProvider(fake.driver, { gateway });
+    cleanups.push(async () => { await provider.stopShare(); });
+    const share = await provider.startShare({ mode: "takeover", handle });
+    const first = await openViewer(share.url, "w=390&h=750&dpr=1&m=1&kb=0");
+    cleanups.push(() => first.ws.close());
+    await first.waitFor((message) => message.type === "frame");
+    fake.emitScreencastFrame("cdp-main", "PREVIOUS_VIEWPORT");
+    await first.waitFor((message) => message.data === "PREVIOUS_VIEWPORT");
+    await new Promise<void>((resolve) => {
+      first.ws.once("close", resolve);
+      first.ws.close();
+    });
+
+    holdResize = true;
+    const streamUrl = new URL(first.streamUrl);
+    streamUrl.search = "w=390&h=336&dpr=1&m=1&kb=1";
+    const returning = await connectViewer(streamUrl, first.cookieHeader, first.origin);
+    cleanups.push(() => returning.ws.close());
+    try {
+      await vi.waitFor(() => expect(fake.sentCdp).toContainEqual(expect.objectContaining({
+        method: "Emulation.setDeviceMetricsOverride",
+        params: expect.objectContaining({ width: 390, height: 336 }),
+      })));
+      expect(returning.messages.filter((message) => message.type === "frame")).toEqual([]);
+    } finally {
+      unblockResize();
+    }
+    expect(await returning.waitFor((message) => message.type === "frame")).toMatchObject({
+      data: Buffer.from("fake-jpeg-bytes").toString("base64"),
+      viewportId: 0,
+    });
+    expect(probeFocus).toHaveBeenCalledWith(handle, "main", expect.stringContaining("scrollIntoView"));
   });
 
   it("enforces single-use URL cookie swap, Origin check, single controller, and share.html paste/handback/handoff", async () => {
@@ -557,6 +624,13 @@ describe("Model B Phase 1 — Live share security, popup adoption, cookie journa
       sessionId: "cdp-popup",
       params: { width: 390, height: 750, mobile: true },
     });
+    await vi.waitFor(
+      () => expect(fake.sentCdp).toContainEqual(expect.objectContaining({
+        method: "Page.captureScreenshot",
+        sessionId: "cdp-popup",
+      })),
+      { timeout: 250 },
+    );
 
     fake.emitLifecycle({
       kind: "closed",
