@@ -1616,14 +1616,14 @@ describe("vault console v4 — Payment Cards, Credentials & Approvals", () => {
     ).toEqual(["Show", "Copy", "Edit", "Delete"]);
     await user.keyboard("{Escape}");
 
-    // Expanding the single login row exposes Add 2FA and opens ManageTotpModal.
+    // Expanding the single login row shows no extra Add 2FA / Manage 2FA buttons.
     await user.click(screen.getByRole("button", { name: /^lulu\.com/i }));
-    await user.click(screen.getByRole("button", { name: "Add 2FA" }));
-    expect(screen.getByRole("dialog", { name: "Add 2FA · lulu.com" })).toBeTruthy();
-    await user.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(screen.queryByRole("button", { name: /Add 2FA|Manage 2FA/i })).toBeNull();
 
-    // 2. Grouped login rows (both without 2FA and with 2FA enabled) keep strictly 4 verbs in their menus.
+    // 2. Grouped login rows (both without 2FA and with 2FA enabled) keep strictly 4 verbs in their menus
+    //    and no extra 2FA buttons on the sub-rows.
     await user.click(screen.getByRole("button", { name: /^github\.com.*2 keys/i }));
+    expect(screen.queryByRole("button", { name: /Add 2FA|Manage 2FA/i })).toBeNull();
 
     await user.click(screen.getByRole("button", { name: "Actions for github.com (personal)" }));
     expect(
@@ -1639,10 +1639,46 @@ describe("vault console v4 — Payment Cards, Credentials & Approvals", () => {
         .getAllByRole("menuitem")
         .map((el) => el.textContent?.trim()),
     ).toEqual(["Show", "Copy", "Edit", "Delete"]);
-    await user.keyboard("{Escape}");
 
-    // Manage 2FA remains directly accessible on the 2FA-enabled grouped login row.
-    await user.click(screen.getByRole("button", { name: "Manage 2FA" }));
-    expect(screen.getByRole("dialog", { name: "Manage 2FA · github.com" })).toBeTruthy();
+    // 3. Clicking Edit on the 2FA-enabled grouped login folds 2FA directly into EditCredentialModal.
+    const baseGet = api.apiGet.getMockImplementation();
+    api.apiGet.mockImplementation((path: string) => {
+      if (path === "/v1/vault/fetch-approvals/fa_gh_work/ceremony") {
+        return Promise.resolve({ payload: { purpose: "credential.reveal" }, payload_sha256: "abc" });
+      }
+      if (path === "/v1/vault/fetch-approvals/fa_gh_work") {
+        return Promise.resolve({
+          status: "consumed",
+          fields: {
+            username: "work@example.com",
+            password: "pw-work",
+            totp_secret: "JBSWY3DPEHPK3PXP",
+          },
+          edit_token: "tok_gh_work",
+        });
+      }
+      return baseGet ? baseGet(path) : Promise.reject(new Error(`unexpected GET ${path}`));
+    });
+    api.apiPost.mockImplementation((path: string) => {
+      if (path === "/v1/vault/fetch-approvals") return Promise.resolve({ approval_id: "fa_gh_work" });
+      if (path === "/v1/vault/fetch-approvals/fa_gh_work/approve") {
+        return Promise.resolve({ status: "approved" });
+      }
+      return Promise.reject(new Error(`unexpected POST ${path}`));
+    });
+    await user.click(screen.getByRole("menuitem", { name: "Edit" }));
+    const dialog = await screen.findByRole("dialog", { name: "Edit github.com" });
+    const totpInput = within(dialog).getByLabelText("Authenticator key (2FA)") as HTMLInputElement;
+    expect(totpInput.value).toBe("JBSWY3DPEHPK3PXP");
+
+    // Typing totp_secret into the generic Fields list is flagged cleanly so keys never collide.
+    await user.type(within(dialog).getByLabelText("New field name"), "totp_secret");
+    await user.type(within(dialog).getByLabelText("totp_secret value"), "JBSWY3DPEHPK3PXP");
+    expect(within(dialog).getByRole("alert").textContent).toContain(
+      "Use the Authenticator key (2FA) field below",
+    );
+    expect((within(dialog).getByRole("button", { name: "Save" }) as HTMLButtonElement).disabled).toBe(
+      true,
+    );
   });
 });

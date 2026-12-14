@@ -840,11 +840,13 @@ export class CredentialVault implements VaultClient {
     return { field_names: fieldNames };
   }
 
-  // Web-only: add or overwrite one field (such as `totp_secret`) without
-  // requiring the caller to re-supply existing fields like `login`/`password`.
+  // Add or overwrite one field (such as `totp_secret`) without requiring the
+  // caller to re-supply existing fields like `login`/`password`.
   // Uses optimistic compare-and-swap so a concurrent password rotation is
   // preserved rather than overwritten, and commits optional metadata updates
-  // (such as initial `require_vouchflow_for_2fa`) in the same atomic write.
+  // in the same atomic write. When `createOnly` is true, refuses to overwrite
+  // an existing field (or any TOTP field alias when writing a TOTP field) by
+  // throwing `FieldExistsError`.
   async setField(
     reference: string,
     accountId: string,
@@ -854,6 +856,14 @@ export class CredentialVault implements VaultClient {
       | VaultAuditAttribution
       | {
           attribution?: VaultAuditAttribution;
+          createOnly?: boolean;
+          requester?: "user" | "agent";
+          /**
+           * Validated against the live `CredentialRecord` read on EVERY CAS attempt.
+           * When supplied, `record.metadata` is also included in the CAS precondition
+           * so a concurrent metadata mutation forces a conflict + re-validation.
+           */
+          assertRecord?: (record: CredentialRecord) => void;
           updateMetadata?: (
             currentMetadata: Record<string, unknown>,
             context: { hadTotpBefore: boolean; fieldNames: string[] },
@@ -868,14 +878,24 @@ export class CredentialVault implements VaultClient {
       optionsOrAttribution !== undefined && "purpose" in optionsOrAttribution
         ? { attribution: optionsOrAttribution }
         : (optionsOrAttribution ?? {});
+    const createOnly = opts.createOnly === true;
+    const requester = opts.requester ?? "user";
     const maxAttempts = 4;
     for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
       const record = await this.deps.store.findActive(reference);
       if (record === null || record.account_id !== accountId) {
         throw new CredentialNotFoundError(reference);
       }
-      const hadTotpBefore = record.field_names.some((f) => isTotpFieldName(f));
+      opts.assertRecord?.(record);
       const current = await this.decryptFields(record);
+      const hadTotpBefore =
+        record.field_names.some((f) => isTotpFieldName(f)) ||
+        Object.keys(current).some((f) => isTotpFieldName(f));
+      if (createOnly) {
+        if (isTotpFieldName(fieldName) ? hadTotpBefore : Object.prototype.hasOwnProperty.call(current, fieldName)) {
+          throw new FieldExistsError(fieldName);
+        }
+      }
       // When storing canonical `totp_secret`, clear any legacy TOTP aliases so
       // only one seed exists on the credential.
       const next: Record<string, string> = {};
@@ -898,7 +918,9 @@ export class CredentialVault implements VaultClient {
           reference,
           {
             ciphertext: record.ciphertext,
-            ...(nextMetadata !== undefined ? { metadata: record.metadata } : {}),
+            ...(nextMetadata !== undefined || opts.assertRecord !== undefined
+              ? { metadata: record.metadata }
+              : {}),
           },
           {
             ...env,
@@ -920,7 +942,7 @@ export class CredentialVault implements VaultClient {
         isTotpFieldName(fieldName) ? VAULT_AUDIT_TYPES.totpUpdated : VAULT_AUDIT_TYPES.rotated,
         {
           reference,
-          requester: "user",
+          requester,
           label: record.label,
           ...(opts.attribution !== undefined
             ? { attribution: opts.attribution, purpose: opts.attribution.purpose }

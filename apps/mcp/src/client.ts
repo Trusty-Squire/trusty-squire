@@ -333,6 +333,24 @@ export type VaultOtpResult =
       readonly receiptId: string;
     };
 
+export interface VaultEnrollTotpParams {
+  readonly sourceId?: string;
+  readonly service?: string;
+  readonly reference?: string;
+  readonly name?: string;
+  readonly secret: string;
+  readonly origin?: string;
+  readonly provider?: VaultProviderId;
+  readonly account?: string;
+}
+
+export interface VaultEnrollTotpResult {
+  readonly enrolled: true;
+  readonly reference: string;
+  readonly hasTotp: true;
+  readonly provider?: VaultProviderId;
+}
+
 export interface VaultLoginParams {
   readonly contextId: string;
   readonly pageId: string;
@@ -468,6 +486,10 @@ export interface SquireClientSession {
     params: VaultOtpParams,
     options?: ClientRpcCallOptions,
   ): Promise<ClientRpcReply<VaultOtpResult>>;
+  vaultEnrollTotp(
+    params: VaultEnrollTotpParams,
+    options?: ClientRpcCallOptions,
+  ): Promise<ClientRpcReply<VaultEnrollTotpResult>>;
   vaultVerifyEmail(
     params: VaultVerifyEmailParams,
     opts?: ClientRpcCallOptions,
@@ -1333,6 +1355,8 @@ export async function openSession(options: OpenClientSessionOptions): Promise<Sq
       rpc("vault.login", params as unknown as Record<string, unknown>, opts),
     vaultOtp: (params, opts) =>
       rpc("vault.otp", params as unknown as Record<string, unknown>, opts),
+    vaultEnrollTotp: (params, opts) =>
+      rpc("vault.enrollTotp", params as unknown as Record<string, unknown>, opts),
     vaultVerifyEmail: (params, opts) =>
       rpc("vault.verifyEmail", params as unknown as Record<string, unknown>, opts),
     vaultCaptureFromPage: (params, opts) =>

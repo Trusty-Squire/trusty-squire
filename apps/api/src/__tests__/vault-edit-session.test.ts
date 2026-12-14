@@ -1156,4 +1156,75 @@ describe("single-ceremony edit_token and unified PATCH /v1/vault/credentials/:id
     const revealed = await completeFetchApproval({ cookie }, cred.reference);
     expect(revealed.fields).toEqual({ " padded_key ": "secret-2", extra_key: "secret-3" });
   });
+
+  it("validates and normalizes totp_secret on unified Edit without consuming edit_token on 400, and supports removing 2FA", async () => {
+    const cred = await createCred(cookie, {
+      service: "github.com",
+      type: "username_password",
+      login_hosts: ["github.com"],
+      fields: { login: "alice@example.com", password: "pw-1" },
+    });
+
+    const opened = await completeFetchApproval({ cookie }, cred.reference);
+
+    // Invalid HOTP key is rejected with 400 and leaves edit_token usable.
+    const badPatch = await server.inject({
+      method: "PATCH",
+      url: `/v1/vault/credentials/${cred.id}`,
+      headers: { cookie, "content-type": "application/json" },
+      payload: {
+        edit_token: opened.editToken,
+        fields: {
+          login: "alice@example.com",
+          password: "pw-1",
+          totp_secret: "otpauth://hotp/GitHub?secret=JBSWY3DPEHPK3PXP&counter=1",
+        },
+      },
+    });
+    expect(badPatch.statusCode).toBe(400);
+    expect(badPatch.json().error).toBe("unsupported_otp_type");
+
+    // Retrying with a valid spaced/lowercase Base32 key succeeds with the same edit_token and normalizes it.
+    const goodPatch = await server.inject({
+      method: "PATCH",
+      url: `/v1/vault/credentials/${cred.id}`,
+      headers: { cookie, "content-type": "application/json" },
+      payload: {
+        edit_token: opened.editToken,
+        fields: {
+          login: "alice@example.com",
+          password: "pw-2",
+          totp_secret: "jbsw y3dp ehpk 3pxp",
+        },
+        login_hosts: ["github.com", "auth.github.com"],
+      },
+    });
+    expect(goodPatch.statusCode).toBe(200);
+    expect(goodPatch.json().has_totp).toBe(true);
+    expect(goodPatch.json().field_names).toEqual(["login", "password", "totp_secret"]);
+
+    const revealed = await completeFetchApproval({ cookie }, cred.reference);
+    expect(revealed.fields).toEqual({
+      login: "alice@example.com",
+      password: "pw-2",
+      totp_secret: "JBSWY3DPEHPK3PXP",
+    });
+
+    // Removing totp_secret in a follow-up Edit clears 2FA atomically.
+    const removePatch = await server.inject({
+      method: "PATCH",
+      url: `/v1/vault/credentials/${cred.id}`,
+      headers: { cookie, "content-type": "application/json" },
+      payload: {
+        edit_token: revealed.editToken,
+        fields: {
+          login: "alice@example.com",
+          password: "pw-2",
+        },
+      },
+    });
+    expect(removePatch.statusCode).toBe(200);
+    expect(removePatch.json().has_totp).toBe(false);
+    expect(removePatch.json().field_names).toEqual(["login", "password"]);
+  });
 });

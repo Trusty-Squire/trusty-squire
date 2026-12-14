@@ -1,22 +1,20 @@
 // Server-derived TOTP release for browser automation (`vault.otp`).
 //
 //   POST /v1/vault/browser-otp                → agent: compute & seal ephemeral TOTP code
-//   GET  /v1/vault/otp-approvals/:id          → web+agent: poll approval status
-//   GET  /v1/vault/otp-approvals/:id/ceremony → sessionless: payload to sign on phone
-//   POST /v1/vault/otp-approvals/:id/approve  → sessionless: passkey mandate lands here
-//   POST /v1/vault/otp-approvals/:id/deny     → sessionless: human refuses
+//   GET  /v1/vault/otp-approvals/:id          → web+agent: poll legacy approval status
+//   GET  /v1/vault/otp-approvals/:id/ceremony → sessionless: legacy ceremony payload
+//   POST /v1/vault/otp-approvals/:id/approve  → sessionless: legacy passkey approval
+//   POST /v1/vault/otp-approvals/:id/deny     → sessionless: legacy denial
 //
 // Security boundary:
 //   * Long-lived TOTP seeds NEVER leave the API vault. Only a single ephemeral
 //     code for the current RFC 6238 window is RSA-OAEP encrypted to the broker's
 //     ephemeral public key.
 //   * `login_hosts` is enforced on every request.
-//   * When `require_vouchflow_for_2fa` is true (default ON for logins with TOTP),
-//     release requires a single-use Vouchflow passkey approval under the isolated
-//     `vault_totp_release` context, bound to (account, credential, target_host).
-//     The live code is computed at resume time after approval so the code is fresh.
+//   * Website login 2FA is always zero-touch (never gated behind Vouchflow),
+//     aligned with VISION.md ("use/add automated; spend/read/edit/delete gated").
 
-import { createHash, randomBytes } from "node:crypto";
+import { createHash } from "node:crypto";
 import type { FastifyPluginAsync, FastifyReply, FastifyRequest } from "fastify";
 import { z } from "zod";
 import {
@@ -32,15 +30,11 @@ import type { ApiDeps } from "../services/deps.js";
 import { resolveCredentialForAccount } from "../services/credential-resolution.js";
 import type { TotpReleaseApprovalRecord } from "../services/totp-release-approval-store.js";
 import {
-  approvalPageUrl,
   resolveApprovalMandateSigner,
   sendResolutionFailure,
   verifyApprovalMandate,
 } from "../services/approval-ceremony.js";
 import { credentialName, requesterName } from "../services/approval-display.js";
-import { telegramApprovalPrompt } from "../services/telegram.js";
-import { notifyAccountUser } from "../services/user-notify.js";
-import { authenticatedRequester } from "../services/requesting-agent.js";
 import {
   TOTP_RELEASE_VOUCH_CONTEXT,
   createVouchMandateVerifier,
@@ -56,7 +50,6 @@ import {
   normaliseHost,
 } from "./vault-access.js";
 
-const APPROVAL_TTL_MS = 5 * 60 * 1000;
 const REASON_MAX_CHARS = 200;
 
 const browserOtpBody = z
@@ -72,15 +65,6 @@ const browserOtpBody = z
   .strict();
 
 const approveBody = z.object({ jws: z.string().min(1).max(8192) }).strict();
-
-function approvalUrl(id: string): string {
-  return approvalPageUrl("otp", id);
-}
-
-function statedReason(value: string | undefined): string | null {
-  const trimmed = value?.trim() ?? "";
-  return trimmed.length === 0 ? null : trimmed;
-}
 
 function accountBinding(accountId: string): string {
   return createHash("sha256")
@@ -117,14 +101,6 @@ function extractTotpSeed(fields: Record<string, string>): string | null {
     }
   }
   return null;
-}
-
-function requireVouchflowFor2fa(credential: CredentialRecord): boolean {
-  if (typeof credential.metadata.require_vouchflow_for_2fa === "boolean") {
-    return credential.metadata.require_vouchflow_for_2fa;
-  }
-  // Safe ON by default whenever a login credential holds a TOTP secret.
-  return true;
 }
 
 async function settleExpiredIfNeeded(
@@ -415,241 +391,16 @@ export const registerBrowserOtpRoutes: FastifyPluginAsync<{
     const selected = await resolveLoginForOtp(auth.account_id, data, currentHost, reply);
     if (selected === "replied") return;
 
-    const gated = requireVouchflowFor2fa(selected);
-    if (!gated) {
-      await computeAndSealTotp(
-        selected,
-        auth.account_id,
-        currentHost,
-        data.encrypted_response_public_key,
-        "auto",
-        reply,
-      );
-      return;
-    }
-
-    const now = opts.deps.now?.() ?? new Date();
-    const agent = authenticatedRequester(auth);
-    const service = typeof selected.metadata.service === "string" ? selected.metadata.service : null;
-
-    // Resume an existing Vouchflow 2FA approval.
-    if (data.approval_id !== undefined) {
-      const record = await opts.deps.totpReleaseApprovalStore.getByIdForAccount(
-        data.approval_id,
-        auth.account_id,
-      );
-      if (record === null) {
-        reply.code(404).send({ error: "approval_not_found" });
-        return;
-      }
-      if (
-        record.credentialReference !== selected.reference ||
-        record.targetHost !== currentHost ||
-        record.agent !== agent
-      ) {
-        reply.code(403).send({ error: "approval_binding_mismatch" });
-        return;
-      }
-      if (record.status === "pending") {
-        if (await settleExpiredIfNeeded(opts.deps, record, now)) {
-          reply.code(200).send({
-            status: "expired",
-            reference: selected.reference,
-            approval_id: record.id,
-          });
-          return;
-        }
-        reply.code(202).send({
-          status: "approval_pending",
-          reference: selected.reference,
-          approval_id: record.id,
-          approval_url: approvalUrl(record.id),
-          expires_at: record.expiresAt.toISOString(),
-        });
-        return;
-      }
-      if (record.status === "denied") {
-        reply.code(200).send({
-          status: "denied",
-          reference: selected.reference,
-          approval_id: record.id,
-        });
-        return;
-      }
-      if (record.status === "failed") {
-        reply.code(200).send({
-          status: record.failureCode === "expired" ? "expired" : "failed",
-          reference: selected.reference,
-          approval_id: record.id,
-          ...(record.failureCode !== null ? { failure_code: record.failureCode } : {}),
-        });
-        return;
-      }
-      if (record.status === "claiming") {
-        if (await settleExpiredIfNeeded(opts.deps, record, now)) {
-          reply.code(200).send({
-            status: "expired",
-            reference: selected.reference,
-            approval_id: record.id,
-          });
-          return;
-        }
-        reply.code(409).send({
-          error: "approval_already_consumed",
-          status: record.status,
-          approval_id: record.id,
-        });
-        return;
-      }
-      if (record.status === "consumed") {
-        reply.code(409).send({
-          error: "approval_already_consumed",
-          status: record.status,
-          approval_id: record.id,
-        });
-        return;
-      }
-
-      // Single-use atomic reservation (approved → claiming), then derive a fresh code NOW.
-      // completeDelivery() transitions claiming → consumed only after sealing and audit succeed.
-      const claim = await opts.deps.totpReleaseApprovalStore.claim(record.id, auth.account_id);
-      if (claim.kind === "not_found") {
-        reply.code(404).send({ error: "approval_not_found" });
-        return;
-      }
-      if (claim.kind === "already_consumed") {
-        reply.code(409).send({
-          error: "approval_already_consumed",
-          status: claim.record.status,
-          approval_id: record.id,
-        });
-        return;
-      }
-      if (claim.kind === "expired") {
-        await settleExpiredIfNeeded(opts.deps, claim.record, now);
-        reply.code(200).send({
-          status: "expired",
-          reference: selected.reference,
-          approval_id: record.id,
-        });
-        return;
-      }
-      if (claim.kind !== "claimed") {
-        if (claim.record.status === "denied") {
-          reply.code(200).send({
-            status: "denied",
-            reference: selected.reference,
-            approval_id: record.id,
-          });
-          return;
-        }
-        if (claim.record.status === "failed") {
-          reply.code(200).send({
-            status: claim.record.failureCode === "expired" ? "expired" : "failed",
-            reference: selected.reference,
-            approval_id: record.id,
-            ...(claim.record.failureCode !== null
-              ? { failure_code: claim.record.failureCode }
-              : {}),
-          });
-          return;
-        }
-        reply.code(202).send({
-          status: "approval_pending",
-          reference: selected.reference,
-          approval_id: record.id,
-          approval_url: approvalUrl(record.id),
-          expires_at: record.expiresAt.toISOString(),
-        });
-        return;
-      }
-
-      await computeAndSealTotp(
-        selected,
-        auth.account_id,
-        currentHost,
-        data.encrypted_response_public_key,
-        "vouchflow",
-        reply,
-        claim.record,
-      );
-      return;
-    }
-
-    // Start (or reuse) a pending Vouchflow 2FA approval.
-    const reason = statedReason(data.reason);
-    const intentHash = hashVouchPayload({
-      account_id: auth.account_id,
-      agent,
-      credential_reference: selected.reference,
-      target_host: currentHost,
-    }).toString("base64url");
-
-    const reusable = await opts.deps.totpReleaseApprovalStore.findReusablePending(
+    // Website login 2FA is always zero-touch (even for legacy credentials that
+    // stored `require_vouchflow_for_2fa: true`): derive & seal immediately.
+    await computeAndSealTotp(
+      selected,
       auth.account_id,
-      intentHash,
-      now,
+      currentHost,
+      data.encrypted_response_public_key,
+      "auto",
+      reply,
     );
-    if (reusable !== null) {
-      const refreshed =
-        reason === null
-          ? reusable
-          : ((await opts.deps.totpReleaseApprovalStore.restateReason(reusable.id, reason)) ??
-            reusable);
-      reply.code(202).send({
-        status: "approval_pending",
-        reference: selected.reference,
-        approval_id: refreshed.id,
-        approval_url: approvalUrl(refreshed.id),
-        expires_at: refreshed.expiresAt.toISOString(),
-      });
-      return;
-    }
-
-    const expiresAt = new Date(now.getTime() + APPROVAL_TTL_MS);
-    const approvalId = await opts.deps.totpReleaseApprovalStore.create(auth.account_id, {
-      credentialReference: selected.reference,
-      credentialService: service,
-      credentialLabel: selected.label,
-      targetHost: currentHost,
-      nonce: randomBytes(16).toString("hex"),
-      agent,
-      reason,
-      intentHash,
-      expiresAt,
-    });
-    const url = approvalUrl(approvalId);
-    const targetName = credentialName(service, selected.label);
-    const prompt = telegramApprovalPrompt(
-      `Approve 2FA code for ${targetName}`,
-      requesterName(agent, "agent"),
-      url,
-      { context: currentHost, ...(reason !== null ? { reason } : {}) },
-    );
-    const account = await opts.deps.accountStore.findAccountById(auth.account_id);
-    if (account !== null) {
-      await notifyAccountUser(
-        {
-          account,
-          telegramText: prompt,
-          emailSubject: `Trusty Squire: approve 2FA code for ${targetName}`,
-          emailText: `${prompt}\n`,
-        },
-        {
-          ...(opts.deps.emailForwarder !== undefined
-            ? { emailForwarder: opts.deps.emailForwarder }
-            : {}),
-        },
-      );
-    }
-
-    reply.code(202).send({
-      status: "approval_pending",
-      reference: selected.reference,
-      approval_id: approvalId,
-      approval_url: url,
-      expires_at: expiresAt.toISOString(),
-    });
   });
 
   // ── Poll approval status (agent or web) ─────────────────────────

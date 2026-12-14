@@ -511,6 +511,87 @@ export function createSquireVaultProvider(
       options.ceremonyGate?.registerSecretMarker(code);
       return { status: "available" as const, code };
     },
+    enrollTotp: async (params) => {
+      assertExplicitAccountMatches(params.account, params.reference ?? params.sourceId);
+      const rawSecret = params.secret;
+      const trimmedSecret = rawSecret.trim();
+      if (trimmedSecret.length > 0) {
+        options.ceremonyGate?.registerSecretMarker(rawSecret);
+        if (trimmedSecret !== rawSecret) {
+          options.ceremonyGate?.registerSecretMarker(trimmedSecret);
+        }
+        if (trimmedSecret.toLowerCase().startsWith("otpauth://")) {
+          try {
+            const parsedUri = new URL(trimmedSecret);
+            const seedParam = parsedUri.searchParams.get("secret")?.trim();
+            if (seedParam && seedParam.length > 0) {
+              options.ceremonyGate?.registerSecretMarker(seedParam);
+            }
+          } catch {
+            // Malformed URI; server validation rejects it without echoing the raw secret.
+          }
+        }
+      }
+      const api = getApi();
+      if (api === null) {
+        throw new BrokerRefusal(
+          "auth_required",
+          "Trusty Squire account session is required for vault.enrollTotp",
+        );
+      }
+      if (trimmedSecret.length === 0) {
+        throw new BrokerRefusal("invalid_totp_secret", "TOTP secret must not be empty");
+      }
+
+      const selector: { reference?: string; service?: string; name?: string } = {};
+      if (params.reference !== undefined && params.reference.trim().length > 0) {
+        selector.reference = params.reference.trim();
+      } else if (params.sourceId !== undefined && params.sourceId.trim().length > 0) {
+        const needle = params.sourceId.trim();
+        if (needle.startsWith("vault://")) {
+          selector.reference = needle;
+        } else {
+          const resolved = await resolveCredentialSelector(api, needle);
+          if (resolved.reference !== undefined) {
+            selector.reference = resolved.reference;
+          } else if (resolved.service !== undefined) {
+            selector.service = resolved.service;
+          }
+        }
+      } else if (params.service !== undefined && params.service.trim().length > 0) {
+        selector.service = params.service.trim();
+      }
+      if (params.name !== undefined && params.name.trim().length > 0) {
+        selector.name = params.name.trim();
+      }
+
+      try {
+        const res = await api.enrollTotp({
+          ...selector,
+          totp_secret: trimmedSecret,
+          ...(params.origin !== undefined && params.origin.trim().length > 0
+            ? { current_host: params.origin.trim() }
+            : {}),
+        });
+        return {
+          enrolled: true as const,
+          reference: res.reference,
+          hasTotp: true as const,
+          provider: "squire" as const,
+        };
+      } catch (err) {
+        if (err instanceof ApiCallError) {
+          if (err.status === 409 && err.code === "totp_already_configured") {
+            throw new BrokerRefusal(
+              "totp_already_configured",
+              "Credential already has a TOTP authenticator configured; replacing an existing seed requires human approval in the vault console",
+            );
+          }
+          throw new BrokerRefusal(err.code || "vault_enroll_totp_failed", err.message);
+        }
+        throw err;
+      }
+    },
     requestApproval: async (request) => {
       assertExplicitAccountMatches(request.account);
       const api = getApi();

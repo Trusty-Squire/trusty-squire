@@ -245,6 +245,7 @@ function createSandboxContext(): vm.Context {
     cards: () => rpcCall("vault.cards", {}),
     login: (params: Record<string, unknown>) => rpcCall("vault.login", params),
     otp: (params: Record<string, unknown>) => rpcCall("vault.otp", params),
+    enrollTotp: (params: Record<string, unknown>) => rpcCall("vault.enrollTotp", params),
     verifyEmail: (params: Record<string, unknown>) => rpcCall("vault.verifyEmail", params),
     pay: (params: Record<string, unknown>) => rpcCall("vault.pay", params),
     capture: (params: Record<string, unknown>) => rpcCall("vault.capture", params),
