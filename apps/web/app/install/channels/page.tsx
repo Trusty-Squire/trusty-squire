@@ -9,6 +9,7 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
+import { useRouter } from "next/navigation";
 import { ApiError, apiGet, apiPost } from "../../lib/api";
 import { errorText } from "../../lib/error-text";
 import { pairDevice, registerEnrolledDevice } from "../../lib/pairing";
@@ -55,7 +56,17 @@ function parseExpiryMs(iso: string | undefined, fallbackTtlMs: number): number {
   return Date.now() + fallbackTtlMs;
 }
 
+function stripHandoffFromUrl(): void {
+  if (typeof window === "undefined") return;
+  const url = new URL(window.location.href);
+  if (!url.searchParams.has("handoff")) return;
+  url.searchParams.delete("handoff");
+  const next = `${url.pathname}${url.search}${url.hash}`;
+  window.history.replaceState(window.history.state, "", next);
+}
+
 export default function InstallChannelsPage() {
+  const router = useRouter();
   const handoffParam = useQueryParam("handoff");
   const isMobileHandoff = useQueryParam("mobile") === "1";
 
@@ -82,9 +93,11 @@ export default function InstallChannelsPage() {
 
   // Single-flight handoff exchange promise keyed by token so React StrictMode
   // or query-param updates never skip awaiting the exchange or race whoami.
-  const handoffPromiseRef = useRef<{ token: string; promise: Promise<HandoffOutcome> } | null>(
-    null,
-  );
+  const handoffPromiseRef = useRef<{
+    token: string;
+    promise: Promise<HandoffOutcome>;
+    settled: boolean;
+  } | null>(null);
   // Monotonic generation counter: any stale/late response from an earlier load
   // is discarded before mutating component state.
   const loadGenRef = useRef(0);
@@ -166,12 +179,24 @@ export default function InstallChannelsPage() {
 
     void (async () => {
       try {
-        if (liveHandoff !== null && liveHandoff.length > 0) {
-          let entry = handoffPromiseRef.current;
-          if (entry === null || entry.token !== liveHandoff) {
+        const existingEntry = handoffPromiseRef.current;
+        const hasLiveHandoff = liveHandoff !== null && liveHandoff.length > 0;
+        if (!hasLiveHandoff && existingEntry !== null && existingEntry.settled) {
+          // ?handoff= was stripped via replaceState and its exchange already
+          // settled; skip re-running on the follow-up render.
+          return;
+        }
+        const tokenToExchange = hasLiveHandoff ? liveHandoff : (existingEntry?.token ?? null);
+
+        if (tokenToExchange !== null) {
+          // Immediately remove the single-use handoff token from browser history
+          // so reload or back navigation never replays a stale token.
+          stripHandoffFromUrl();
+          let entry = existingEntry;
+          if (entry === null || entry.token !== tokenToExchange) {
             const promise: Promise<HandoffOutcome> = apiPost<HandoffExchangeResponse>(
               "/v1/mcp/install/handoff/exchange",
-              { token: liveHandoff },
+              { token: tokenToExchange },
             )
               .then((exchanged): HandoffOutcome => {
                 if (exchanged.requires_login) {
@@ -196,7 +221,7 @@ export default function InstallChannelsPage() {
                   message: errorText(err, "Couldn't load your onboarding handoff."),
                 };
               });
-            entry = { token: liveHandoff, promise };
+            entry = { token: tokenToExchange, promise, settled: false };
             handoffPromiseRef.current = entry;
           }
 
@@ -204,6 +229,13 @@ export default function InstallChannelsPage() {
           if (isStale()) return;
 
           if (outcome.kind === "ready") {
+            entry.settled = true;
+            if (outcome.deviceEnrolled) {
+              // Returning accounts with an enrolled approval device go straight
+              // to /vault without flashing /install/channels.
+              router.replace("/vault");
+              return;
+            }
             setEmail(outcome.email);
             setTgConnected(outcome.telegramConnected);
             setDeviceEnrolled(outcome.deviceEnrolled);
@@ -211,27 +243,44 @@ export default function InstallChannelsPage() {
             return;
           }
           if (outcome.kind === "requires_login") {
-            setEmail(outcome.email);
             const whoami = await apiGet<WhoamiResponse>("/v1/auth/whoami");
             if (isStale()) return;
-            if (whoami.signed_in) {
+            const sameAccount =
+              outcome.email === null ||
+              (typeof whoami.email === "string" &&
+                whoami.email.toLowerCase() === outcome.email.toLowerCase());
+            if (whoami.signed_in && sameAccount) {
               await loadAccountChannels(gen, () => cancelled);
+              if (!isStale()) {
+                entry.settled = true;
+              }
             } else {
+              entry.settled = true;
+              setEmail(outcome.email);
               setPage("needs_login");
             }
             return;
           }
           if (outcome.kind === "error") {
+            entry.settled = true;
             setPage("error");
             setErrorMsg(outcome.message);
             return;
           }
+          await loadAccountChannels(gen, () => cancelled);
+          if (!isStale()) {
+            entry.settled = true;
+          }
+          return;
         }
         if (!isStale()) {
           await loadAccountChannels(gen, () => cancelled);
         }
       } catch (err) {
         if (isStale()) return;
+        if (handoffPromiseRef.current !== null) {
+          handoffPromiseRef.current.settled = true;
+        }
         setPage("error");
         setErrorMsg(errorText(err, "Couldn't load setup status."));
       }
@@ -239,7 +288,7 @@ export default function InstallChannelsPage() {
     return () => {
       cancelled = true;
     };
-  }, [handoffParam, loadAccountChannels]);
+  }, [handoffParam, loadAccountChannels, router]);
 
   // Pre-mint Telegram deep link + optional desktop-to-phone Vouchflow QR once ready.
   useEffect(() => {

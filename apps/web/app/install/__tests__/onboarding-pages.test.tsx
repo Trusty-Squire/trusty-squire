@@ -282,6 +282,8 @@ describe("daylight onboarding pages (/login, /install, /install/channels, /insta
     await waitFor(() =>
       expect(screen.getByRole("heading", { name: /Set up approvals & alerts/ })).toBeTruthy(),
     );
+    expect(window.location.search).toBe("");
+    expect(router.replace).not.toHaveBeenCalled();
     expect(screen.getByText(/alex@gmail\.com/)).toBeTruthy();
     expect(screen.getByText(/Credential edits & deletes run automatically/)).toBeTruthy();
 
@@ -398,7 +400,39 @@ describe("daylight onboarding pages (/login, /install, /install/channels, /insta
     });
   });
 
-  it("prompts sign-in on /install/channels when handoff requires login for an already-paired account", async () => {
+  it("redirects enrolled returning accounts straight to /vault on ceremony handoff without showing Sign in to continue or channels", async () => {
+    window.history.replaceState(
+      {},
+      "",
+      "/install/channels?handoff=hf_returning_enrolled_123456&mobile=1",
+    );
+    api.apiPost.mockImplementation((path: string) => {
+      if (path === "/v1/mcp/install/handoff/exchange") {
+        return Promise.resolve({
+          ok: true,
+          requires_login: false,
+          account_id: "acct_returning",
+          email: "methoxine@gmail.com",
+          telegram_connected: true,
+          vouchflow_enrolled: true,
+        });
+      }
+      return Promise.reject(new Error(`unexpected POST ${path}`));
+    });
+
+    render(<InstallChannelsPage />);
+    await waitFor(() => expect(router.replace).toHaveBeenCalledWith("/vault"));
+    expect(router.replace).toHaveBeenCalledTimes(1);
+    // Handoff token is stripped from history while preserving other query params.
+    expect(window.location.search).toBe("?mobile=1");
+    // Loading state remains visible during redirect — never flashes Sign in or Channels.
+    expect(screen.getByText(/Preparing approvals & alerts/)).toBeTruthy();
+    expect(screen.queryByRole("heading", { name: "Sign in to continue" })).toBeNull();
+    expect(screen.queryByRole("heading", { name: /Set up approvals & alerts/ })).toBeNull();
+    expect(api.apiGet).not.toHaveBeenCalled();
+  });
+
+  it("prompts sign-in on /install/channels when handoff requires login for an already-paired account or a different signed-in browser session", async () => {
     window.history.replaceState({}, "", "/install/channels?handoff=hf_paired_1234567890");
     api.apiPost.mockResolvedValue({
       ok: false,
@@ -412,6 +446,31 @@ describe("daylight onboarding pages (/login, /install, /install/channels, /insta
       expect(screen.getByRole("heading", { name: "Sign in to continue" })).toBeTruthy(),
     );
     expect(screen.getByText(/paired@gmail\.com/)).toBeTruthy();
+    expect(window.location.search).toBe("");
+    expect(api.apiGet).toHaveBeenCalledTimes(1);
+
+    // A browser signed into a different account must NOT be trusted for the QR handoff.
+    cleanup();
+    vi.clearAllMocks();
+    window.history.replaceState({}, "", "/install/channels?handoff=hf_paired_mismatch_123456");
+    api.apiPost.mockResolvedValue({
+      ok: false,
+      requires_login: true,
+      email: "paired@gmail.com",
+    });
+    api.apiGet.mockResolvedValue({
+      signed_in: true,
+      email: "someone-else@gmail.com",
+      identities: ["google"],
+    });
+
+    render(<InstallChannelsPage />);
+    await waitFor(() =>
+      expect(screen.getByRole("heading", { name: "Sign in to continue" })).toBeTruthy(),
+    );
+    expect(screen.getByText(/paired@gmail\.com/)).toBeTruthy();
+    expect(screen.queryByRole("heading", { name: /Set up approvals & alerts/ })).toBeNull();
+    expect(api.apiGet).toHaveBeenCalledTimes(1);
   });
 
   it("renders /install/done with Connected heading and vault link", () => {

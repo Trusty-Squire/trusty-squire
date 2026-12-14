@@ -6,6 +6,8 @@ import { buildInMemoryDeps, type ApiDeps } from "../services/deps.js";
 import type { EmailForwarder } from "../services/email-forwarder.js";
 import type { ApiPrismaClient } from "../services/api-prisma-client.js";
 import { PrismaAccountStore } from "../services/prisma-account-store.js";
+import { issuePairingToken } from "../auth/pairing-token.js";
+import { PrismaPairingTokenStore } from "../auth/prisma-pairing-token.js";
 import { buildServer } from "../server.js";
 
 const SESSION_SECRET = "onboarding-channels-test-secret";
@@ -145,10 +147,12 @@ describe("web-first onboarding, handoff security, default-allow mutations, and e
     expect(replay.statusCode).toBe(410);
   });
 
-  it("refuses auto-session handoff when the account already has an enrolled Vouchflow device", async () => {
+  it("mints a web session and reports vouchflow_enrolled=true on ceremony-finish handoff even when a device is already enrolled", async () => {
     const account = await deps.accountStore.createAccount("paired@example.test", "Paired User");
+    const otherAccount = await deps.accountStore.createAccount("other-tab@example.test", "Other");
     await deps.vouchflowDeviceStore.register(account.id, "dev_existing_token", new Date(nowMs));
     const cookie = await webCookieFor(account.id);
+    const otherCookie = await webCookieFor(otherAccount.id);
 
     const init = await app.inject({ method: "POST", url: "/v1/mcp/install/initiate", payload: {} });
     const { setup_code } = init.json() as { setup_code: string };
@@ -165,18 +169,152 @@ describe("web-first onboarding, handoff security, default-allow mutations, and e
     });
     const handoffToken = new URL((finish.json() as { handoff_url: string }).handoff_url).searchParams.get("handoff")!;
 
+    // Even if the target browser holds another account's cookie, the ceremony
+    // handoff overwrites it with a fresh session for the connected account.
     const exchange = await app.inject({
       method: "POST",
       url: "/v1/mcp/install/handoff/exchange",
+      headers: { cookie: otherCookie },
       payload: { token: handoffToken },
+    });
+    expect(exchange.statusCode).toBe(200);
+    expect(exchange.json()).toEqual({
+      ok: true,
+      requires_login: false,
+      account_id: account.id,
+      email: "paired@example.test",
+      telegram_connected: false,
+      vouchflow_enrolled: true,
+    });
+    const setCookie = exchange.headers["set-cookie"];
+    expect(setCookie).toBeDefined();
+    const mintedCookie = (Array.isArray(setCookie) ? setCookie[0]! : setCookie!).split(";")[0]!;
+
+    const whoami = await app.inject({
+      method: "GET",
+      url: "/v1/auth/whoami",
+      headers: { cookie: mintedCookie },
+    });
+    expect(whoami.statusCode).toBe(200);
+    expect(whoami.json()).toMatchObject({
+      signed_in: true,
+      account_id: account.id,
+      email: "paired@example.test",
+    });
+
+    // Ceremony handoff token remains strictly single-use.
+    const replay = await app.inject({
+      method: "POST",
+      url: "/v1/mcp/install/handoff/exchange",
+      payload: { token: handoffToken },
+    });
+    expect(replay.statusCode).toBe(410);
+  });
+
+  it("keeps requires_login=true with no session cookie for synthetic /handoff/phone QR tokens when a device is enrolled", async () => {
+    const account = await deps.accountStore.createAccount("qr-paired@example.test", "QR Paired");
+    const cookie = await webCookieFor(account.id);
+
+    // Mint a phone QR handoff while 0 devices are enrolled.
+    const phoneQr = await app.inject({
+      method: "POST",
+      url: "/v1/mcp/install/handoff/phone",
+      headers: { cookie },
+    });
+    expect(phoneQr.statusCode).toBe(201);
+    const qrToken = new URL((phoneQr.json() as { url: string }).url).searchParams.get("handoff")!;
+
+    // Enroll a Vouchflow device before the phone QR is exchanged.
+    await deps.vouchflowDeviceStore.register(account.id, "dev_enrolled_later", new Date(nowMs));
+
+    // Subsequent /handoff/phone requests refuse to mint a session-granting token.
+    const refusedMint = await app.inject({
+      method: "POST",
+      url: "/v1/mcp/install/handoff/phone",
+      headers: { cookie },
+    });
+    expect(refusedMint.statusCode).toBe(200);
+    expect(refusedMint.json()).toMatchObject({ requires_login: true });
+    expect((refusedMint.json() as { url: string }).url).not.toContain("handoff=");
+
+    // Exchanging the earlier synthetic phone QR token MUST still require login
+    // and MUST NOT mint a web session cookie.
+    const exchange = await app.inject({
+      method: "POST",
+      url: "/v1/mcp/install/handoff/exchange",
+      payload: { token: qrToken },
     });
     expect(exchange.statusCode).toBe(200);
     expect(exchange.json()).toEqual({
       ok: false,
       requires_login: true,
-      email: "paired@example.test",
+      email: "qr-paired@example.test",
     });
     expect(exchange.headers["set-cookie"]).toBeUndefined();
+
+    // Verify PrismaPairingTokenStore distinguishes ceremony vs synthetic QR rows identically.
+    const rows = new Map<string, Record<string, unknown>>();
+    const fakePrisma = {
+      pairingToken: {
+        create: async ({ data }: { data: Record<string, unknown> }) => {
+          rows.set(String(data.token), { ...data });
+          return data;
+        },
+        findFirst: async ({ where }: { where: Record<string, unknown> }) => {
+          for (const row of rows.values()) {
+            if (
+              row.handoff_token === where.handoff_token &&
+              row.handoff_consumed_at === null &&
+              row.handoff_expires_at instanceof Date &&
+              row.handoff_expires_at > (where.handoff_expires_at as { gt: Date }).gt
+            ) {
+              return { ...row };
+            }
+          }
+          return null;
+        },
+        updateMany: async ({
+          where,
+          data,
+        }: {
+          where: Record<string, unknown>;
+          data: Record<string, unknown>;
+        }) => {
+          const row = rows.get(String(where.token));
+          if (!row || row.handoff_consumed_at !== null) return { count: 0 };
+          Object.assign(row, data);
+          return { count: 1 };
+        },
+      },
+    } as unknown as ApiPrismaClient;
+    const prismaPairingStore = new PrismaPairingTokenStore(fakePrisma);
+    const now = new Date(nowMs);
+    const exp = new Date(nowMs + 60_000);
+
+    const ceremonyRow = issuePairingToken(now, "claude-code", null, "sha256-cap-hash");
+    ceremonyRow.status = "delivered";
+    ceremonyRow.account_id = account.id;
+    ceremonyRow.finished_at = now;
+    ceremonyRow.handoff_token = "hf_prisma_ceremony_token";
+    ceremonyRow.handoff_expires_at = exp;
+    await prismaPairingStore.insert(ceremonyRow);
+
+    const qrRow = issuePairingToken(now, null, null);
+    qrRow.status = "delivered";
+    qrRow.account_id = account.id;
+    qrRow.finished_at = now;
+    qrRow.handoff_token = "hf_prisma_qr_token";
+    qrRow.handoff_expires_at = exp;
+    await prismaPairingStore.insert(qrRow);
+
+    expect(await prismaPairingStore.consumeHandoffToken("hf_prisma_ceremony_token", now)).toEqual({
+      account_id: account.id,
+      is_ceremony_finish: true,
+    });
+    expect(await prismaPairingStore.consumeHandoffToken("hf_prisma_qr_token", now)).toEqual({
+      account_id: account.id,
+      is_ceremony_finish: false,
+    });
   });
 
   it("rejects expired handoff tokens after 5 minutes", async () => {
