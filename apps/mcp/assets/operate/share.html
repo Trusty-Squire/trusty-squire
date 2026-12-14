@@ -1157,25 +1157,32 @@
       let resizeTimer;
       let keyboardOpen = false;
       let fullHeight = window.innerHeight;
+      let layoutWidth = window.innerWidth;
       function resizeStage() {
+        if (window.scrollX || window.scrollY) window.scrollTo(0, 0);
         const height = Math.round(viewport?.height ?? window.innerHeight);
         const typing = document.activeElement === keyboard || document.activeElement === pasteInput;
-        if (!typing && !keyboardOpen) fullHeight = window.innerHeight;
+        if (!keyboardOpen && layoutWidth !== window.innerWidth) {
+          layoutWidth = window.innerWidth;
+          fullHeight = window.innerHeight;
+        }
         const open =
           mobile.matches &&
           (typing || keyboardOpen) &&
           Math.max(fullHeight, window.innerHeight) - height > 100;
-        if (open && !keyboardOpen) send({ type: "ensure_focused_visible" });
+        const keyboardChanged = open !== keyboardOpen;
+        if (!open && !typing) fullHeight = Math.max(fullHeight, window.innerHeight, height);
         keyboardOpen = open;
         document.body.classList.toggle("keyboard-open", open);
         document.body.style.height = height + "px";
         document.body.style.top = (viewport?.offsetTop ?? 0) + "px";
-        scheduleViewport();
+        scheduleViewport(keyboardChanged);
       }
-      function scheduleViewport() {
+      function scheduleViewport(immediate = false) {
         if (!updateViewport()) return;
         clearTimeout(resizeTimer);
-        resizeTimer = setTimeout(sendViewport, 150);
+        if (immediate) sendViewport();
+        else resizeTimer = setTimeout(sendViewport, 150);
       }
       function measureViewport() {
         const style = getComputedStyle(stage);
@@ -1193,7 +1200,6 @@
           return false;
         measuredViewport = next;
         viewportId++;
-        if (viewerControlsViewport) clearFrame();
         return true;
       }
       function sendViewport() {
@@ -1201,7 +1207,7 @@
         updateViewport();
         send({ type: "viewport", ...measuredViewport, viewportId });
       }
-      new ResizeObserver(scheduleViewport).observe(stage);
+      new ResizeObserver(() => scheduleViewport()).observe(stage);
       viewport?.addEventListener("resize", resizeStage);
       viewport?.addEventListener("scroll", resizeStage);
       window.addEventListener("resize", resizeStage);
@@ -1585,7 +1591,7 @@
         } catch {
           // Synthetic or already-released pointer IDs can throw NotFoundError.
         }
-        if (!keyboardOpen || document.activeElement !== keyboard) canvas.focus();
+        if (document.activeElement !== keyboard) canvas.focus({ preventScroll: true });
         send({
           type: event.pointerType === "touch" ? "touch" : "pointer",
           phase: event.pointerType === "touch" ? "start" : "down",
@@ -1608,7 +1614,6 @@
           button: ["left", "middle", "right"][event.button] || "left",
           ...point(event),
         });
-        if (keyboardOpen) send({ type: "ensure_focused_visible" });
       });
       canvas.addEventListener("contextmenu", (event) => event.preventDefault());
       canvas.addEventListener(
@@ -1662,7 +1667,6 @@
         }
       });
       document.getElementById("focus").onclick = () => keyboard.focus({ preventScroll: true });
-      keyboard.addEventListener("focus", () => send({ type: "ensure_focused_visible" }));
       document.getElementById("hide-keyboard").onclick = () => {
         keyboard.blur();
         canvas.focus({ preventScroll: true });

@@ -52,6 +52,7 @@ const MAX_UPLOAD_TOTAL_BYTES = 10 * 1024 * 1024;
 const MAX_FILE_UPLOAD_MESSAGE_BYTES = 18 * 1024 * 1024;
 const DEFAULT_BLANK_FRAME_THRESHOLD = 4;
 const FALLBACK_FRAME_INTERVAL_MS = 750;
+const KEYBOARD_FOCUS_CHECK_MS = 150;
 const VIEWPORT_RETRY_MS = 100;
 const FRAME_QUALITY = 85;
 const BLANK_FRAME_NOTICE_MESSAGE =
@@ -617,6 +618,13 @@ export function createSquirewrightLiveShareProvider(
           : {}),
       });
       const getActiveCdpSessionId = (): string => active?.activeCdpSessionId ?? initialCdpSessionId;
+      const withChromeSurface = <T>(sessionId: string, action: () => Promise<T>) => {
+        const session = active?.configuredSessions.get(sessionId);
+        if (!session) return action();
+        const result = session.surfaceTail.then(action);
+        session.surfaceTail = result.then(() => undefined, () => undefined);
+        return result;
+      };
 
       const buildDialogsPayload = (): Record<string, unknown> => ({
         type: "native_dialogs",
@@ -993,33 +1001,61 @@ export function createSquirewrightLiveShareProvider(
         triggerHandbackOnce(current);
       };
 
-      const scrollFocusedInputIntoView = async (sessionId: string) => {
+      const scrollFocusedInputIntoView = async (sessionId: string, force = true) => {
         const pageId = getActivePageId();
+        const streamRevision = streamGeneration;
+        const viewportRevision = viewportGeneration;
+        const documentRevision = documentGeneration;
         const valid = () =>
           isTargetReady() &&
+          !handoffPending &&
           active?.control === "human" &&
           !active.releasing &&
+          active.viewport?.keyboardOpen === true &&
+          streamRevision === streamGeneration &&
+          viewportRevision === viewportGeneration &&
+          documentRevision === documentGeneration &&
           sessionId === getActiveCdpSessionId();
         const expression = `(() => {
+          // Check focus and layout after native click and input handlers run.
+          let watch = globalThis.squireShareFocus;
+          if (!watch) {
+            watch = globalThis.squireShareFocus = { field: null, dirty: true };
+            const markDirty = () => { watch.dirty = true; };
+            for (const event of ["focusin", "click", "input"]) {
+              document.addEventListener(event, markDirty, { capture: true, passive: true });
+            }
+            if (document.readyState !== "complete") {
+              window.addEventListener("load", markDirty, { once: true });
+            }
+          }
           let field = document.activeElement;
           while (field?.shadowRoot?.activeElement) field = field.shadowRoot.activeElement;
+          const changed = field !== watch.field || watch.dirty;
+          watch.field = field;
+          watch.dirty = false;
           if (field?.matches("iframe,frame")) return "frame";
-          if (field?.matches("input,textarea,[role=textbox]") || field?.isContentEditable) {
+          if ((${force} || changed) &&
+              (field?.matches("input,textarea,[role=textbox]") || field?.isContentEditable)) {
+            const before = field.getBoundingClientRect();
             field.scrollIntoView({block:"center", inline:"nearest", behavior:"instant"});
-            return "centered";
+            const after = field.getBoundingClientRect();
+            // A child field can also scroll an ancestor outside its own viewport.
+            return window !== window.top || before.top !== after.top || before.left !== after.left;
           }
         })()`;
+        if (!valid()) return false;
         try {
           const page = (await driver.listPages()).find((p) => p.handle.pageId === pageId);
-          if (!page || !valid()) return;
+          if (!page || !valid()) return false;
           const frames = await driver.listFrames(page.handle);
           const main = frames.find((frame) => frame.isMainFrame);
-          if (!main || !valid()) return;
+          if (!main || !valid()) return false;
           const focus = await driver.probeFrameIsolatedWorld(page.handle, main.frameId, expression);
-          if (focus !== "frame") return;
+          if (focus !== "frame") return valid() && focus === true;
           // Resolve each child through the driver so cross-process frames use their own CDP session.
           for (const frame of frames) {
-            if (!valid()) return;
+            if (!valid()) return false;
             if (frame.isMainFrame) continue;
             const result = await driver
               .probeFrameIsolatedWorld(
@@ -1028,11 +1064,42 @@ export function createSquirewrightLiveShareProvider(
                 `document.hasFocus() && ${expression}`,
               )
               .catch(() => null);
-            if (result === "centered") return;
+            if (result === true) return valid();
           }
         } catch {
           // The focused document can disappear during navigation.
         }
+        return false;
+      };
+
+      let focusCheckScheduled = false;
+      const watchKeyboardFocus = () => {
+        const canCheck = () =>
+          isTargetReady() &&
+          !handoffPending &&
+          pendingViewport === null &&
+          primingTarget === null &&
+          active?.control === "human" &&
+          !active.releasing &&
+          active.viewport?.keyboardOpen === true &&
+          active.controllingSocket?.readyState === WebSocket.OPEN;
+        if (focusCheckScheduled || !canCheck()) return;
+        focusCheckScheduled = true;
+        setTimeout(async () => {
+          if (canCheck()) {
+            const sessionId = getActiveCdpSessionId();
+            const scrolled = await withChromeSurface(sessionId, async () => {
+              if (!canCheck() || sessionId !== getActiveCdpSessionId()) return false;
+              return scrollFocusedInputIntoView(sessionId, false);
+            });
+            if (scrolled && canCheck()) {
+              captureRequested = true;
+              void captureFallbackFrame();
+            }
+          }
+          focusCheckScheduled = false;
+          watchKeyboardFocus();
+        }, KEYBOARD_FOCUS_CHECK_MS).unref();
       };
 
       const applyViewport = async (
@@ -1178,7 +1245,6 @@ export function createSquirewrightLiveShareProvider(
         const nextGen = ++streamGeneration;
         current.pendingTargetPageId = nextPageId;
         latestFrameData = null;
-        broadcast({ type: "blank" });
         if (prevCdpSessionId !== nextCdpSessionId) {
           const stopPromise = driver.client
             .send("Page.stopScreencast", undefined, {
@@ -1273,6 +1339,7 @@ export function createSquirewrightLiveShareProvider(
           }
         } finally {
           if (primingTarget === nextGen) primingTarget = null;
+          watchKeyboardFocus();
         }
       };
 
@@ -1305,8 +1372,24 @@ export function createSquirewrightLiveShareProvider(
         }
         if (!isTargetStillValid()) return;
         const boundCdpSid = getActiveCdpSessionId();
+        // A full-resolution screenshot can temporarily change Chrome's scale,
+        // which also changes where CDP delivers coordinate input.
+        const dispatchCoordinateInput = (
+          method: "Input.dispatchMouseEvent" | "Input.dispatchTouchEvent",
+          params: Record<string, unknown>,
+        ) =>
+          withChromeSurface(boundCdpSid, async () => {
+            if (!isTargetStillValid(boundCdpSid)) return;
+            await driver.client.send(method, params, { sessionId: boundCdpSid, timeoutMs: 2_000 });
+          });
+        const inspectSelectAtPoint = (x: number, y: number) =>
+          withChromeSurface(boundCdpSid, async () =>
+            isTargetStillValid(boundCdpSid) && typeof driver.inspectSelectAtPoint === "function"
+              ? driver.inspectSelectAtPoint(getActivePageId(), x, y)
+              : null,
+          );
         if (msg.type === "ensure_focused_visible" && active?.control === "human") {
-          await scrollFocusedInputIntoView(boundCdpSid);
+          watchKeyboardFocus();
           return;
         }
         if (msg.type === "nav") {
@@ -1354,14 +1437,7 @@ export function createSquirewrightLiveShareProvider(
               current.pendingSelect = null;
               broadcast(buildSelectPayload(current));
             }
-            const selectMenu =
-              typeof driver.inspectSelectAtPoint === "function"
-                ? await driver.inspectSelectAtPoint(
-                    getActivePageId(),
-                    msg.x * frameWidth,
-                    msg.y * frameHeight,
-                  )
-                : null;
+            const selectMenu = await inspectSelectAtPoint(msg.x * frameWidth, msg.y * frameHeight);
             if (!isTargetStillValid(boundCdpSid)) return;
             if (selectMenu !== null && current !== null) {
               suppressNextPointerUp = true;
@@ -1376,17 +1452,13 @@ export function createSquirewrightLiveShareProvider(
           }
           const eventType =
             phase === "down" ? "mousePressed" : phase === "up" ? "mouseReleased" : "mouseMoved";
-          await driver.client.send(
-            "Input.dispatchMouseEvent",
-            {
-              type: eventType,
-              x: msg.x * frameWidth,
-              y: msg.y * frameHeight,
-              button: phase === "move" ? "none" : button,
-              clickCount: phase === "move" ? 0 : 1,
-            },
-            { sessionId: boundCdpSid, timeoutMs: 2_000 },
-          );
+          await dispatchCoordinateInput("Input.dispatchMouseEvent", {
+            type: eventType,
+            x: msg.x * frameWidth,
+            y: msg.y * frameHeight,
+            button: phase === "move" ? "none" : button,
+            clickCount: phase === "move" ? 0 : 1,
+          });
           return;
         }
 
@@ -1401,17 +1473,13 @@ export function createSquirewrightLiveShareProvider(
         ) {
           await claimHumanControl();
           if (!isTargetStillValid(boundCdpSid)) return;
-          await driver.client.send(
-            "Input.dispatchMouseEvent",
-            {
-              type: "mouseWheel",
-              x: msg.x * frameWidth,
-              y: msg.y * frameHeight,
-              deltaX: Math.max(-2_000, Math.min(2_000, msg.delta_x)),
-              deltaY: Math.max(-2_000, Math.min(2_000, msg.delta_y)),
-            },
-            { sessionId: boundCdpSid, timeoutMs: 2_000 },
-          );
+          await dispatchCoordinateInput("Input.dispatchMouseEvent", {
+            type: "mouseWheel",
+            x: msg.x * frameWidth,
+            y: msg.y * frameHeight,
+            deltaX: Math.max(-2_000, Math.min(2_000, msg.delta_x)),
+            deltaY: Math.max(-2_000, Math.min(2_000, msg.delta_y)),
+          });
           return;
         }
 
@@ -1435,14 +1503,7 @@ export function createSquirewrightLiveShareProvider(
               current.pendingSelect = null;
               broadcast(buildSelectPayload(current));
             }
-            const selectMenu =
-              typeof driver.inspectSelectAtPoint === "function"
-                ? await driver.inspectSelectAtPoint(
-                    getActivePageId(),
-                    msg.x * frameWidth,
-                    msg.y * frameHeight,
-                  )
-                : null;
+            const selectMenu = await inspectSelectAtPoint(msg.x * frameWidth, msg.y * frameHeight);
             if (!isTargetStillValid(boundCdpSid)) return;
             if (selectMenu !== null && current !== null) {
               suppressNextTouchEnd = true;
@@ -1455,15 +1516,10 @@ export function createSquirewrightLiveShareProvider(
               return;
             }
           }
-          await driver.client.send(
-            "Input.dispatchTouchEvent",
-            {
-              type: phase === "start" ? "touchStart" : phase === "end" ? "touchEnd" : "touchMove",
-              touchPoints:
-                phase === "end" ? [] : [{ x: msg.x * frameWidth, y: msg.y * frameHeight }],
-            },
-            { sessionId: boundCdpSid, timeoutMs: 2_000 },
-          );
+          await dispatchCoordinateInput("Input.dispatchTouchEvent", {
+            type: phase === "start" ? "touchStart" : phase === "end" ? "touchEnd" : "touchMove",
+            touchPoints: phase === "end" ? [] : [{ x: msg.x * frameWidth, y: msg.y * frameHeight }],
+          });
           return;
         }
 
@@ -1605,10 +1661,7 @@ export function createSquirewrightLiveShareProvider(
           };
           // Chrome can restore the device metrics it saved when the screenshot
           // began. Keep captures and metric changes on the same session queue.
-          const session = active?.configuredSessions.get(cdpSid);
-          const queuedShot = session ? session.surfaceTail.then(takeShot) : takeShot();
-          if (session) session.surfaceTail = queuedShot.then(() => undefined, () => undefined);
-          const shot = await queuedShot;
+          const shot = await withChromeSurface(cdpSid, takeShot);
           if (!valid() || emitBlankIfSensitive()) return;
           if (typeof shot?.data === "string" && shot.data.length > 0) {
             lastFrameAt = Date.now();
@@ -1689,6 +1742,7 @@ export function createSquirewrightLiveShareProvider(
             if (valid()) await captureFallbackFrame(true);
             if (valid()) {
               pendingViewport = null;
+              watchKeyboardFocus();
               if (settlingDocument) void refreshHistory();
             }
           });
@@ -1737,7 +1791,7 @@ export function createSquirewrightLiveShareProvider(
             if (handoffPending) {
               ws.send(JSON.stringify({ type: "handoff_pending" }));
             } else if (!isTargetReady()) {
-              ws.send(JSON.stringify({ type: "blank" }));
+              if (isFrameBlanked()) ws.send(JSON.stringify({ type: "blank" }));
             } else {
               ws.send(JSON.stringify(buildDialogsPayload()));
               ws.send(JSON.stringify(buildNavigationPayload()));
@@ -1763,6 +1817,7 @@ export function createSquirewrightLiveShareProvider(
                 }
               }
             }
+            watchKeyboardFocus();
 
             ws.on("close", () => {
               if (current.controllingSocket === ws) {
@@ -2383,8 +2438,6 @@ export function createSquirewrightLiveShareProvider(
         ++documentGeneration;
         const viewport = pendingViewport ?? current.viewport;
         if (current.control !== "human" || !viewport) return;
-        latestFrameData = null;
-        broadcast({ type: "blank" });
         queueViewport(current, viewport, true);
       });
 

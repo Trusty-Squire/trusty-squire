@@ -258,7 +258,7 @@ describe("Model B Phase 1 — Live share security, popup adoption, cookie journa
     },
   );
 
-  it("lets an in-flight screenshot finish before changing Chrome's viewport metrics", async () => {
+  it.each(["viewport", "touch"])("lets an in-flight screenshot finish before applying %s", async (next) => {
     const fake = createFakeDriver();
     const gateway = new ShareGateway({ env: { TRUSTY_SQUIRE_SHARE_LOCAL_ONLY: "1" } });
     cleanups.push(() => gateway.close());
@@ -294,19 +294,38 @@ describe("Model B Phase 1 — Live share security, popup adoption, cookie journa
     fake.emitScreencastFrame("cdp-main", "OLD_VIEWPORT_PAINT");
     try {
       await vi.waitFor(() => expect(capturePending).toBe(true));
-      viewer.ws.send(JSON.stringify({
-        type: "viewport", width: 390, height: 336, deviceScaleFactor: 3, mobile: true,
-        keyboardOpen: true, viewportId: 1,
-      }));
-      await vi.waitFor(() =>
-        expect(commands.mock.calls.some(([method]) => method === "Page.stopScreencast")).toBe(true),
-      );
-      expect(commands.mock.calls.some(([method]) => method === "Emulation.setDeviceMetricsOverride"))
-        .toBe(false);
+      if (next === "viewport") {
+        viewer.ws.send(JSON.stringify({
+          type: "viewport", width: 390, height: 336, deviceScaleFactor: 3, mobile: true,
+          keyboardOpen: true, viewportId: 1,
+        }));
+        await vi.waitFor(() =>
+          expect(commands.mock.calls.some(([method]) => method === "Page.stopScreencast")).toBe(true),
+        );
+        expect(commands.mock.calls.some(([method]) => method === "Emulation.setDeviceMetricsOverride"))
+          .toBe(false);
+      } else {
+        viewer.ws.send(JSON.stringify({ type: "touch", phase: "start", x: 0.25, y: 0.75 }));
+        await new Promise<void>((resolve) => {
+          viewer.ws.once("pong", () => resolve());
+          viewer.ws.ping();
+        });
+        expect(commands.mock.calls.some(([method]) => method === "Input.dispatchTouchEvent")).toBe(false);
+      }
     } finally {
       finishCapture();
     }
-    await viewer.waitFor((message) => message.type === "frame" && message.viewportId === 1);
+    if (next === "viewport") {
+      await viewer.waitFor((message) => message.type === "frame" && message.viewportId === 1);
+    } else {
+      await vi.waitFor(() =>
+        expect(commands).toHaveBeenCalledWith(
+          "Input.dispatchTouchEvent",
+          { type: "touchStart", touchPoints: [{ x: 97.5, y: 562.5 }] },
+          expect.objectContaining({ sessionId: "cdp-main" }),
+        ),
+      );
+    }
   });
 
   it("holds cached frames when reconnecting with a changed phone viewport and an open keyboard", async () => {
@@ -323,7 +342,7 @@ describe("Model B Phase 1 — Live share security, popup adoption, cookie journa
       pageId: asOpaquePageId("page"),
       docGen: asDocumentGeneration(1),
     };
-    const probeFocus = vi.fn(async () => "centered");
+    const probeFocus = vi.fn(async () => false);
     Object.assign(fake.driver, {
       listPages: async () => [{ handle }],
       listFrames: async () => [{ frameId: "main", isMainFrame: true }],
@@ -363,6 +382,22 @@ describe("Model B Phase 1 — Live share security, popup adoption, cookie journa
       viewportId: 0,
     });
     expect(probeFocus).toHaveBeenCalledWith(handle, "main", expect.stringContaining("scrollIntoView"));
+
+    // Reconciliation after late autofocus has to capture a frame even when the
+    // cast stays quiet and the viewer sends no more input or viewport updates.
+    const lateFocusFrame = Buffer.from("LATE_FOCUS_VISIBLE").toString("base64");
+    let scrolled = false;
+    probeFocus.mockImplementationOnce(async () => (scrolled = true));
+    const send = fake.driver.client.send.bind(fake.driver.client);
+    vi.spyOn(fake.driver.client, "send").mockImplementation((method, params, opts) =>
+      method === "Page.captureScreenshot" && scrolled
+        ? Promise.resolve({ data: lateFocusFrame }) as ReturnType<typeof send>
+        : send(method, params, opts),
+    );
+    expect(await returning.waitFor((message) => message.data === lateFocusFrame)).toMatchObject({
+      type: "frame",
+      viewportId: 0,
+    });
   });
 
   it("enforces single-use URL cookie swap, Origin check, single controller, and share.html paste/handback/handoff", async () => {
@@ -1718,6 +1753,7 @@ describe("Model B Phase 1 — Live share security, popup adoption, cookie journa
     const viewer = await openViewer(started.url);
     cleanups.push(() => viewer.ws.close());
     await viewer.waitFor((m) => m.type === "navigation" && m.origin === "https://root.example");
+    await viewer.waitFor((m) => m.type === "frame");
 
     // Adopt sib1; while switchStreamTarget is still awaiting stopScreencast (navigation NOT sent yet),
     // emit a premature screencast frame on sib1 -> MUST NOT be broadcast!
@@ -1749,6 +1785,7 @@ describe("Model B Phase 1 — Live share security, popup adoption, cookie journa
     );
     expect(navIdx).toBeGreaterThanOrEqual(0);
     expect(frameIdx).toBeGreaterThan(navIdx);
+    expect(viewer.messages.some((m) => m.type === "blank")).toBe(false);
 
     // Open sibling sib2 from root, close root (so sib2 has no surviving opener), then close sib2:
     // stream MUST end cleanly instead of jumping to unrelated sibling sib1!
