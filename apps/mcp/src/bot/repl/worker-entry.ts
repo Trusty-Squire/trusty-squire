@@ -164,6 +164,25 @@ function rpcCall(method: string, params: Record<string, unknown> = {}): Promise<
   });
 }
 
+/**
+ * Accept the forms `page.observe()` hands back wherever a page target is
+ * expected: a bare `ref_...` string or an observed element (anything with a
+ * string `ref` and no `kind`) becomes `{ kind: "ref", ref }`. Other values
+ * pass through unchanged so the broker schema still validates them.
+ */
+function toTarget(target: unknown): unknown {
+  if (typeof target === "string" && target.startsWith("ref_")) {
+    return { kind: "ref", ref: target };
+  }
+  if (target !== null && typeof target === "object" && !Array.isArray(target)) {
+    const record = target as Record<string, unknown>;
+    if (record.kind === undefined && typeof record.ref === "string") {
+      return { kind: "ref", ref: record.ref };
+    }
+  }
+  return target;
+}
+
 function createSandboxContext(): vm.Context {
   const browserApi = Object.freeze({
     pages: () => rpcCall("browser.pages", {}),
@@ -179,14 +198,14 @@ function createSandboxContext(): vm.Context {
     navigate: (url: string, opts: Record<string, unknown> = {}) =>
       rpcCall("page.navigate", { url, ...opts }),
     click: (target: unknown, opts: Record<string, unknown> = {}) =>
-      rpcCall("page.click", { target, ...opts }),
+      rpcCall("page.click", { target: toTarget(target), ...opts }),
     type: (target: unknown, text: string, opts: Record<string, unknown> = {}) =>
-      rpcCall("page.type", { target, text, ...opts }),
+      rpcCall("page.type", { target: toTarget(target), text, ...opts }),
     fillIdentity: (target: unknown, field: string, opts: Record<string, unknown> = {}) =>
-      rpcCall("page.fillIdentity", { target, field, ...opts }),
+      rpcCall("page.fillIdentity", { target: toTarget(target), field, ...opts }),
     select: (target: unknown, optionMatcher?: string, opts: Record<string, unknown> = {}) =>
       rpcCall("page.select", {
-        target,
+        target: toTarget(target),
         ...(optionMatcher !== undefined ? { optionMatcher } : {}),
         ...opts,
       }),
@@ -199,7 +218,7 @@ function createSandboxContext(): vm.Context {
     ) =>
       rpcCall("page.scroll", {
         direction,
-        ...(target !== undefined ? { target } : {}),
+        ...(target !== undefined ? { target: toTarget(target) } : {}),
         ...opts,
       }),
     screenshot: (opts: Record<string, unknown> = {}) => rpcCall("page.screenshot", opts),

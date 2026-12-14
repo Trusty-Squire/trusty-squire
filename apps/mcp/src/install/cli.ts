@@ -44,6 +44,7 @@ import { dirname, join } from "node:path";
 import { loadHarvesterEnvFile } from "../operator-env.js";
 import { installInitiate, installPoll, issueMachineToken } from "../api-client.js";
 import {
+  refreshAgentSkill,
   writeCeremonyAgentConfigs,
   type AgentConfigPlan,
   type InstallClaim,
@@ -694,6 +695,9 @@ async function connect(args: Argv, argv: readonly string[] = []): Promise<void> 
     const explicitTarget = args.target !== undefined;
     let context: ConnectTargetContext;
     let targetAgents: AgentDefinition[] = agents;
+    // Auto-detected harnesses whose MCP binding connect leaves alone. Their
+    // SKILL.md is still refreshed once connect settles or hands off.
+    const preservedAgents: AgentDefinition[] = [];
     if (explicitTarget && agents[0] !== undefined) {
       context = await resolveConnectTargetContext(agents[0].target, agents[0]);
     } else {
@@ -775,7 +779,10 @@ async function connect(args: Argv, argv: readonly string[] = []): Promise<void> 
       // never rewrites another harness's account binding.
       targetAgents = [];
       for (const entry of inspected) {
-        if (args.profileName && (entry.accountId || entry.profileDir)) continue;
+        if (args.profileName && (entry.accountId || entry.profileDir)) {
+          preservedAgents.push(entry.agent);
+          continue;
+        }
         const accountDiffers =
           entry.accountId !== undefined &&
           (chosenAccount === undefined || entry.accountId !== chosenAccount);
@@ -784,6 +791,7 @@ async function connect(args: Argv, argv: readonly string[] = []): Promise<void> 
           ui.info(
             `Preserving existing ${entry.agent.display_name} binding; pass --target=${entry.agent.target} to reconfigure it.`,
           );
+          preservedAgents.push(entry.agent);
           continue;
         }
         targetAgents.push(entry.agent);
@@ -826,6 +834,7 @@ async function connect(args: Argv, argv: readonly string[] = []): Promise<void> 
           settleAlreadyConnected(
             args,
             agentConfigs,
+            preservedAgents,
             targetsLabel,
             canonicalProfileDir,
             context.accountId,
@@ -846,6 +855,7 @@ async function connect(args: Argv, argv: readonly string[] = []): Promise<void> 
           brokerSpinner.stop();
         }
         if (live !== null) {
+          await refreshPreservedAgentSkills(preservedAgents);
           await reportCeremonyHandedOff(
             args,
             canonicalProfileDir,
@@ -859,6 +869,7 @@ async function connect(args: Argv, argv: readonly string[] = []): Promise<void> 
         await runConnectInstall(
           args,
           agentConfigs,
+          preservedAgents,
           targetsLabel,
           configuredTargetsLabel,
           canonicalProfileDir,
@@ -1015,6 +1026,7 @@ async function withConnectTargetEnvironment<T>(
 async function settleAlreadyConnected(
   args: Argv,
   agentConfigs: readonly AgentConfigPlan[],
+  preservedAgents: readonly AgentDefinition[],
   targetsLabel: string,
   profileDir: string,
   accountId: string | undefined,
@@ -1031,6 +1043,7 @@ async function settleAlreadyConnected(
   );
   const providers = preflight.providers;
   await writeCeremonyAgentConfigs(agentConfigs, preflight.session, { quiet: true });
+  await refreshPreservedAgentSkills(preservedAgents);
   emitConnectStatus(args, {
     outcome: {
       kind: "provisioned",
@@ -1056,9 +1069,22 @@ async function settleAlreadyConnected(
   return true;
 }
 
+// Refresh SKILL.md for harnesses whose MCP binding connect preserved. Only the
+// skill file is written; their MCP config keeps its account and profile.
+async function refreshPreservedAgentSkills(agents: readonly AgentDefinition[]): Promise<void> {
+  for (const agent of agents) {
+    await refreshAgentSkill(
+      { target: agent.target, configPath: agent.config_path(), skillPath: agent.skill_path() },
+      undefined,
+      { quiet: true },
+    );
+  }
+}
+
 async function runConnectInstall(
   args: Argv,
   agentConfigs: readonly AgentConfigPlan[],
+  preservedAgents: readonly AgentDefinition[],
   targetsLabel: string,
   configuredTargetsLabel: string | undefined,
   profileDir: string,
@@ -1123,6 +1149,7 @@ async function runConnectInstall(
     signInSpinner.stop();
   }
   if (claim.kind === "handed_off") {
+    await refreshPreservedAgentSkills(preservedAgents);
     await reportCeremonyHandedOff(args, profileDir, claim.ceremony, placed, configuredTargetsLabel);
     return;
   }
@@ -1192,6 +1219,7 @@ async function runConnectInstall(
   printProviderState(providers);
 
   await writeCeremonyAgentConfigs(agentConfigs, session, { quiet: true });
+  await refreshPreservedAgentSkills(preservedAgents);
 
   const complete = decideConnectComplete(providers, args.forceReloginProvider, false);
   emitConnectStatus(args, {

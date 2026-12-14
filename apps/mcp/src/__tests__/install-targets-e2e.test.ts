@@ -1424,7 +1424,7 @@ describe("connect --target=<agent> writes a valid config", () => {
       expect(await AGENTS.cursor.readConfigEnv()).toEqual({
         TRUSTY_SQUIRE_PROFILE_DIR: otherProfile,
       });
-      expect(await fs.readFile(AGENTS.cursor.skill_path(), "utf8")).toBe("outdated skill");
+      expect(await fs.readFile(AGENTS.cursor.skill_path(), "utf8")).toBe(bundledSkill);
     } else {
       const settings = JSON.parse(await fs.readFile(settingsPath, "utf8"));
       expect(settings.permissions.allow).toEqual([
@@ -1456,6 +1456,12 @@ describe("connect --target=<agent> writes a valid config", () => {
         TRUSTY_SQUIRE_PROFILE_DIR: betaProfile,
       },
     });
+    for (const target of ["claude-code", "cursor"] as const) {
+      const skillPath = AGENTS[target].skill_path();
+      await fs.mkdir(path.dirname(skillPath), { recursive: true });
+      await fs.writeFile(skillPath, "outdated skill");
+    }
+    const bundledSkill = await fs.readFile(bundledSkillPath(), "utf8");
     const detectSpies = Object.values(AGENTS).map((a) =>
       vi
         .spyOn(a, "detect")
@@ -1482,6 +1488,9 @@ describe("connect --target=<agent> writes a valid config", () => {
       expect(claudeEnv.TRUSTY_SQUIRE_PROFILE_DIR).toBe(alphaProfile);
       expect(cursorEnv.TRUSTY_SQUIRE_ACCOUNT_ID).toBe("acct_beta");
       expect(cursorEnv.TRUSTY_SQUIRE_PROFILE_DIR).toBe(betaProfile);
+      for (const target of ["claude-code", "cursor"] as const) {
+        expect(await fs.readFile(AGENTS[target].skill_path(), "utf8")).toBe(bundledSkill);
+      }
     } finally {
       detectSpies.forEach((s) => s.mockRestore());
       if (prevProfile !== undefined) process.env.TRUSTY_SQUIRE_PROFILE_DIR = prevProfile;
@@ -2114,6 +2123,80 @@ describe("connect profile selection", () => {
     } finally {
       channel.restore();
       fetchSpy.mockRestore();
+    }
+  });
+
+  it("refreshes SKILL.md on bound harnesses that --profile=<name> leaves bound", async () => {
+    const root = process.env.TRUSTY_SQUIRE_PROFILE_DIR!;
+    const work = path.join(tmpHome, ".trusty-squire", "profiles", "work");
+    const targets = ["claude-code", "codex", "cursor"] as const;
+    const bindings = Object.fromEntries(
+      targets.map((target) => [
+        target,
+        {
+          TRUSTY_SQUIRE_AGENT_IDENTITY: target,
+          TRUSTY_SQUIRE_ACCOUNT_ID: "acct_A",
+          TRUSTY_SQUIRE_PROFILE_DIR: root,
+        },
+      ]),
+    );
+    for (const target of targets) {
+      await AGENTS[target].writeConfig({ ...resolveServerLaunch(), env: bindings[target]! });
+    }
+    const staleSkills = async () => {
+      for (const target of targets) {
+        const skillPath = AGENTS[target].skill_path();
+        await fs.mkdir(path.dirname(skillPath), { recursive: true });
+        await fs.writeFile(skillPath, "outdated skill");
+      }
+    };
+    const bundledSkill = await fs.readFile(bundledSkillPath(), "utf8");
+    const expectRefreshedAndBound = async () => {
+      for (const target of targets) {
+        expect(await AGENTS[target].readConfigEnv()).toEqual(bindings[target]);
+        expect(await fs.readFile(AGENTS[target].skill_path(), "utf8")).toBe(bundledSkill);
+      }
+    };
+    const detectSpies = Object.values(AGENTS).map((agent) =>
+      vi
+        .spyOn(agent, "detect")
+        .mockResolvedValue((targets as readonly string[]).includes(agent.target)),
+    );
+    await rebindBrokerProfileAccount(root, "acct_A");
+    await (
+      await openSessionStorage()
+    ).write({
+      api_base_url: "https://test.invalid",
+      saved_at: new Date().toISOString(),
+      machine_token: "fixture",
+      agent_session_token: "fixture",
+      account_id: "acct_A",
+    });
+    const fetchSpy = vi
+      .spyOn(globalThis, "fetch")
+      .mockImplementation(async () => new Response("[]"));
+    vi.mocked(requestBrokerCeremony).mockImplementation(async (_, request) =>
+      emulateBrokerCeremony(work, request),
+    );
+    const channel = captureMachineChannel();
+    try {
+      // Ceremony handoff: the named profile has no account yet.
+      await staleSkills();
+      await connect(parseArgs(["connect", "--profile=work", "--json"]));
+      expect(await readBrokerAccountBinding(work)).toBe("acct_test");
+      await expectRefreshedAndBound();
+      // Already connected: the named profile settles without a ceremony.
+      await staleSkills();
+      await connect(parseArgs(["connect", "--profile=work", "--json"]));
+      expect(channel.terminal()).toMatchObject({
+        profile_name: "work",
+        account: { id: "acct_test" },
+      });
+      await expectRefreshedAndBound();
+    } finally {
+      channel.restore();
+      fetchSpy.mockRestore();
+      detectSpies.forEach((spy) => spy.mockRestore());
     }
   });
 

@@ -96,7 +96,7 @@ export function resolveServerLaunch(): { command: string; args: string[] } {
   return { command: "npx", args: ["-y", "@trusty-squire/mcp@latest", "server"] };
 }
 
-interface AgentConfigWriteOptions {
+export interface AgentConfigWriteOptions {
   quiet?: boolean;
 }
 
@@ -151,23 +151,32 @@ export async function writeAgentConfig(
       ui.hint("  Couldn't write .claude/settings.json permissions (non-fatal)");
     }
   }
+  await refreshAgentSkill(plan, signal, quiet === undefined ? {} : { quiet });
+}
+
+// Install or refresh SKILL.md for one harness. Account- and profile-agnostic,
+// so it also runs for harnesses whose MCP binding `connect` preserves. Skip
+// when a caller redirected only configPath away from the harness's default
+// location (e.g. an isolated test override without HOME) unless skillPath was
+// explicitly provided. Failures other than an abort are non-fatal.
+export async function refreshAgentSkill(
+  plan: Pick<AgentConfigPlan, "target" | "configPath" | "skillPath">,
+  signal?: AbortSignal,
+  { quiet }: AgentConfigWriteOptions = {},
+): Promise<void> {
   throwIfWriteAborted(signal);
-  // Install or refresh SKILL.md for this harness. Skip when a caller
-  // redirected only configPath away from the harness's default location
-  // (e.g. an isolated test override without HOME) unless skillPath was
-  // explicitly provided.
+  const agent = AGENTS[plan.target];
   const shouldWriteSkill =
     plan.skillPath !== undefined ||
     plan.configPath === undefined ||
     path.resolve(plan.configPath) === path.resolve(agent.config_path());
-  if (shouldWriteSkill) {
-    try {
-      const installedSkillPath = await writeAgentSkill(plan.target, plan.skillPath, signal);
-      if (!quiet) ui.hint(`  Installed Trusty Squire skill at ${ui.code(installedSkillPath)}`);
-    } catch (error) {
-      if (signal?.aborted) throw error;
-      ui.hint(`  Couldn't install Trusty Squire skill for ${agent.display_name} (non-fatal)`);
-    }
+  if (!shouldWriteSkill) return;
+  try {
+    const installedSkillPath = await writeAgentSkill(plan.target, plan.skillPath, signal);
+    if (!quiet) ui.hint(`  Installed Trusty Squire skill at ${ui.code(installedSkillPath)}`);
+  } catch (error) {
+    if (signal?.aborted) throw error;
+    ui.hint(`  Couldn't install Trusty Squire skill for ${agent.display_name} (non-fatal)`);
   }
 }
 
@@ -245,6 +254,9 @@ export async function writeCeremonyAgentConfigs(
         ui.info(
           `Preserving existing ${agent.display_name} binding; pass --target=${config.target} to reconfigure it.`,
         );
+        // The bundled SKILL.md carries no account or profile, so refresh it
+        // even though the MCP binding stays untouched.
+        await refreshAgentSkill(config, signal, options);
         continue;
       }
     }
