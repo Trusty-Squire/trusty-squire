@@ -235,8 +235,50 @@ describe("Google profile identity reader", () => {
     ]);
   });
 
+  it("reads a row's value only from inside that row, never from help text or headings around it", async () => {
+    const email = "empty.rows@gmail.com";
+    const chip = `<a aria-label="Google Account: (${email})" role="button"></a>`;
+    const row = (label: string, value = "") =>
+      `<a href="#"><div>${label}</div><div>${value}</div></a><p>Who can see this</p>`;
+    const pages: Record<string, string> = {
+      "/u/0/profile/name": `<html><body>${chip}<h1>Name</h1><div>Changes appear across Google</div>${row("Name", "Robin")}${row("Legal name")}<div>Who can see your legal name</div></body></html>`,
+      "/u/0/personal-info": `<html><body>${chip}<h1>Personal info</h1>${row("Birthday")}${row("Home address")}</body></html>`,
+    };
+    const lookup = await readGoogleProfileIdentity(
+      async (url) => {
+        const body = pages[new URL(url).pathname];
+        return body !== undefined ? { status: 200, finalUrl: url, bodyText: body } : null;
+      },
+      { email, authUserIndex: 0 },
+    );
+    expect(lookup).toEqual({
+      status: "ok",
+      complete: true,
+      profile: {
+        email,
+        legalName: null,
+        displayName: "Robin",
+        birthday: null,
+        country: null,
+      },
+    });
+  });
+
+  it("marks a lookup incomplete when one profile page could not be read", async () => {
+    const fetch = fixtureFetcher([LEGAL]);
+    const lookup = await readGoogleProfileIdentity(
+      async (url) => (url.includes("/profile/name") ? null : await fetch(url)),
+      { email: LEGAL.email, authUserIndex: 0 },
+    );
+    expect(lookup.status === "ok" && lookup.complete).toBe(false);
+    expect(lookup.status === "ok" && lookup.profile.legalName).toBeNull();
+  });
+
   it("takes country only from a country the home address names explicitly", () => {
     expect(countryFromAddress(["10 Example Street, London SW1A 2AA, UK"])).toBe("United Kingdom");
+    expect(countryFromAddress(["1 Example Ave, Springfield, IL 62704, US"])).toBe("United States");
+    // Georgia is also a US state, so it does not name a country on its own.
+    expect(countryFromAddress(["1 Peachtree St, Atlanta, Georgia"])).toBeNull();
     expect(countryFromAddress(["1 Rue Exemple", "75001 Paris", "France"])).toBe("France");
     expect(countryFromAddress(["123 Main St, Springfield, IL 62704"])).toBeNull();
     expect(countryFromAddress([])).toBeNull();
@@ -277,6 +319,13 @@ describe("Google profile identity reader", () => {
         signIns: { "a@gmail.com": "2026-12-12T00:00:00Z", "b@gmail.com": "2026-12-11T00:00:00Z" },
       }),
     ).toEqual({ ok: true, account: accounts[0] });
+    // Connecting a multi-account profile stamps every account with the same time.
+    expect(
+      selectGoogleProfileAccount({
+        accounts,
+        signIns: { "a@gmail.com": "2026-12-12T00:00:00Z", "b@gmail.com": "2026-12-12T00:00:00Z" },
+      }),
+    ).toEqual({ ok: false, reason: "ambiguous_account" });
   });
 });
 
@@ -330,6 +379,9 @@ function startBroker(slots: ReadonlyArray<FixtureAccount | null>) {
       navigate: async () => undefined,
       click: async () => undefined,
       type: async (target: unknown, text: string) => {
+        if (selectorOf(target) === "#broken") {
+          throw new Error(`target_focus_failed: could not type ${text}`);
+        }
         typed.push({ selector: selectorOf(target), text, via: "type" });
       },
       select: async (target: unknown, option: string) => {
@@ -344,13 +396,14 @@ function startBroker(slots: ReadonlyArray<FixtureAccount | null>) {
         elements: [],
         url: pageInfo.url,
         origin: pageInfo.origin,
-        title: "AMD AI Developer Program sign-up",
+        // The page reflects what was typed, as a real form's values would.
+        title: `AMD sign-up: ${typed.map((t) => t.text).join(" | ")}`,
         mode: "ax",
         truncated: false,
       }),
       listFrames: async () => [],
       resolveFrameInfo: async () => null,
-      evaluate: async () => null,
+      evaluate: async () => typed.map((t) => t.text),
       evaluateInFrame: async () => null,
       attemptLocalCaptcha: async () => ({ status: "none" }),
       bindCeremonyGate: () => () => undefined,
@@ -456,6 +509,70 @@ describe("page.fillIdentity over the REPL", () => {
       expect(
         turn.receipts.filter((r) => r.method === "page.fillIdentity").map((r) => r.status),
       ).toEqual(["ok", "ok", "ok"]);
+    } finally {
+      await runtime.closeAll();
+      await broker.shutdown();
+    }
+  });
+
+  it("keeps filled profile values out of later observe, evaluate and error output", async () => {
+    const short: FixtureAccount = { ...LEGAL, legalName: "Al Example" };
+    const { broker, transport, typed } = startBroker([short]);
+    const runtime = new ReplToolRuntime(transport);
+    try {
+      const turn = await runtime.execute({
+        url: "https://www.amd.example/signup",
+        code: `
+          const sel = (selector) => ({ kind: "selector", selector });
+          await page.fillIdentity(sel("#lastName"), "last_name");
+          await page.fillIdentity(sel("#fullName"), "full_name");
+          const observed = await page.observe();
+          const evaluated = await page.evaluate("1");
+          let failure = null;
+          try {
+            await page.fillIdentity(sel("#broken"), "first_name");
+          } catch (err) {
+            failure = String(err && err.message);
+          }
+          return { title: observed.title, evaluated, failure };
+        `,
+        close: true,
+      });
+      expect(turn.ok).toBe(true);
+      expect(typed.map((t) => t.text)).toEqual(["Example", "Al Example"]);
+      const value = turn.value as { title: string; evaluated: unknown; failure: string | null };
+      expect(value.title).toContain("AMD sign-up:");
+      expect(value.failure).toContain("target_focus_failed");
+      const visible = JSON.stringify(turn);
+      expect(visible).not.toContain("Example");
+      // "Al" is too short for the output scrubber; the error path still redacts it.
+      expect(value.failure).not.toMatch(/\bAl\b/);
+    } finally {
+      await runtime.closeAll();
+      await broker.shutdown();
+    }
+  });
+
+  it("rejects a blank account instead of reusing the default account's profile", async () => {
+    const { broker, transport, typed } = startBroker([LEGAL]);
+    const runtime = new ReplToolRuntime(transport);
+    try {
+      const turn = await runtime.execute({
+        url: "https://www.amd.example/signup",
+        code: `
+          const sel = { kind: "selector", selector: "#firstName" };
+          await page.fillIdentity(sel, "first_name");
+          try {
+            return await page.fillIdentity(sel, "first_name", { account: "   " });
+          } catch (err) {
+            return { rejected: true };
+          }
+        `,
+        close: true,
+      });
+      expect(turn.ok).toBe(true);
+      expect(turn.value).toEqual({ rejected: true });
+      expect(typed).toHaveLength(1);
     } finally {
       await runtime.closeAll();
       await broker.shutdown();

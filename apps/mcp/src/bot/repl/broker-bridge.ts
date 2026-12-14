@@ -402,7 +402,7 @@ const fillIdentitySchema = z
     /** Caller-supplied value; always wins over the Google profile. */
     value: z.string().min(1).max(500).optional(),
     /** Google account email to read; defaults to the account the signup uses. */
-    account: z.string().min(3).max(320).optional(),
+    account: z.string().trim().min(3).max(320).optional(),
     /** Choose the value in a `<select>` instead of typing it. */
     select: z.boolean().optional(),
   })
@@ -3469,6 +3469,10 @@ export class ReplBrokerBridge {
                 }
                 value = outcome.value;
                 source = "google_profile";
+                // Scrub the value from later observe/evaluate output and
+                // errors, as for vault secrets (values under 3 characters are not
+                // registered; the catch below still redacts them from errors).
+                this.authority.ceremonyGate.registerSecretMarker(value);
               }
               const target = normalizeTarget(parsed.target);
               try {

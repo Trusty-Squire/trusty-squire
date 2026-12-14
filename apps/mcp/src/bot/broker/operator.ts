@@ -1997,9 +1997,13 @@ export class OperatorBroker implements BrokerTransportPort {
           signal: AbortSignal,
         ): Promise<GoogleProfileLookup> => {
           if (isEphemeral) return { status: "unavailable", reason: "ephemeral_context" };
-          const requestKey = request.account?.trim().toLowerCase() ?? "";
+          // Explicit accounts and the default choice never share a cache key.
+          const requestKey =
+            request.account !== undefined
+              ? `account:${request.account.trim().toLowerCase()}`
+              : "default";
           const cached = googleProfileCache.get(requestKey);
-          if (cached !== undefined) return { status: "ok", profile: cached };
+          if (cached !== undefined) return { status: "ok", profile: cached, complete: true };
           if (
             typeof driver.readProviderIdentities !== "function" ||
             typeof driver.readGoogleProfileIdentity !== "function"
@@ -2021,17 +2025,17 @@ export class OperatorBroker implements BrokerTransportPort {
               : {}),
           });
           if (!selected.ok) return { status: "unavailable", reason: selected.reason };
-          const accountKey = selected.account.email.toLowerCase();
+          const accountKey = `account:${selected.account.email.toLowerCase()}`;
           const known = googleProfileCache.get(accountKey);
           const lookup: GoogleProfileLookup =
             known !== undefined
-              ? { status: "ok", profile: known }
+              ? { status: "ok", profile: known, complete: true }
               : await driver.readGoogleProfileIdentity(selected.account, signal, {
                   ...(this.config.providerIdentityOrigins?.myAccountOrigin !== undefined
                     ? { myAccountOrigin: this.config.providerIdentityOrigins.myAccountOrigin }
                     : {}),
                 });
-          if (lookup.status === "ok") {
+          if (lookup.status === "ok" && lookup.complete) {
             googleProfileCache.set(accountKey, lookup.profile);
             googleProfileCache.set(requestKey, lookup.profile);
           }

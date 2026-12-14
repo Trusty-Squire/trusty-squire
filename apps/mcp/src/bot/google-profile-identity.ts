@@ -41,7 +41,12 @@ export type GoogleProfileUnavailableReason =
   | "profile_unreadable";
 
 export type GoogleProfileLookup =
-  | { readonly status: "ok"; readonly profile: GoogleProfileIdentity }
+  | {
+      readonly status: "ok";
+      readonly profile: GoogleProfileIdentity;
+      /** True when both profile pages were read; partial reads are not cached. */
+      readonly complete: boolean;
+    }
   | { readonly status: "unavailable"; readonly reason: GoogleProfileUnavailableReason };
 
 export type GoogleIdentityFillOutcome =
@@ -111,30 +116,96 @@ function collapse(text: string): string {
   return text.replace(/\s+/g, " ").trim();
 }
 
+/** A visible text run and the row (`<a>`, `<button>`, `<li>` or link/button
+ * role) that encloses it, or null for text outside any row. */
+export interface HtmlTextSegment {
+  readonly text: string;
+  readonly row: number | null;
+}
+
+const VOID_TAGS = new Set([
+  "area",
+  "base",
+  "br",
+  "col",
+  "embed",
+  "hr",
+  "img",
+  "input",
+  "link",
+  "meta",
+  "param",
+  "source",
+  "track",
+  "wbr",
+]);
+const ROW_TAGS = new Set(["a", "button", "li"]);
+const ROW_ROLES = new Set(["link", "button", "listitem"]);
+
 /** Visible text segments of an HTML document, in document order. */
-export function htmlTextSegments(html: string): string[] {
+export function htmlTextSegments(html: string): HtmlTextSegment[] {
   const body = html.replace(
     /<!--[\s\S]*?-->|<(script|style|head|template|noscript)\b[^>]*>[\s\S]*?<\/\1\s*>/gi,
     " ",
   );
-  const segments: string[] = [];
-  for (const piece of body.split(/<(?:[^>"']|"[^"]*"|'[^']*')*>/)) {
-    const text = collapse(decodeEntities(piece));
-    if (text.length > 0) segments.push(text);
+  const segments: HtmlTextSegment[] = [];
+  // Open elements: tag name and the row id they start, if they are a row.
+  const stack: Array<{ tag: string; row: number | null }> = [];
+  let nextRow = 0;
+  const currentRow = (): number | null => {
+    for (let i = stack.length - 1; i >= 0; i -= 1) {
+      const row = stack[i]!.row;
+      if (row !== null) return row;
+    }
+    return null;
+  };
+  const tagRe = /<(\/)?([a-zA-Z][a-zA-Z0-9:-]*)((?:[^>"']|"[^"]*"|'[^']*')*?)(\/?)>|<[^>]*>/g;
+  let cursor = 0;
+  const pushText = (raw: string) => {
+    const text = collapse(decodeEntities(raw));
+    if (text.length > 0) segments.push({ text, row: currentRow() });
+  };
+  for (const match of body.matchAll(tagRe)) {
+    const index = match.index ?? 0;
+    if (index > cursor) pushText(body.slice(cursor, index));
+    cursor = index + match[0].length;
+    const rawTag = match[2];
+    if (rawTag === undefined) continue;
+    const tag = rawTag.toLowerCase();
+    if (match[1] === "/") {
+      for (let i = stack.length - 1; i >= 0; i -= 1) {
+        if (stack[i]!.tag === tag) {
+          stack.length = i;
+          break;
+        }
+      }
+      continue;
+    }
+    if (match[4] === "/" || VOID_TAGS.has(tag)) continue;
+    const role = /\srole\s*=\s*["']?([a-z]+)/i.exec(match[3] ?? "")?.[1]?.toLowerCase();
+    const isRow = ROW_TAGS.has(tag) || (role !== undefined && ROW_ROLES.has(role));
+    stack.push({ tag, row: isRow ? nextRow++ : null });
   }
+  if (cursor < body.length) pushText(body.slice(cursor));
   return segments;
 }
 
-/** Values of the row labelled `label`, up to `max` segments, stopping at the next row label. */
-function rowValues(segments: readonly string[], label: string, max: number): string[] {
+/**
+ * Values of the row labelled `label`, up to `max` segments. Only text inside
+ * the same row element as the label counts, so headings and the help text
+ * around an empty row are never read as its value.
+ */
+function rowValues(segments: readonly HtmlTextSegment[], label: string, max: number): string[] {
   const wanted = label.toLowerCase();
   for (let i = 0; i < segments.length; i += 1) {
-    if (segments[i]!.toLowerCase() !== wanted) continue;
+    const labelSegment = segments[i]!;
+    if (labelSegment.row === null || labelSegment.text.toLowerCase() !== wanted) continue;
     const values: string[] = [];
     for (let j = i + 1; j < segments.length && values.length < max; j += 1) {
       const segment = segments[j]!;
-      if (ROW_LABELS.has(segment.toLowerCase())) break;
-      values.push(segment);
+      if (segment.row !== labelSegment.row) break;
+      if (ROW_LABELS.has(segment.text.toLowerCase())) break;
+      values.push(segment.text);
     }
     if (values.length > 0) return values;
   }
@@ -154,7 +225,7 @@ export type GoogleProfilePageParse =
   | { readonly state: "account_mismatch" }
   | {
       readonly state: "ok";
-      readonly segments: readonly string[];
+      readonly segments: readonly HtmlTextSegment[];
       readonly chipName: string | null;
     };
 
@@ -231,7 +302,9 @@ function countryNameIndex(): Map<string, string> {
   }
   const unitedStates = display.of("US") ?? "United States";
   const unitedKingdom = display.of("GB") ?? "United Kingdom";
-  for (const alias of ["usa", "u.s.a.", "united states of america"]) {
+  // Also a US state; an address ending in it does not name a country.
+  index.delete("georgia");
+  for (const alias of ["us", "u.s.", "usa", "u.s.a.", "united states of america"]) {
     index.set(alias, unitedStates);
   }
   for (const alias of ["uk", "u.k.", "great britain"]) {
@@ -303,6 +376,7 @@ export async function readGoogleProfileIdentity(
 
   return {
     status: "ok",
+    complete: namePage.state === "ok" && infoPage.state === "ok",
     profile: {
       email: account.email,
       legalName: setValue(rowValues(nameSegments, "Legal name", 1)[0]),
@@ -341,18 +415,23 @@ export function selectGoogleProfileAccount(input: {
   if (input.accounts.length === 1) return { ok: true, account: input.accounts[0]! };
   const preferred = byEmail(input.preferredEmail);
   if (preferred !== undefined) return { ok: true, account: preferred };
-  let latest: DiscoveredGoogleAccount | undefined;
+  // Connecting a multi-account profile records one timestamp for every account,
+  // so a tie for the latest sign-in is ambiguous, not a choice.
+  let latest: DiscoveredGoogleAccount[] = [];
   let latestMs = Number.NEGATIVE_INFINITY;
   for (const account of input.accounts) {
     const raw = input.signIns?.[account.email.toLowerCase()];
     const ms = raw !== undefined ? Date.parse(raw) : Number.NaN;
-    if (Number.isFinite(ms) && ms > latestMs) {
-      latest = account;
+    if (!Number.isFinite(ms)) continue;
+    if (ms > latestMs) {
+      latest = [account];
       latestMs = ms;
+    } else if (ms === latestMs) {
+      latest.push(account);
     }
   }
-  return latest !== undefined
-    ? { ok: true, account: latest }
+  return latest.length === 1
+    ? { ok: true, account: latest[0]! }
     : { ok: false, reason: "ambiguous_account" };
 }
 

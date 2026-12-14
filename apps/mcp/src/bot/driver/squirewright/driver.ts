@@ -3814,6 +3814,7 @@ export class SquirewrightDriver implements ReplDriverBackend {
     const deadline = signal
       ? AbortSignal.any([signal, AbortSignal.timeout(budgetMs)])
       : AbortSignal.timeout(budgetMs);
+    if (deadline.aborted) return { status: "unavailable", reason: "profile_unreadable" };
     const tab = await this.newPage({ background: true });
     const handle = { contextId: tab.handle.contextId, pageId: tab.handle.pageId };
     try {
