@@ -29,6 +29,7 @@ export {
   deriveRegistrableOrigin,
   normalizeCredentialHosts,
   normalizeCredentialLabel,
+  CredentialAlreadyExistsError,
   CredentialNotFoundError,
   CredentialFieldsChangedError,
   FieldExistsError,

@@ -1,10 +1,11 @@
-// CredentialVault — field-map model: upsert store, multi-field,
+// CredentialVault — field-map model: create-only store, multi-field,
 // labels, retrieve/reveal, proxy with enforced allowlist, rate limit.
 
 import { Buffer } from "node:buffer";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   AllowlistViolationError,
+  CredentialAlreadyExistsError,
   CredentialNotFoundError,
   CredentialVault,
   RestoreConflictError,
@@ -119,20 +120,22 @@ describe("store sets allowed_hosts from observed capture hosts", () => {
     expect(entry.allowed_hosts).toEqual(["api.quirkly.dev"]);
   });
 
-  it("re-storing cannot change an existing credential's allowlist", async () => {
-    const { vault } = makeVault();
+  it("re-storing cannot overwrite or change an existing credential's allowlist", async () => {
+    const { vault, store } = makeVault();
     // First store: unknown service, no observed host → empty allowlist.
     const a = await vault.store(storeInput({ service: "Quirkly", fields: { value: "sk_1" } }));
     expect(a.allowed_hosts).toEqual([]);
-    const b = await vault.store(
-      storeInput({
-        service: "Quirkly",
-        fields: { value: "sk_2" },
-        observed_hosts: ["api.quirkly.dev"],
-      }),
-    );
-    expect(b.reference).toBe(a.reference);
-    expect(b.allowed_hosts).toEqual([]);
+    await expect(
+      vault.store(
+        storeInput({
+          service: "Quirkly",
+          fields: { value: "sk_2" },
+          observed_hosts: ["api.quirkly.dev"],
+        }),
+      ),
+    ).rejects.toThrow(CredentialAlreadyExistsError);
+    const current = await store.findActive(a.reference);
+    expect(current?.allowed_hosts).toEqual([]);
   });
 });
 
@@ -239,75 +242,51 @@ describe("proxy audit failure mode", () => {
   });
 });
 
-describe("upsert (store overwrites by service+label)", () => {
-  it("re-storing the same service+label overwrites in place (same reference)", async () => {
-    const { vault } = makeVault();
-    const a = await vault.store(storeInput({ fields: { value: "sk_old" } }));
-    const b = await vault.store(storeInput({ fields: { value: "sk_new" } }));
-    expect(b.updated).toBe(true);
-    expect(b.reference).toBe(a.reference);
+describe("create-only store (refuses silent overwrites by service+label)", () => {
+  it("re-storing the same service+label throws CredentialAlreadyExistsError without overwriting", async () => {
+    const { vault, store, audit } = makeVault();
+    const a = await vault.store(
+      storeInput({
+        service: "Lulu.com",
+        fields: { "Client id": "sandbox-id", "Client secret": "sandbox-secret" },
+        observed_hosts: ["api.sandbox.lulu.com"],
+      }),
+    );
+    await expect(
+      vault.store(
+        storeInput({
+          service: "lulu.com",
+          fields: { "Client id": "prod-id", "Client secret": "prod-secret" },
+          observed_hosts: ["api.lulu.com"],
+        }),
+      ),
+    ).rejects.toThrow(CredentialAlreadyExistsError);
+
+    expect(await store.listByAccount(ACCOUNT)).toHaveLength(1);
     const fields = await vault.retrieve(a.reference, "user:read", assertion());
-    expect(fields).toEqual({ value: "sk_new" });
+    expect(fields).toEqual({ "Client id": "sandbox-id", "Client secret": "sandbox-secret" });
+    expect(audit.events.filter((e) => e.type === VAULT_AUDIT_TYPES.rotated)).toHaveLength(0);
   });
 
-  it("concurrent first stores converge on the database-owned slot", async () => {
+  it("concurrent first stores let one win and reject the other with CredentialAlreadyExistsError", async () => {
     const { vault, store } = makeVault();
-    const results = await Promise.all([
+    const results = await Promise.allSettled([
       vault.store(storeInput({ fields: { value: "sk_first" } })),
       vault.store(storeInput({ fields: { value: "sk_second" } })),
     ]);
-    expect(new Set(results.map((result) => result.reference)).size).toBe(1);
-    expect(results.filter((result) => result.updated)).toHaveLength(1);
+    const fulfilled = results.filter((r) => r.status === "fulfilled");
+    const rejected = results.filter((r) => r.status === "rejected");
+    expect(fulfilled).toHaveLength(1);
+    expect(rejected).toHaveLength(1);
+    expect((rejected[0] as PromiseRejectedResult).reason).toBeInstanceOf(
+      CredentialAlreadyExistsError,
+    );
     expect(await store.listByAccount(ACCOUNT)).toHaveLength(1);
-    expect(await vault.retrieve(results[0]!.reference, "user:read", assertion())).toMatchObject({
+    const winner = (fulfilled[0] as PromiseFulfilledResult<{ reference: string; updated: boolean }>)
+      .value;
+    expect(winner.updated).toBe(false);
+    expect(await vault.retrieve(winner.reference, "user:read", assertion())).toMatchObject({
       value: expect.stringMatching(/^sk_(first|second)$/),
-    });
-  });
-
-  it("overwrite preserves allowed_hosts the user edited", async () => {
-    const { vault, store } = makeVault();
-    const a = await vault.store(storeInput());
-    const current = (await store.findActive(a.reference))!;
-    await store.updateMetadata(
-      a.reference,
-      {
-        label: current.label,
-        allowed_hosts: current.allowed_hosts,
-        metadata: current.metadata,
-      },
-      { allowed_hosts: ["custom.example.com"] },
-    );
-    const b = await vault.store(storeInput({ fields: { value: "sk_new" } }));
-    expect(b.allowed_hosts).toEqual(["custom.example.com"]);
-  });
-
-  it("overwrite rotates the secret without unsigned metadata changes", async () => {
-    const { vault, store } = makeVault();
-    const a = await vault.store(
-      storeInput({
-        type: "api_key",
-        metadata: { auth_shape: "bearer" },
-      }),
-    );
-    await vault.store(
-      storeInput({
-        fields: { login: "ada@example.com", password: "correct-horse" },
-        type: "username_password",
-        env_var_suggestion: "EXAMPLE_LOGIN",
-        metadata: {
-          auth_strategy: "username_password",
-          signin_url: "https://app.example.com/login",
-          login_hosts: ["app.example.com"],
-        },
-      }),
-    );
-    const [row] = await store.listByAccount(ACCOUNT);
-    expect(row?.reference).toBe(a.reference);
-    expect(row?.type).toBe("api_key");
-    expect(row?.env_var_suggestion).toBeNull();
-    expect(row?.metadata).toEqual({
-      service: "OpenAI",
-      auth_shape: "bearer",
     });
   });
 

@@ -957,15 +957,16 @@ describe("passkey-gated fetch_credential", () => {
     const approval = (await createFetch({ reference })).json() as { approval_id: string };
     expect((await approve(approval.approval_id)).statusCode).toBe(200);
 
-    // A rotation renames the field the human signed for out of existence.
+    // An explicit web rotation renames the field the human signed for out of existence.
+    const stored = await deps.credentialStore.findActive(reference);
+    expect(stored).not.toBeNull();
     const rotated = await server.inject({
-      method: "POST",
-      url: "/v1/vault/credentials",
-      headers: { authorization: `Bearer ${agentToken}` },
-      payload: { service: "OpenAI", fields: { renamed_value: "sk-live-rotated-and-renamed" } },
+      method: "PATCH",
+      url: `/v1/vault/credentials/${stored!.id}`,
+      headers: { cookie: await webCookie(), "content-type": "application/json" },
+      payload: { fields: { renamed_value: "sk-live-rotated-and-renamed" } },
     });
     expect(rotated.statusCode).toBe(200);
-    expect((rotated.json() as { reference: string }).reference).toBe(reference);
 
     const delivered = await resume(approval.approval_id);
     expect(delivered.statusCode).toBe(409);

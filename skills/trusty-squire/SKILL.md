@@ -171,9 +171,9 @@ Outside `repl`, use the direct MCP vault tools:
 
 - `list_credentials` — inspect stored credential metadata (`reference`, `service`,
   `label`, `field_names`, `allowed_hosts`). Never returns secret values.
-- `store_credential` — save or rotate a secret (auto-call whenever the user
+- `store_credential` — save a new secret (auto-call whenever the user
   pastes a secret-shaped token like `sk-...`, `ghp_...`, `AKIA...`, `eyJ...` into
-  chat).
+  chat; pass a distinct `label` if the service already has an entry — never overwrites).
 - `use_credential` — make an authenticated HTTP request using `${SECRET}`,
   `${SECRET.<field>}`, or `${SECRET_JSON}` placeholders (or `query` for
   query-string keys). The server injects the secret on allowed hosts and returns

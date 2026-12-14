@@ -102,7 +102,7 @@ Vault routing:
   on allowed_hosts). Server injects the secret and returns only the upstream response.
 - Change allowed_hosts/login_hosts/name → edit_credential; remove → delete_credential.
   Both return a passkey approval link first; resume with action="resume" + approval_id.
-- Rotate a secret → call store_credential again (overwrites).
+- Extra key for a service → pass a distinct label (no overwrites).
 - Raw values reach you only via fetch_credential (or vault.reveal in repl) after
   passkey approval, and live in your transcript forever. Use them only when plaintext
   must land somewhere you control (GitHub Actions secret, .env, config) with no proxy

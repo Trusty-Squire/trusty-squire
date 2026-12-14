@@ -215,15 +215,16 @@ describe("E2E #1 — install → signup → vault data path", () => {
     ).json() as { reference: string; duplicate_of?: unknown };
     expect(original.duplicate_of).toBeUndefined();
 
-    const sameSlot = (
-      await save(token, {
-        service: "Openrouter",
-        fields: { api_key: "shared-test-value", other: "original-only" },
-      })
-    ).json() as { reference: string; updated: boolean; duplicate_of?: unknown };
-    expect(sameSlot.reference).toBe(original.reference);
-    expect(sameSlot.updated).toBe(true);
-    expect(sameSlot.duplicate_of).toBeUndefined();
+    const sameSlotResponse = await save(token, {
+      service: "Openrouter",
+      fields: { api_key: "shared-test-value", other: "original-only" },
+    });
+    expect(sameSlotResponse.statusCode).toBe(409);
+    expect(sameSlotResponse.json()).toMatchObject({
+      error: "credential_already_exists",
+      service: "Openrouter",
+      label: "default",
+    });
 
     const distinct = (await save(token, { service: "Distinct", value: "different-value" })).json();
     expect(distinct.duplicate_of).toBeUndefined();
@@ -254,16 +255,20 @@ describe("E2E #1 — install → signup → vault data path", () => {
     expect(copy.hint).toContain("use_credential");
     expect(JSON.stringify(copy)).not.toContain("shared-test-value");
 
-    const rotation = await save(token, { service: "Openrouter", value: "new-value" });
-    expect(rotation.statusCode).toBe(200);
-    const rotated = rotation.json() as {
+    const distinctLabel = await save(token, {
+      service: "Openrouter",
+      label: "rotated",
+      value: "new-value",
+    });
+    expect(distinctLabel.statusCode).toBe(201);
+    const createdDistinct = distinctLabel.json() as {
       reference: string;
       updated: boolean;
       duplicate_of?: unknown;
     };
-    expect(rotated.reference).toBe(original.reference);
-    expect(rotated.updated).toBe(true);
-    expect(rotated.duplicate_of).toBeUndefined();
+    expect(createdDistinct.reference).not.toBe(original.reference);
+    expect(createdDistinct.updated).toBe(false);
+    expect(createdDistinct.duplicate_of).toBeUndefined();
 
     const lookup = vi
       .spyOn(h.deps.credentialStore, "listByAccount")
@@ -298,11 +303,11 @@ describe("E2E #1 — install → signup → vault data path", () => {
     expect(second.statusCode).toBe(201);
     expect(second.json()).not.toHaveProperty("duplicate_of");
 
-    const matchingPassword = await save("Login B", {
+    const matchingPassword = await save("Login B (shared)", {
       email: "shared@example.test",
       password: "first-password-123",
     });
-    expect(matchingPassword.statusCode).toBe(200);
+    expect(matchingPassword.statusCode).toBe(201);
     expect(matchingPassword.json().duplicate_of).toEqual([
       { service: "Login A", label: "default", reference: first.reference },
     ]);

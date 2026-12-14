@@ -6,9 +6,11 @@ import { isIP } from "node:net";
 // An entry is unique per (account, service, label) and holds a MAP of
 // named secret fields (AWS = {access_key_id, secret_access_key};
 // a lone key = {value}). The ciphertext encrypts JSON.stringify(fields);
-// field NAMES are stored plaintext (they aren't secret). `store` is an
-// UPSERT: re-storing the same (service,label) overwrites the fields —
-// that IS rotation, so there's no separate rotate verb.
+// field NAMES are stored plaintext (they aren't secret). `store` is
+// create-only: storing a second entry with the same (service, label) is
+// rejected with CredentialAlreadyExistsError so callers must choose a
+// distinct label instead of silently overwriting an existing secret.
+// Explicit web rotation uses `replaceFields`.
 //
 // The secret is NEVER returned to an agent. `use_credential` injects
 // fields server-side via ${SECRET} / ${SECRET.<field>} and returns only
@@ -231,7 +233,7 @@ export interface VaultEntry {
   field_names: string[];
   allowed_hosts: string[];
   created_at: string;
-  // false on first create, true when an existing entry was overwritten.
+  // Always false on create; retained in the response shape for compatibility.
   updated: boolean;
 }
 
@@ -416,6 +418,23 @@ export class FieldExistsError extends Error {
     this.name = "FieldExistsError";
   }
 }
+// Store refused: an active credential already occupies this (account, service,
+// label) slot. Creating a credential never silently overwrites an existing one;
+// callers must choose a distinct label (e.g. "sandbox" or "prod") or use the
+// explicit rotate flow on the existing entry. API maps to 409.
+export class CredentialAlreadyExistsError extends Error {
+  constructor(
+    public readonly service: string,
+    public readonly label: string,
+    message?: string,
+  ) {
+    super(
+      message ??
+        `a credential for "${service}" with label "${label}" already exists; choose a distinct label`,
+    );
+    this.name = "CredentialAlreadyExistsError";
+  }
+}
 // Restore refused: an active credential already occupies this entry's
 // (service, label) slot, so undeleting would create a duplicate active
 // twin and break the one-active-per-(account,service,label) invariant.
@@ -492,8 +511,10 @@ export class CredentialVault implements VaultClient {
   }
 
   // Upsert by (account, service, label). Creates on first write;
-  // overwrites the field set (= rotation) on subsequent writes, keeping
-  // the existing reference, allowed_hosts, and label.
+  // Create-only per (account, service, label). Storing into an already-occupied
+  // slot throws CredentialAlreadyExistsError instead of silently overwriting
+  // the existing secret. Callers holding multiple keys for one service must
+  // pass a distinct label (e.g. "sandbox" vs "prod").
   async store(input: VaultStoreInput): Promise<VaultEntry> {
     const label = normalizeCredentialLabel(input.label ?? DEFAULT_LABEL);
     if (label === null) throw new Error("credential label must be 1-60 characters");
@@ -510,30 +531,7 @@ export class CredentialVault implements VaultClient {
     );
 
     if (existing !== null) {
-      const env = await this.encryptFields(existing.reference, input.account_id, input.fields);
-      await this.deps.store.replaceSecret(existing.reference, {
-        ...env,
-        field_names: fieldNames,
-        rotatedAt: now,
-      });
-      await this.recordAudit(input.account_id, VAULT_AUDIT_TYPES.rotated, {
-        reference: existing.reference,
-        requester: "user",
-        ...(input.audit_attribution !== undefined
-          ? { attribution: input.audit_attribution, purpose: input.audit_attribution.purpose }
-          : {}),
-        service: input.service,
-        label,
-      });
-      return {
-        reference: existing.reference,
-        service: input.service,
-        label,
-        field_names: fieldNames,
-        allowed_hosts: existing.allowed_hosts,
-        created_at: existing.created_at.toISOString(),
-        updated: true,
-      };
+      throw new CredentialAlreadyExistsError(input.service, label);
     }
 
     const reference = `vault://${input.account_id}/${input.subscription_id}/${ulid()}`;
@@ -564,40 +562,7 @@ export class CredentialVault implements VaultClient {
       await this.deps.store.insert(record);
     } catch (error) {
       if (error instanceof CredentialSlotConflictError) {
-        const winner = await this.deps.store.findActiveByServiceLabel(
-          input.account_id,
-          input.service,
-          label,
-        );
-        if (winner === null) throw new RestoreConflictError(reference, input.service, label);
-        const winnerEnv = await this.encryptFields(
-          winner.reference,
-          input.account_id,
-          input.fields,
-        );
-        await this.deps.store.replaceSecret(winner.reference, {
-          ...winnerEnv,
-          field_names: fieldNames,
-          rotatedAt: now,
-        });
-        await this.recordAudit(input.account_id, VAULT_AUDIT_TYPES.rotated, {
-          reference: winner.reference,
-          requester: "user",
-          ...(input.audit_attribution !== undefined
-            ? { attribution: input.audit_attribution, purpose: input.audit_attribution.purpose }
-            : {}),
-          service: input.service,
-          label,
-        });
-        return {
-          reference: winner.reference,
-          service: input.service,
-          label,
-          field_names: fieldNames,
-          allowed_hosts: winner.allowed_hosts,
-          created_at: winner.created_at.toISOString(),
-          updated: true,
-        };
+        throw new CredentialAlreadyExistsError(input.service, label);
       }
       throw error;
     }
@@ -672,8 +637,13 @@ export class CredentialVault implements VaultClient {
       };
     };
     if (existing !== null) return await receipt(existing);
-    if (await this.deps.store.findActiveByServiceLabel(input.account_id, input.service, label))
-      throw new Error("capture refuses to rotate an existing credential; choose a fresh label");
+    if (await this.deps.store.findActiveByServiceLabel(input.account_id, input.service, label)) {
+      throw new CredentialAlreadyExistsError(
+        input.service,
+        label,
+        "capture refuses to rotate an existing credential; choose a fresh label",
+      );
+    }
     const now = this.now();
     const encrypted = await this.encryptFields(reference, input.account_id, input.fields);
     const record: CredentialRecord = {
@@ -700,6 +670,13 @@ export class CredentialVault implements VaultClient {
     } catch (error) {
       const winner = await this.deps.store.findActive(reference);
       if (winner !== null) return await receipt(winner);
+      if (error instanceof CredentialSlotConflictError) {
+        throw new CredentialAlreadyExistsError(
+          input.service,
+          label,
+          "capture refuses to rotate an existing credential; choose a fresh label",
+        );
+      }
       throw error;
     }
     return await receipt(record);

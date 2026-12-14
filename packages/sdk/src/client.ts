@@ -313,7 +313,7 @@ export class ApiClient {
     return this.get<{ credentials: VaultCredentialSummary[] }>("/v1/vault/credentials");
   }
 
-  /** Create, or overwrite by service+label. The value goes in and never comes back. */
+  /** Create a credential for (service, label). Rejects with 409 if that slot already exists; pass a distinct label instead of overwriting. */
   async storeCredential(input: {
     write_id?: string;
     service: string;
