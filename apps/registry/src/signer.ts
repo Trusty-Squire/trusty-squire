@@ -1,20 +1,16 @@
-// Ed25519 signer for Skills and playbooks. Signs canonical-bytes of the
-// Skill JSON; the published `signature` field is base64url-encoded.
+// Ed25519 signer for playbooks. Signs canonical JSON bytes; the published
+// `signature` field is base64url-encoded.
 //
-// Key material lives in env vars as base64url-encoded DER (PKCS8 for
-// private, SPKI for public). This matches what
-// `crypto.generateKeyPairSync('ed25519')` produces directly via
-// `.export({ format: 'der', type: 'pkcs8' / 'spki' })`.
+// Key material lives in env vars as base64url-encoded PKCS8 DER, matching what
+// `crypto.generateKeyPairSync('ed25519')` produces via
+// `.export({ format: 'der', type: 'pkcs8' })`.
 //
-// The env var name is `ADAPTER_SIGNING_PRIVATE_KEY` (and the class
-// keeps the historical `ManifestSigner` name) — both predate the 0.8
-// native-provision sunset, but renaming them now would require a
-// fly-secrets dance.
+// The env var name is `ADAPTER_SIGNING_PRIVATE_KEY` (and the class keeps the
+// historical `ManifestSigner` name) to avoid a fly-secrets rename.
 
 import { Buffer } from "node:buffer";
-import { createPrivateKey, createPublicKey, sign as nodeSign, verify as nodeVerify, type KeyObject } from "node:crypto";
+import { createPrivateKey, sign as nodeSign, type KeyObject } from "node:crypto";
 import canonicalize from "canonicalize";
-import type { Skill } from "@trusty-squire/skill-schema";
 
 export class SignerConfigError extends Error {
   constructor(message: string) {
@@ -59,10 +55,6 @@ export class ManifestSigner {
     return new ManifestSigner(privateKey, signedBy);
   }
 
-  signSkill(skill: Skill): SignedManifestEnvelope {
-    return this.signPayload(skill);
-  }
-
   signPayload(payload: object): SignedManifestEnvelope {
     const bytes = canonicalBytes(payload);
     const sig = nodeSign(null, bytes, this.privateKey);
@@ -71,36 +63,6 @@ export class ManifestSigner {
       signed_at: new Date().toISOString(),
       signed_by: this.signedBy,
     };
-  }
-}
-
-// Verify the signature on a published Skill. Used by the registry's
-// POST /skills route when SKILL_VERIFY_PUBLIC_KEY is configured.
-// Returns false for any failure path (malformed key, malformed
-// signature, mismatch) — never throws, so the route can fall through
-// cleanly to a 401 response.
-export function verifySkillSignature(
-  skill: Skill,
-  signatureB64: string,
-  publicKeyB64: string,
-): boolean {
-  const der = Buffer.from(publicKeyB64, "base64url");
-  let pub: KeyObject;
-  try {
-    pub = createPublicKey({ key: der, format: "der", type: "spki" });
-  } catch {
-    return false;
-  }
-  let sig: Buffer;
-  try {
-    sig = Buffer.from(signatureB64, "base64url");
-  } catch {
-    return false;
-  }
-  try {
-    return nodeVerify(null, canonicalBytes(skill), pub, sig);
-  } catch {
-    return false;
   }
 }
 

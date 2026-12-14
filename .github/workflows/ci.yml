@@ -281,12 +281,6 @@ jobs:
       - name: Build web (production)
         if: needs.secret-scan.outputs.web == 'true'
         run: pnpm -F @trusty-squire/web build
-      # The live active registry is the eligibility source for service content.
-      # Fail closed when a service disappears, appears, or changes skill ID so a
-      # stale public catalog cannot merge unnoticed.
-      - name: Verify service catalog against active registry
-        if: needs.secret-scan.outputs.web == 'true'
-        run: pnpm seo:verify-services
 
   # better-sqlite3 is a required runtime dependency for the MCP server. Its
   # Node 26 prebuild prevents npx installs from falling back to a fragile

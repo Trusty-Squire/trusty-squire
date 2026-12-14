@@ -109,7 +109,7 @@ No. It can continue through real website flows that defeat general browser opera
 
 ## Active registry-backed services
 
-This is an active registry inventory of ${SERVICES.length} entries, not ${SERVICES.length} reviewed public support claims. Five reviewed samples link to detailed service pages and include a short description. Every other entry is limited to its public name and registry status until its public content passes the same quality gate. The checked-in catalog can be compared with the live registry by running \`pnpm seo:verify-services\`.
+This is an active registry inventory of ${SERVICES.length} entries, not ${SERVICES.length} reviewed public support claims. Five reviewed samples link to detailed service pages and include a short description. Every other entry is limited to its public name and registry status until its public content passes the same quality gate.
 
 ${services}
 

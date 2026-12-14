@@ -40,10 +40,8 @@ RUN pnpm install --frozen-lockfile --shamefully-hoist
 # not collide with other workspace Prisma schemas.
 RUN pnpm -F @trusty-squire/registry exec prisma generate --schema=/app/apps/registry/prisma/schema.prisma
 
-# Build the skill-schema first (registry depends on its compiled
-# output for schema validation), then registry itself. The
-# `...` filter syntax includes dependencies.
-RUN pnpm --filter @trusty-squire/registry... build
+# Build the registry server.
+RUN pnpm --filter @trusty-squire/registry build
 
 ENV NODE_ENV=production
 
