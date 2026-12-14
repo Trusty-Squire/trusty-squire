@@ -7,6 +7,8 @@ import { join, dirname } from "node:path";
 import { homedir, userInfo } from "node:os";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import {
+  DEFAULT_MANAGER_TIMEOUT_MS,
+  SERVICE_LIFECYCLE_TIMEOUT_MS,
   brokerServiceName,
   durableBrokerEntry,
   installBrokerService,
@@ -17,6 +19,8 @@ import {
   type BrokerServiceConfig,
 } from "../broker-service.js";
 import { VERSION } from "../../version.js";
+import { COOKIE_FLUSH_HOLD_MS } from "../../bot/cookie-journal.js";
+import { shutdownDeadlineMs } from "../../server.js";
 import { defaultBrokerSocket, liveUnixSocket, probeBrokerServingVersion } from "../../bot/broker/discovery.js";
 import { ensureOnDemandBroker, userServiceManagerAvailable } from "../../bot/broker/on-demand.js";
 import {
@@ -1334,4 +1338,182 @@ it("preserves npx dependencies outside the cache and works after cache removal",
       "utf8",
     ),
   ).toContain("module.exports");
+});
+
+it("Reproduction broker-restart-timeout: gives Linux lifecycle commands a 60s timeout above the 30s shutdown budget while keeping 15s for queries and reloads", async () => {
+  const renderedUnit = renderSystemdBroker(fixture());
+  const stopSecMatch = /^TimeoutStopSec=(\d+)$/m.exec(renderedUnit);
+  expect(stopSecMatch).not.toBeNull();
+  const timeoutStopMs = Number(stopSecMatch![1]) * 1000;
+  const maxShutdownBudgetMs = Math.max(timeoutStopMs, COOKIE_FLUSH_HOLD_MS, shutdownDeadlineMs());
+
+  // 1. Fresh install with a stale Linux unit: exercises disable --now, stop, reset-failed, daemon-reload, show, list-unit-files, enable --now.
+  const systemdDir = join(process.env.XDG_CONFIG_HOME!, "systemd", "user");
+  const staleUnit = "trusty-squire-broker-55dc78778076a2d0.service";
+  await mkdir(systemdDir, { recursive: true });
+  await writeFile(join(systemdDir, staleUnit), "# stale\n");
+  let staleDisabled = false;
+  vi.mocked(execFileSync).mockImplementation((_command, args) => {
+    if (args?.includes("disable") && args.includes(staleUnit)) {
+      staleDisabled = true;
+      return "";
+    }
+    if (args?.includes("list-unit-files")) {
+      return staleDisabled ? "" : `${staleUnit} enabled enabled\n`;
+    }
+    if (args?.includes("show") && args.includes("--all")) {
+      return `Id=${staleUnit}\nActiveState=active\nEnvironment=TRUSTY_SQUIRE_PROFILE_DIR=${profile}\n`;
+    }
+    return "";
+  });
+  await installBrokerService(profile);
+
+  const expectTimeout = (
+    command: string,
+    matcher: (args: readonly string[]) => boolean,
+    expectedTimeout: number,
+  ) => {
+    const matched = vi
+      .mocked(execFileSync)
+      .mock.calls.filter(
+        ([cmd, args]) => cmd === command && Array.isArray(args) && matcher(args),
+      );
+    expect(matched.length).toBeGreaterThan(0);
+    for (const [, , opts] of matched) {
+      expect(opts).toEqual(expect.objectContaining({ timeout: expectedTimeout }));
+    }
+  };
+
+  expect(DEFAULT_MANAGER_TIMEOUT_MS).toBe(15_000);
+  expect(SERVICE_LIFECYCLE_TIMEOUT_MS).toBe(60_000);
+  expect(SERVICE_LIFECYCLE_TIMEOUT_MS).toBeGreaterThan(maxShutdownBudgetMs);
+  expectTimeout(
+    "systemctl",
+    (args) => args[1] === "disable" && args[2] === "--now" && args[3] === staleUnit,
+    SERVICE_LIFECYCLE_TIMEOUT_MS,
+  );
+  expectTimeout(
+    "systemctl",
+    (args) => args[1] === "stop" && args[2] === staleUnit,
+    SERVICE_LIFECYCLE_TIMEOUT_MS,
+  );
+  expectTimeout(
+    "systemctl",
+    (args) => args[1] === "enable" && args[2] === "--now" && args[3] === "trusty-squire-broker.service",
+    SERVICE_LIFECYCLE_TIMEOUT_MS,
+  );
+  expectTimeout(
+    "systemctl",
+    (args) => args[1] === "reset-failed" && args[2] === staleUnit,
+    DEFAULT_MANAGER_TIMEOUT_MS,
+  );
+  expectTimeout("systemctl", (args) => args[1] === "daemon-reload", DEFAULT_MANAGER_TIMEOUT_MS);
+  expectTimeout("systemctl", (args) => args[1] === "show", DEFAULT_MANAGER_TIMEOUT_MS);
+  expectTimeout("systemctl", (args) => args[1] === "list-unit-files", DEFAULT_MANAGER_TIMEOUT_MS);
+
+  // 2. Active broker upgrade: exercises systemctl --user restart and daemon-reload/show/list-unit-files.
+  const unitPath = join(systemdDir, "trusty-squire-broker.service");
+  await writeFile(
+    unitPath,
+    renderSystemdBroker({
+      name: "trusty-squire-broker",
+      node: process.execPath,
+      entry: "/old/1.0.0/dist/bin.js",
+      environment: {
+        HOME: homedir(),
+        TRUSTY_SQUIRE_PROFILE_DIR: profile,
+        TRUSTY_SQUIRE_BROKER_VERSION: "1.0.0",
+      },
+    }),
+  );
+  vi.mocked(execFileSync)
+    .mockReset()
+    .mockReturnValue(
+      `Id=trusty-squire-broker.service\nActiveState=active\nEnvironment=TRUSTY_SQUIRE_PROFILE_DIR=${profile} TRUSTY_SQUIRE_BROKER_VERSION=1.0.0\n`,
+    );
+  await installBrokerService(profile);
+
+  expectTimeout(
+    "systemctl",
+    (args) => args[1] === "restart" && args[2] === "trusty-squire-broker.service",
+    SERVICE_LIFECYCLE_TIMEOUT_MS,
+  );
+  expectTimeout("systemctl", (args) => args[1] === "daemon-reload", DEFAULT_MANAGER_TIMEOUT_MS);
+  expectTimeout("systemctl", (args) => args[1] === "show", DEFAULT_MANAGER_TIMEOUT_MS);
+  expectTimeout("systemctl", (args) => args[1] === "list-unit-files", DEFAULT_MANAGER_TIMEOUT_MS);
+});
+
+it("Reproduction broker-restart-timeout: gives macOS launchctl bootout and kickstart a 60s timeout while keeping 15s for list/bootstrap/enable", async () => {
+  Object.defineProperty(process, "platform", { value: "darwin" });
+  const name = brokerServiceName(profile);
+  const plistPath = join(homedir(), "Library", "LaunchAgents", `ai.trustysquire.${name}.plist`);
+  const stalePlist = join(
+    homedir(),
+    "Library",
+    "LaunchAgents",
+    "ai.trustysquire.trusty-squire-broker-55dc78778076a2d0.plist",
+  );
+  await mkdir(dirname(plistPath), { recursive: true });
+  await writeFile(
+    plistPath,
+    renderLaunchdBroker({
+      name,
+      node: process.execPath,
+      entry: "/old-version/dist/bin.js",
+      environment: {
+        HOME: homedir(),
+        TRUSTY_SQUIRE_PROFILE_DIR: profile,
+        TRUSTY_SQUIRE_BROKER_VERSION: "1.0.0",
+      },
+    }),
+  );
+  await writeFile(stalePlist, "<plist/>\n");
+  const domain = `gui/${process.getuid?.()}`;
+  const target = `${domain}/ai.trustysquire.${name}`;
+  const staleTarget = `${domain}/ai.trustysquire.trusty-squire-broker-55dc78778076a2d0`;
+  const bootedOut = new Set<string>();
+  vi.mocked(execFileSync).mockImplementation((_command, args) => {
+    if (args?.[0] === "list") return `100\t0\tai.trustysquire.${name}\n`;
+    if (args?.[0] === "bootout" && args[1]) {
+      bootedOut.add(args[1]);
+      return "";
+    }
+    if (args?.[0] === "print" && args[1]) {
+      if (bootedOut.has(args[1])) throw new Error("Could not find service");
+      return "state = running\n";
+    }
+    return "";
+  });
+  await installBrokerService(profile);
+
+  const expectTimeout = (
+    matcher: (args: readonly string[]) => boolean,
+    expectedTimeout: number,
+  ) => {
+    const matched = vi
+      .mocked(execFileSync)
+      .mock.calls.filter(
+        ([cmd, args]) => cmd === "launchctl" && Array.isArray(args) && matcher(args),
+      );
+    expect(matched.length).toBeGreaterThan(0);
+    for (const [, , opts] of matched) {
+      expect(opts).toEqual(expect.objectContaining({ timeout: expectedTimeout }));
+    }
+  };
+
+  expectTimeout(
+    (args) => args[0] === "bootout" && args[1] === staleTarget,
+    SERVICE_LIFECYCLE_TIMEOUT_MS,
+  );
+  expectTimeout(
+    (args) => args[0] === "bootout" && args[1] === target,
+    SERVICE_LIFECYCLE_TIMEOUT_MS,
+  );
+  expectTimeout(
+    (args) => args[0] === "kickstart" && args[1] === target,
+    SERVICE_LIFECYCLE_TIMEOUT_MS,
+  );
+  expectTimeout((args) => args[0] === "list", DEFAULT_MANAGER_TIMEOUT_MS);
+  expectTimeout((args) => args[0] === "bootstrap" && args[1] === domain, DEFAULT_MANAGER_TIMEOUT_MS);
+  expectTimeout((args) => args[0] === "enable" && args[1] === target, DEFAULT_MANAGER_TIMEOUT_MS);
 });
