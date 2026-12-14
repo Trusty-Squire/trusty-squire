@@ -18,8 +18,8 @@ import {
   symlinkSync,
 } from "node:fs";
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
-import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { homedir, userInfo } from "node:os";
+import { dirname, isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { VERSION } from "../version.js";
 import { isPidAlive } from "../bot/profile.js";
@@ -947,7 +947,32 @@ export function patchExternalLaunchdPlist(prior: string, config: BrokerServiceCo
   return updated.endsWith("\n") ? updated : `${updated}\n`;
 }
 
-function parseSystemdEnvFromFile(text: string): Record<string, string> {
+function normalizeBrokerSocketPath(raw: string, home: string, profile: string): string {
+  // Older installers repeatedly escaped the leading %h on each upgrade.
+  const socket = raw.replace(/^%+h\//, () => home + "/");
+  return isAbsolute(socket) && !socket.includes("\0") && !socket.endsWith("/")
+    ? socket
+    : defaultBrokerSocket(profile);
+}
+
+function systemdUserRuntimeDir(): string {
+  const uid = String(process.getuid!());
+  // The environment exported to services can differ from the user's runtime directory.
+  try {
+    const path = run("loginctl", ["show-user", uid, "-p", "RuntimePath", "--value"]).trim();
+    if (isAbsolute(path)) return path;
+  } catch {
+    // A standalone user manager can run without logind.
+  }
+  return `/run/user/${uid}`;
+}
+
+function parseSystemdEnvFromFile(
+  text: string,
+  home: string,
+  unit: ManagedBrokerUnit | undefined,
+): Record<string, string> {
+  let runtimeDir: string | undefined;
   const env: Record<string, string> = {};
   let inService = false;
   for (const line of unfoldSystemdLines(text)) {
@@ -964,7 +989,35 @@ function parseSystemdEnvFromFile(text: string): Record<string, string> {
     }
     for (const word of splitSystemdWords(raw)) {
       const eq = word.indexOf("=");
-      if (eq > 0) env[word.slice(0, eq)] = word.slice(eq + 1);
+      if (eq <= 0) continue;
+      const key = word.slice(0, eq);
+      const value = word.slice(eq + 1);
+      // For an unchanged unit, systemd has already resolved %t against its own runtime prefix.
+      const loaded = unit?.environment[key];
+      if (
+        !unit?.needDaemonReload &&
+        loaded && isAbsolute(loaded) &&
+        value.replaceAll("%%", "").includes("%t")
+      ) {
+        env[key] = loaded;
+        continue;
+      }
+      env[key] = value.replace(/%[%htuU]/g, (token) => {
+        switch (token) {
+          case "%%":
+            return "%";
+          case "%h":
+            return home;
+          case "%t":
+            return (runtimeDir ??= systemdUserRuntimeDir());
+          case "%u":
+            return userInfo().username;
+          case "%U":
+            return String(process.getuid!());
+          default:
+            return token;
+        }
+      });
     }
   }
   return env;
@@ -1180,6 +1233,7 @@ function inspectLinuxCandidate(
   id: string,
   unit: ManagedBrokerUnit | undefined,
   systemdUserDir: string,
+  home: string,
 ): DiscoveredBrokerCandidate {
   const defaultPath = join(systemdUserDir, id);
   const filePath = existsSync(defaultPath)
@@ -1190,7 +1244,7 @@ function inspectLinuxCandidate(
   const fileText = filePath ? readFileSafe(filePath) : null;
 
   // On-disk record: strictly derived from the unit file on disk.
-  const onDiskEnvironment = fileText ? parseSystemdEnvFromFile(fileText) : {};
+  const onDiskEnvironment = fileText ? parseSystemdEnvFromFile(fileText, home, unit) : {};
   const fileTokens = fileText ? parseSystemdExecTokens(fileText) : [];
   const onDiskNode = fileTokens[0] ?? null;
   const onDiskEntry = extractBrokerEntryFromCommand(fileTokens);
@@ -1823,7 +1877,7 @@ export async function installBrokerService(profileDir: string): Promise<void> {
       ]);
 
       const canonicalCandidate = allIds.has(canonicalUnitId)
-        ? inspectLinuxCandidate(canonicalUnitId, canonicalUnit, systemdUserDir)
+        ? inspectLinuxCandidate(canonicalUnitId, canonicalUnit, systemdUserDir, home)
         : undefined;
       const staleCandidates = [...allIds]
         .filter((id) => isStaleLinuxBrokerUnitId(id))
@@ -1832,6 +1886,7 @@ export async function installBrokerService(profileDir: string): Promise<void> {
             id,
             units.find((u) => u.id === id),
             systemdUserDir,
+            home,
           ),
         );
 
@@ -1861,16 +1916,27 @@ export async function installBrokerService(profileDir: string): Promise<void> {
         }
       }
 
-      if (canonicalEnv.TRUSTY_SQUIRE_BROKER_SOCKET?.trim()) {
-        socket = canonicalEnv.TRUSTY_SQUIRE_BROKER_SOCKET.trim();
-      } else if (!canonicalCandidate) {
-        const legacyForProfile = units.find(
-          (unit) => isStaleLinuxBrokerUnitId(unit.id) && unitServesProfile(unit, profile),
-        );
-        if (legacyForProfile?.environment.TRUSTY_SQUIRE_BROKER_SOCKET?.trim()) {
-          socket = legacyForProfile.environment.TRUSTY_SQUIRE_BROKER_SOCKET.trim();
+      if (canonicalCandidate) {
+        socket = canonicalEnv.TRUSTY_SQUIRE_BROKER_SOCKET?.trim() ?? socket;
+      } else {
+        for (const candidate of staleCandidates) {
+          const env = preservedEnvironmentOf(candidate);
+          const legacySocket = env.TRUSTY_SQUIRE_BROKER_SOCKET?.trim();
+          if (!legacySocket) continue;
+          const legacyProfile =
+            env.TRUSTY_SQUIRE_PROFILE_DIR?.trim() ||
+            join(env.HOME?.trim() || home, ".trusty-squire", "chrome-profile");
+          if (profileDeviceIdentity(legacyProfile) === profileDeviceIdentity(profile)) {
+            socket = legacySocket;
+            break;
+          }
         }
       }
+      socket = normalizeBrokerSocketPath(socket, home, profile);
+      const socketMismatch = [
+        canonicalCandidate?.onDiskEnvironment.TRUSTY_SQUIRE_BROKER_SOCKET,
+        canonicalCandidate?.loadedEnvironment.TRUSTY_SQUIRE_BROKER_SOCKET,
+      ].some((value) => value !== undefined && value !== socket);
 
       // If canonical is active and live version wasn't readable from PID/cmdline,
       // probe the live MCP socket so we know what version is actually serving.
@@ -1913,6 +1979,7 @@ export async function installBrokerService(profileDir: string): Promise<void> {
       const regUpToDate = canonicalRegistrationUpToDate(canonicalCandidate, winner);
       const shouldRewrite =
         !regUpToDate ||
+        socketMismatch ||
         (!external && winner.source === "installer" && renderSystemdBroker(config) !== prior);
       const rendered = !shouldRewrite
         ? prior
@@ -1934,12 +2001,18 @@ export async function installBrokerService(profileDir: string): Promise<void> {
       if (changed) {
         await mkdir(dirname(registration), { recursive: true, mode: 0o700 });
         await writeFile(registration, rendered!, { mode: 0o600 });
-        run("systemctl", ["--user", "daemon-reload"]);
-      } else if (canonicalCandidate?.needDaemonReload) {
+      }
+      if (changed || socketMismatch || canonicalCandidate?.needDaemonReload) {
         run("systemctl", ["--user", "daemon-reload"]);
       }
 
-      const needsRestart = active && (changed || liveProcessIsBehind(canonicalCandidate, winner));
+      // A previous install may have reloaded the unit but stopped before restarting the process.
+      const needsRestart =
+        active &&
+        (changed ||
+          socketMismatch ||
+          liveProcessIsBehind(canonicalCandidate, winner) ||
+          (canonicalUnit?.activeState === "active" && !(await liveUnixSocket(socket))));
       if (!active) {
         run("systemctl", ["--user", "enable", "--now", canonicalUnitId]);
       } else if (needsRestart) {
