@@ -791,7 +791,7 @@
         autocomplete="off"
         autocapitalize="off"
         spellcheck="false"
-        placeholder="Paste password or 2FA code here, then press Send"
+        placeholder="Paste text to send"
       />
       <button id="paste-send" type="button" class="btn-primary">Send</button>
       <button id="paste-close" type="button">Close</button>
@@ -1139,6 +1139,17 @@
       let measuredViewport = null;
       let viewportId = 0;
       let historyState = {};
+      let lastVerifiedUrl = "";
+      function dismissPastePanel() {
+        if (pastePanel.hidden) return;
+        pasteInput.value = "";
+        pastePanel.hidden = true;
+        if (document.activeElement === pasteInput) pasteInput.blur();
+      }
+      function clearCanvasGesture() {
+        if (canvasGesture?.moveRafId != null) cancelAnimationFrame(canvasGesture.moveRafId);
+        canvasGesture = null;
+      }
       function updateNavigation() {
         for (const button of navigation.querySelectorAll("button")) {
           button.disabled =
@@ -1533,6 +1544,11 @@
             const verifiedUrl = typeof message.url === "string" ? message.url : "";
             originBar.textContent = verifiedOrigin || verifiedUrl || "about:blank";
             originBar.title = verifiedUrl || verifiedOrigin;
+            if (verifiedUrl && lastVerifiedUrl && verifiedUrl !== lastVerifiedUrl) {
+              dismissPastePanel();
+              if (document.activeElement === keyboard) keyboard.blur();
+            }
+            if (verifiedUrl) lastVerifiedUrl = verifiedUrl;
           }
           if (message.type === "control") {
             human = message.state === "human" && handoffPending.hidden;
@@ -1571,7 +1587,7 @@
           frameEpoch++;
           nextFrame = null;
           paintedFrame = null;
-          canvasGesture = null;
+          clearCanvasGesture();
           updateCanvasFraming();
           if (event.code === 1000 || event.code === 4000) {
             permanentEnd = true;
@@ -1624,12 +1640,40 @@
         if (human && paintedFrame?.viewportId !== viewportId) return;
         return paintedFrame?.frameRevision;
       }
+      const TAP_SLOP_PX = 8;
+      function flushCanvasMove(gesture) {
+        if (!gesture) return;
+        if (gesture.moveRafId !== null) {
+          cancelAnimationFrame(gesture.moveRafId);
+          gesture.moveRafId = null;
+        }
+        const move = gesture.pendingMove;
+        gesture.pendingMove = null;
+        if (!move || canvasGesture !== gesture) return;
+        if (paintedRevision() !== gesture.frameRevision) return;
+        send({
+          type: gesture.touch ? "touch" : "pointer",
+          phase: "move",
+          frameRevision: gesture.frameRevision,
+          ...move,
+        });
+      }
       canvas.addEventListener("pointerdown", (event) => {
         event.preventDefault();
+        dismissPastePanel();
         const frameRevision = paintedRevision();
         if (frameRevision === undefined || canvasGesture !== null) return;
         const touch = event.pointerType === "touch";
-        canvasGesture = { pointerId: event.pointerId, frameRevision, touch };
+        canvasGesture = {
+          pointerId: event.pointerId,
+          frameRevision,
+          touch,
+          startX: event.clientX,
+          startY: event.clientY,
+          dragging: !touch,
+          pendingMove: null,
+          moveRafId: null,
+        };
         try {
           canvas.setPointerCapture(event.pointerId);
         } catch {
@@ -1646,27 +1690,54 @@
       });
       canvas.addEventListener("pointermove", (event) => {
         if (!event.buttons || canvasGesture?.pointerId !== event.pointerId) return;
-        const { touch, frameRevision } = canvasGesture;
-        if (paintedRevision() !== frameRevision) return;
-        send({
-          type: touch ? "touch" : "pointer",
-          phase: "move",
-          frameRevision,
-          ...point(event),
-        });
+        const gesture = canvasGesture;
+        if (paintedRevision() !== gesture.frameRevision) return;
+        if (
+          gesture.touch &&
+          !gesture.dragging &&
+          Math.hypot(event.clientX - gesture.startX, event.clientY - gesture.startY) <= TAP_SLOP_PX
+        ) {
+          return;
+        }
+        gesture.dragging = true;
+        gesture.pendingMove = point(event);
+        if (gesture.moveRafId === null) {
+          gesture.moveRafId = requestAnimationFrame(() => flushCanvasMove(gesture));
+        }
       });
       function endCanvasGesture(event) {
         if (canvasGesture?.pointerId !== event.pointerId) return;
-        const { touch, frameRevision } = canvasGesture;
+        const gesture = canvasGesture;
+        if (gesture.moveRafId !== null) {
+          cancelAnimationFrame(gesture.moveRafId);
+          gesture.moveRafId = null;
+        }
+        const revisionCurrent = paintedRevision() === gesture.frameRevision;
+        if (revisionCurrent && gesture.dragging && gesture.pendingMove !== null) {
+          const move = gesture.pendingMove;
+          gesture.pendingMove = null;
+          send({
+            type: gesture.touch ? "touch" : "pointer",
+            phase: "move",
+            frameRevision: gesture.frameRevision,
+            ...move,
+          });
+        } else {
+          gesture.pendingMove = null;
+        }
         canvasGesture = null;
-        if (event.type !== "pointerup" || paintedRevision() !== frameRevision) {
-          send({ type: touch ? "touch" : "pointer", phase: "cancel", frameRevision });
+        if (event.type !== "pointerup" || !revisionCurrent) {
+          send({
+            type: gesture.touch ? "touch" : "pointer",
+            phase: "cancel",
+            frameRevision: gesture.frameRevision,
+          });
           return;
         }
         send({
-          type: touch ? "touch" : "pointer",
-          phase: touch ? "end" : "up",
-          frameRevision,
+          type: gesture.touch ? "touch" : "pointer",
+          phase: gesture.touch ? "end" : "up",
+          frameRevision: gesture.frameRevision,
           button: ["left", "middle", "right"][event.button] || "left",
           ...point(event),
         });

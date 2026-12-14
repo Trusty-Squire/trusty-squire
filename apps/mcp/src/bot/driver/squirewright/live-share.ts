@@ -45,6 +45,7 @@ export type { SquirewrightShareTunnel, SquirewrightShareTunnelFactory };
 const SHARE_LIFETIME_MS = 10 * 60_000;
 const DEFAULT_DISCONNECT_GRACE_MS = 90_000;
 const MAX_INPUT_BYTES = 4_096;
+const MAX_PENDING_INPUT_QUEUE = 256;
 const MAX_DIALOG_INPUT_BYTES = 20_000;
 const MAX_UPLOAD_FILES = 5;
 const MAX_UPLOAD_FILE_BYTES = 5 * 1024 * 1024;
@@ -1080,12 +1081,12 @@ export function createSquirewrightLiveShareProvider(
           documentRevision === documentGeneration &&
           sessionId === getActiveCdpSessionId();
         const expression = `(() => {
-          // Check focus and layout after native click and input handlers run.
+          // Check focus and layout after native focus and input handlers run.
           let watch = globalThis.squireShareFocus;
           if (!watch) {
             watch = globalThis.squireShareFocus = { field: null, dirty: true };
             const markDirty = () => { watch.dirty = true; };
-            for (const event of ["focusin", "click", "input"]) {
+            for (const event of ["focusin", "input"]) {
               document.addEventListener(event, markDirty, { capture: true, passive: true });
             }
             if (document.readyState !== "complete") {
@@ -1101,6 +1102,13 @@ export function createSquirewrightLiveShareProvider(
           if ((${force} || changed) &&
               (field?.matches("input,textarea,[role=textbox]") || field?.isContentEditable)) {
             const before = field.getBoundingClientRect();
+            const clipped =
+              window !== window.top ||
+              before.top < 0 ||
+              before.bottom > window.innerHeight ||
+              before.left < 0 ||
+              before.right > window.innerWidth;
+            if (!${force} && !clipped) return false;
             field.scrollIntoView({block:"center", inline:"nearest", behavior:"instant"});
             const after = field.getBoundingClientRect();
             // A child field can also scroll an ancestor outside its own viewport.
@@ -1793,7 +1801,111 @@ export function createSquirewrightLiveShareProvider(
         }
       };
 
-      let inputTail: Promise<void> = Promise.resolve();
+      type QueuedInputTask =
+        | {
+            kind: "viewport";
+            run: () => Promise<void>;
+          }
+        | {
+            kind: "input";
+            raw: string;
+            ws: WebSocket;
+            expectedGen: number;
+            frameBoundInput: boolean;
+            coalesceKey: string | null;
+          };
+
+      const pendingInputQueue: QueuedInputTask[] = [];
+      let drainingInputQueue = false;
+
+      const drainInputQueue = (): void => {
+        if (drainingInputQueue) return;
+        drainingInputQueue = true;
+        void (async () => {
+          try {
+            while (pendingInputQueue.length > 0) {
+              const task = pendingInputQueue.shift()!;
+              if (task.kind === "viewport") {
+                await task.run().catch(() => undefined);
+                continue;
+              }
+              try {
+                await handleViewerInput(task.raw, task.ws, task.expectedGen, task.frameBoundInput);
+              } catch {
+                if (
+                  active?.controllingSocket === task.ws &&
+                  task.ws.readyState === WebSocket.OPEN
+                ) {
+                  task.ws.close(1011);
+                }
+              }
+            }
+          } finally {
+            drainingInputQueue = false;
+            if (pendingInputQueue.length > 0) drainInputQueue();
+          }
+        })();
+      };
+
+      const enqueueViewportTask = (run: () => Promise<void>): void => {
+        pendingInputQueue.push({ kind: "viewport", run });
+        drainInputQueue();
+      };
+
+      const enqueueViewerInput = (
+        raw: string,
+        ws: WebSocket,
+        expectedGen: number,
+        frameBoundInput: boolean,
+        parsedInput: unknown,
+      ): void => {
+        const coalesceKey =
+          isRecord(parsedInput) &&
+          (parsedInput.type === "touch" || parsedInput.type === "pointer") &&
+          parsedInput.phase === "move"
+            ? `${parsedInput.type}:${expectedGen}:${frameBoundInput ? 1 : 0}:${typeof parsedInput.frameRevision === "number" ? parsedInput.frameRevision : ""}`
+            : null;
+        const tail = pendingInputQueue[pendingInputQueue.length - 1];
+        if (
+          coalesceKey !== null &&
+          tail !== undefined &&
+          tail.kind === "input" &&
+          tail.ws === ws &&
+          tail.coalesceKey === coalesceKey
+        ) {
+          pendingInputQueue[pendingInputQueue.length - 1] = {
+            kind: "input",
+            raw,
+            ws,
+            expectedGen,
+            frameBoundInput,
+            coalesceKey,
+          };
+          drainInputQueue();
+          return;
+        }
+        if (pendingInputQueue.length >= MAX_PENDING_INPUT_QUEUE) {
+          if (coalesceKey !== null) return;
+          const dropMoveIdx = pendingInputQueue.findIndex(
+            (item) => item.kind === "input" && item.coalesceKey !== null,
+          );
+          if (dropMoveIdx >= 0) {
+            pendingInputQueue.splice(dropMoveIdx, 1);
+          } else {
+            const oldestInputIdx = pendingInputQueue.findIndex((item) => item.kind === "input");
+            if (oldestInputIdx >= 0) pendingInputQueue.splice(oldestInputIdx, 1);
+          }
+        }
+        pendingInputQueue.push({
+          kind: "input",
+          raw,
+          ws,
+          expectedGen,
+          frameBoundInput,
+          coalesceKey,
+        });
+        drainInputQueue();
+      };
 
       const queueViewport = (
         current: ActiveShareState,
@@ -1820,7 +1932,7 @@ export function createSquirewrightLiveShareProvider(
         const revision = ++viewportGeneration;
         let stoppedGeneration: number | undefined;
         const settle = () => {
-          inputTail = inputTail.then(async () => {
+          enqueueViewportTask(async () => {
             // An in-progress target switch applies the latest request itself.
             if (
               !isTargetReady() ||
@@ -1982,9 +2094,11 @@ export function createSquirewrightLiveShareProvider(
                 current.pendingFileChooser !== null &&
                 raw.length > MAX_DIALOG_INPUT_BYTES &&
                 raw.length <= MAX_FILE_UPLOAD_MESSAGE_BYTES;
+              let parsedInput: unknown;
               if (raw.length <= MAX_DIALOG_INPUT_BYTES || allowUploadEnvelope) {
                 try {
                   const parsed: unknown = JSON.parse(raw);
+                  parsedInput = parsed;
                   if (isRecord(parsed) && parsed.type === "viewport") {
                     const viewport = parseViewport(parsed);
                     if (!viewport || current.control !== "human") return;
@@ -2378,13 +2492,7 @@ export function createSquirewrightLiveShareProvider(
                 }
               }
 
-              inputTail = inputTail
-                .then(() => handleViewerInput(raw, ws, expectedGen, frameBoundInput))
-                .catch(() => {
-                  if (current.controllingSocket === ws && ws.readyState === WebSocket.OPEN) {
-                    ws.close(1011);
-                  }
-                });
+              enqueueViewerInput(raw, ws, expectedGen, frameBoundInput, parsedInput);
             });
           },
         },

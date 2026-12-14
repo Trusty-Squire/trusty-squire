@@ -2506,4 +2506,111 @@ describe("Model B Phase 1 — Live share security, popup adoption, cookie journa
     });
     expect(preReserveRedeem.status).toBe(410);
   });
+
+  it("liveshare-touch-slowscroll-1: coalesces burst touch and pointer moves in server input queue without delaying end", async () => {
+    const fake = createFakeDriver();
+    const gateway = new ShareGateway({ env: { TRUSTY_SQUIRE_SHARE_LOCAL_ONLY: "1" } });
+    cleanups.push(() => gateway.close());
+    const provider = createSquirewrightLiveShareProvider(fake.driver, { gateway });
+    cleanups.push(async () => {
+      await provider.stopShare();
+    });
+    const share = await provider.startShare({
+      mode: "takeover",
+      handle: {
+        contextId: asOpaqueContextId("ctx-coalesce"),
+        pageId: asOpaquePageId("page-coalesce"),
+        docGen: asDocumentGeneration(1),
+      },
+    });
+    const viewer = await openViewer(share.url, "w=390&h=750&dpr=3&m=1&kb=0&frameInput=1");
+    cleanups.push(() => viewer.ws.close());
+
+    expect(viewer.html).toContain('placeholder="Paste text to send"');
+    expect(viewer.html).not.toContain("Paste password or 2FA code here");
+
+    const initial = await viewer.waitFor((m) => m.type === "frame");
+    const frameRevision = initial.frameRevision as number;
+
+    const sendRaw = fake.driver.client.send.bind(fake.driver.client);
+    const slowDelayMs = 25;
+    vi.spyOn(fake.driver.client, "send").mockImplementation(async (method, params, opts) => {
+      if (method === "Input.dispatchTouchEvent" || method === "Input.dispatchMouseEvent") {
+        await new Promise((r) => setTimeout(r, slowDelayMs));
+      }
+      return sendRaw(method, params, opts);
+    });
+
+    const sendMsg = (msg: Record<string, unknown>) => viewer.ws.send(JSON.stringify(msg));
+
+    // Burst 50 touch moves + touchEnd while CDP dispatch has realistic 25ms latency.
+    const swipeStartedAt = Date.now();
+    sendMsg({ type: "touch", phase: "start", frameRevision, x: 0.5, y: 0.8 });
+    for (let i = 1; i <= 50; i++) {
+      sendMsg({
+        type: "touch",
+        phase: "move",
+        frameRevision,
+        x: 0.5,
+        y: Number((0.8 - i * 0.01).toFixed(4)),
+      });
+    }
+    sendMsg({ type: "touch", phase: "end", frameRevision, x: 0.5, y: 0.3 });
+
+    await vi.waitFor(
+      () => {
+        expect(
+          fake.sentCdp.some(
+            (c) => c.method === "Input.dispatchTouchEvent" && c.params?.type === "touchEnd",
+          ),
+        ).toBe(true);
+      },
+      { timeout: 3_000 },
+    );
+    const swipeElapsedMs = Date.now() - swipeStartedAt;
+    const touchEvents = fake.sentCdp.filter((c) => c.method === "Input.dispatchTouchEvent");
+    const touchMoves = touchEvents.filter((c) => c.params?.type === "touchMove");
+    expect(touchMoves.length).toBeLessThanOrEqual(2);
+    expect(touchMoves.length).toBeGreaterThanOrEqual(1);
+    const lastTouchMove = touchMoves[touchMoves.length - 1]!.params as {
+      touchPoints: Array<{ x: number; y: number }>;
+    };
+    expect(lastTouchMove.touchPoints[0]!.y).toBeCloseTo(0.3 * 750, 1);
+    expect(touchEvents[touchEvents.length - 1]!.params?.type).toBe("touchEnd");
+    expect(swipeElapsedMs).toBeLessThan(400);
+
+    // Burst 30 desktop pointer moves + pointerup: intermediate moves coalesce to latest point.
+    fake.sentCdp.length = 0;
+    const dragStartedAt = Date.now();
+    sendMsg({ type: "pointer", phase: "down", button: "left", frameRevision, x: 0.2, y: 0.2 });
+    for (let i = 1; i <= 30; i++) {
+      sendMsg({
+        type: "pointer",
+        phase: "move",
+        frameRevision,
+        x: Number((0.2 + i * 0.01).toFixed(4)),
+        y: 0.2,
+      });
+    }
+    sendMsg({ type: "pointer", phase: "up", button: "left", frameRevision, x: 0.5, y: 0.2 });
+
+    await vi.waitFor(
+      () => {
+        expect(
+          fake.sentCdp.some(
+            (c) => c.method === "Input.dispatchMouseEvent" && c.params?.type === "mouseReleased",
+          ),
+        ).toBe(true);
+      },
+      { timeout: 3_000 },
+    );
+    const dragElapsedMs = Date.now() - dragStartedAt;
+    const mouseEvents = fake.sentCdp.filter((c) => c.method === "Input.dispatchMouseEvent");
+    const mouseMoves = mouseEvents.filter((c) => c.params?.type === "mouseMoved");
+    expect(mouseMoves.length).toBeLessThanOrEqual(2);
+    expect(mouseMoves.length).toBeGreaterThanOrEqual(1);
+    expect(mouseMoves[mouseMoves.length - 1]!.params?.x).toBeCloseTo(0.5 * 390, 1);
+    expect(mouseEvents[mouseEvents.length - 1]!.params?.type).toBe("mouseReleased");
+    expect(dragElapsedMs).toBeLessThan(400);
+  });
 });
