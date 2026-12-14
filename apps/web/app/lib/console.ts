@@ -153,6 +153,11 @@ async function signCeremonyPayload(
   }
 }
 
+export interface CredentialRevealResult {
+  fields: Record<string, string>;
+  editToken: string | null;
+}
+
 /**
  * Live Vouchflow passkey-gated credential reveal via /v1/vault/fetch-approvals:
  *   1. Ensure this browser has an enrolled & claimed passkey
@@ -160,13 +165,13 @@ async function signCeremonyPayload(
  *   3. GET  /v1/vault/fetch-approvals/:id/ceremony
  *   4. Vouchflow WebAuthn passkey assertion (live Face ID / Touch ID)
  *   5. POST /v1/vault/fetch-approvals/:id/approve { jws }
- *   6. GET  /v1/vault/fetch-approvals/:id (single-use decrypt + audit log)
+ *   6. GET  /v1/vault/fetch-approvals/:id (single-use decrypt + audit log + web edit_token)
  */
-export async function revealCredentialWithVouchflow(
+export async function revealCredentialSessionWithVouchflow(
   reference: string,
   reason: string,
   deps?: Partial<VouchflowCeremonyDeps>,
-): Promise<Record<string, string>> {
+): Promise<CredentialRevealResult> {
   const d = resolveDeps(deps);
   await ensureClaimedPasskey(d);
 
@@ -191,15 +196,33 @@ export async function revealCredentialWithVouchflow(
     { jws },
   );
 
-  const consumed = await d.apiGet<{ status: string; fields?: Record<string, string> }>(
-    `/v1/vault/fetch-approvals/${encodeURIComponent(created.approval_id)}`,
-  );
+  const consumed = await d.apiGet<{
+    status: string;
+    fields?: Record<string, string>;
+    edit_token?: string;
+  }>(`/v1/vault/fetch-approvals/${encodeURIComponent(created.approval_id)}`);
 
   if (consumed.fields === undefined) {
     throw new Error("Credential reveal did not return secret fields.");
   }
 
-  return consumed.fields;
+  return {
+    fields: consumed.fields,
+    editToken: typeof consumed.edit_token === "string" ? consumed.edit_token : null,
+  };
+}
+
+/**
+ * Backward-compatible reveal helper returning only the decrypted field map
+ * for Show/Copy flows.
+ */
+export async function revealCredentialWithVouchflow(
+  reference: string,
+  reason: string,
+  deps?: Partial<VouchflowCeremonyDeps>,
+): Promise<Record<string, string>> {
+  const revealed = await revealCredentialSessionWithVouchflow(reference, reason, deps);
+  return revealed.fields;
 }
 
 /**

@@ -119,6 +119,7 @@ import {
   PrismaHumanTakeoverStore,
   type HumanTakeoverStore,
 } from "./human-takeover-store.js";
+import { CredentialEditTokenService } from "./credential-edit-token.js";
 
 export interface ApiDeps {
   // Identity / auth
@@ -149,6 +150,9 @@ export interface ApiDeps {
   // fetch_credential's approval records — the raw-value disclosure path.
   // Separate from the mutation store on purpose (see its module header).
   credentialFetchApprovalStore: CredentialFetchApprovalStore;
+  // KMS-sealed single-credential edit session tokens minted on web fetch-approval
+  // claim and verified/consumed on unified PATCH /v1/vault/credentials/:id.
+  credentialEditTokens: CredentialEditTokenService;
   telegramLinkTokenStore: TelegramLinkTokenStore;
   humanTakeoverStore: HumanTakeoverStore;
   // Which Vouchflow signing devices belong to which account — what the
@@ -493,6 +497,7 @@ export function buildInMemoryDeps(opts: BuildInMemoryDepsOpts): ApiDeps {
       ? new PrismaApprovalWebhookStore(authPrisma)
       : new InMemoryApprovalWebhookStore(opts.now);
   const clock = opts.now ?? (() => new Date());
+  const credentialEditTokens = new CredentialEditTokenService(kms, clock);
   const sealedClaimStore: SealedClaimStore =
     authPrisma !== null
       ? new PrismaSealedClaimStore(authPrisma)
@@ -535,6 +540,7 @@ export function buildInMemoryDeps(opts: BuildInMemoryDepsOpts): ApiDeps {
     credentialMutationApprovalStore,
     cardMutationApprovalStore,
     credentialFetchApprovalStore,
+    credentialEditTokens,
     telegramLinkTokenStore,
     humanTakeoverStore,
     vouchflowDeviceStore,

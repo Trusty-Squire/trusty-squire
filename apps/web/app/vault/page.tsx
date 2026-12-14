@@ -1,7 +1,16 @@
 "use client";
 
 import { isThirdPartyVaultsEnabled } from "../lib/feature-flags";
-import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
+import {
+  useCallback,
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+  type KeyboardEvent as ReactKeyboardEvent,
+  type RefObject,
+} from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { AppShell } from "../components/AppShell";
@@ -18,10 +27,7 @@ import {
   EditIcon,
   EyeIcon,
   OnePasswordIcon,
-  RotateIcon,
-  VerifyIcon,
 } from "../components/ConsoleIcons";
-import { CredentialFields, type FieldsResult } from "../components/CredentialFields";
 import { Modal } from "../components/Modal";
 import { ApiError, apiGet, apiPatch, apiPost, timeAgo } from "../lib/api";
 import {
@@ -33,15 +39,10 @@ import {
   deleteCredentialWithVouchflow,
   formatCurrencyAmount,
   formatRevealedFields,
+  revealCredentialSessionWithVouchflow,
   revealCredentialWithVouchflow,
 } from "../lib/console";
 import { parseHostList } from "../lib/hosts";
-import {
-  getPairingState,
-  isDeviceEnrollmentRequired,
-  registerEnrolledDevice,
-} from "../lib/pairing";
-import { getVouchflow } from "../lib/vouchflow";
 import { type CardMeta, isLegacyCard } from "../lib/wallet";
 import styles from "./console.module.css";
 
@@ -1023,29 +1024,28 @@ function CredentialOverflowMenu({
   iconSize = 16,
   disabled = false,
   isRevealed,
+  triggerRef: externalTriggerRef,
   onOpenChange,
   onShow,
   onCopy,
   onEdit,
-  onRotate,
-  onVerify,
   onDelete,
 }: {
   label: string;
   iconSize?: number;
   disabled?: boolean;
   isRevealed: boolean;
+  triggerRef?: RefObject<HTMLButtonElement | null>;
   onOpenChange?: (open: boolean) => void;
   onShow: () => void;
   onCopy: () => void;
   onEdit: () => void;
-  onRotate: () => void;
-  onVerify: () => void;
   onDelete: () => void;
 }) {
   const [open, setOpen] = useState(false);
   const wrapRef = useRef<HTMLDivElement>(null);
-  const triggerRef = useRef<HTMLButtonElement>(null);
+  const internalTriggerRef = useRef<HTMLButtonElement>(null);
+  const triggerRef = externalTriggerRef ?? internalTriggerRef;
   const itemRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const pendingFocusRef = useRef<"first" | "last" | null>(null);
 
@@ -1064,7 +1064,7 @@ function CredentialOverflowMenu({
         triggerRef.current?.focus();
       }
     },
-    [updateOpen],
+    [triggerRef, updateOpen],
   );
 
   const focusItem = useCallback((index: number) => {
@@ -1220,36 +1220,10 @@ function CredentialOverflowMenu({
             <EditIcon size={14} />
             <span>Edit</span>
           </button>
-          <button
-            ref={(el) => {
-              itemRefs.current[3] = el;
-            }}
-            type="button"
-            role="menuitem"
-            className={styles.credMenuItem}
-            disabled={disabled}
-            onClick={() => run(onRotate)}
-          >
-            <RotateIcon size={14} />
-            <span>Rotate</span>
-          </button>
-          <button
-            ref={(el) => {
-              itemRefs.current[4] = el;
-            }}
-            type="button"
-            role="menuitem"
-            className={styles.credMenuItem}
-            disabled={disabled}
-            onClick={() => run(onVerify)}
-          >
-            <VerifyIcon size={14} />
-            <span>Verify</span>
-          </button>
           <div className={styles.credMenuDiv} role="separator" />
           <button
             ref={(el) => {
-              itemRefs.current[5] = el;
+              itemRefs.current[3] = el;
             }}
             type="button"
             role="menuitem"
@@ -1264,6 +1238,11 @@ function CredentialOverflowMenu({
       )}
     </div>
   );
+}
+
+interface CredentialEditSession {
+  fields: Record<string, string>;
+  editToken: string | null;
 }
 
 function useCredentialActions({
@@ -1282,11 +1261,10 @@ function useCredentialActions({
   const [revealedFields, setRevealedFields] = useState<Record<string, string> | null>(null);
   const [secondsLeft, setSecondsLeft] = useState(0);
   const [fallbackCopyNeeded, setFallbackCopyNeeded] = useState(false);
-  const [busyAction, setBusyAction] = useState<null | "show" | "copy" | "health">(null);
+  const [busyAction, setBusyAction] = useState<null | "show" | "copy" | "edit">(null);
   const [rowError, setRowError] = useState<{ message: string; needsEnroll: boolean } | null>(null);
   const [confirmDelete, setConfirmDelete] = useState(false);
-  const [editingMeta, setEditingMeta] = useState(false);
-  const [rotatingSecret, setRotatingSecret] = useState(false);
+  const [editSession, setEditSession] = useState<CredentialEditSession | null>(null);
 
   const mountedRef = useRef(true);
   const requestSeqRef = useRef(0);
@@ -1479,37 +1457,32 @@ function useCredentialActions({
     }
   }, [name, onToast, revealedFields]);
 
-  const onCheckHealth = useCallback(async () => {
+  // Opening Edit runs ONE live Vouchflow Face ID ceremony, decrypts all active
+  // fields, and opens the unified Edit modal with the KMS-sealed edit_token so
+  // clicking Save commits both fields and metadata with zero second prompt.
+  const onEdit = useCallback(async () => {
     const seq = ++requestSeqRef.current;
-    setBusyAction("health");
+    setBusyAction("edit");
     setRowError(null);
     try {
-      const res = await apiPost<{ healthy: boolean }>(`/v1/vault/credentials/${cred.id}/health`);
+      const revealed = await revealCredentialSessionWithVouchflow(
+        cred.reference,
+        `Edit ${name}`,
+      );
       if (!mountedRef.current || requestSeqRef.current !== seq) return;
-      if (res.healthy) {
-        onToast(`Envelope integrity check passed for ${name}.`);
-      } else {
-        setRowError({
-          message: `Envelope integrity check failed for ${name} — consider rotating this credential.`,
-          needsEnroll: false,
-        });
-      }
+      setEditSession({
+        fields: revealed.fields,
+        editToken: revealed.editToken,
+      });
     } catch (err) {
       if (!mountedRef.current || requestSeqRef.current !== seq) return;
-      if (err instanceof ApiError && err.status === 401) {
-        onUnauthorized();
-        return;
-      }
-      setRowError({
-        message: err instanceof Error ? err.message : "Health check failed.",
-        needsEnroll: false,
-      });
+      handleAuthError(err);
     } finally {
       if (mountedRef.current && requestSeqRef.current === seq) {
         setBusyAction(null);
       }
     }
-  }, [cred.id, name, onToast, onUnauthorized]);
+  }, [cred.reference, handleAuthError, name]);
 
   return {
     name,
@@ -1520,15 +1493,13 @@ function useCredentialActions({
     rowError,
     confirmDelete,
     setConfirmDelete,
-    editingMeta,
-    setEditingMeta,
-    rotatingSecret,
-    setRotatingSecret,
+    editSession,
+    setEditSession,
     hideSecret,
     onShow,
     onCopy,
+    onEdit,
     onFallbackCopyNow,
-    onCheckHealth,
     onDeleted,
     onChanged,
     onToast,
@@ -1540,10 +1511,12 @@ function CredentialActionFeedback({
   cred,
   actions,
   panelClassName,
+  returnFocusRef,
 }: {
   cred: Cred;
   actions: ReturnType<typeof useCredentialActions>;
   panelClassName: string;
+  returnFocusRef: RefObject<HTMLButtonElement | null>;
 }) {
   const entries = actions.revealedFields !== null ? Object.entries(actions.revealedFields) : [];
   const multiField = entries.length > 1;
@@ -1608,6 +1581,7 @@ function CredentialActionFeedback({
       {actions.confirmDelete && (
         <DeleteModal
           cred={cred}
+          returnFocusRef={returnFocusRef}
           onClose={() => actions.setConfirmDelete(false)}
           onDeleted={() => {
             actions.setConfirmDelete(false);
@@ -1618,28 +1592,20 @@ function CredentialActionFeedback({
         />
       )}
 
-      {actions.editingMeta && (
-        <EditMetadataModal
+      {actions.editSession !== null && (
+        <EditCredentialModal
           cred={cred}
-          onClose={() => actions.setEditingMeta(false)}
+          initialFields={actions.editSession.fields}
+          editToken={actions.editSession.editToken}
+          returnFocusRef={returnFocusRef}
+          onClose={() => actions.setEditSession(null)}
           onSaved={() => {
-            actions.setEditingMeta(false);
-            actions.onToast(`Updated metadata for ${actions.name}.`);
-            actions.onChanged();
-          }}
-        />
-      )}
-
-      {actions.rotatingSecret && (
-        <RotateSecretModal
-          cred={cred}
-          onClose={() => actions.setRotatingSecret(false)}
-          onSaved={() => {
-            actions.setRotatingSecret(false);
+            actions.setEditSession(null);
             actions.hideSecret();
-            actions.onToast(`Rotated secret for ${actions.name}.`);
+            actions.onToast(`Updated ${actions.name}.`);
             actions.onChanged();
           }}
+          onUnauthorized={actions.onUnauthorized}
         />
       )}
     </>
@@ -1663,6 +1629,7 @@ function SingleCredentialRow({
   const [menuOpen, setMenuOpen] = useState(false);
   const [nameTruncated, setNameTruncated] = useState(false);
   const svcNameRef = useRef<HTMLSpanElement>(null);
+  const menuTriggerRef = useRef<HTMLButtonElement>(null);
 
   const measureNameTruncated = useCallback(() => {
     const el = svcNameRef.current;
@@ -1749,12 +1716,11 @@ function SingleCredentialRow({
             label={`Actions for ${actions.name}`}
             disabled={actions.busyAction !== null}
             isRevealed={actions.revealedFields !== null}
+            triggerRef={menuTriggerRef}
             onOpenChange={setMenuOpen}
             onShow={() => void actions.onShow()}
             onCopy={() => void actions.onCopy()}
-            onEdit={() => actions.setEditingMeta(true)}
-            onRotate={() => actions.setRotatingSecret(true)}
-            onVerify={() => void actions.onCheckHealth()}
+            onEdit={() => void actions.onEdit()}
             onDelete={() => actions.setConfirmDelete(true)}
           />
         </div>
@@ -1792,6 +1758,7 @@ function SingleCredentialRow({
         cred={cred}
         actions={actions}
         panelClassName={styles.credInlinePanel}
+        returnFocusRef={menuTriggerRef}
       />
     </div>
   );
@@ -1950,6 +1917,7 @@ function GroupedSubRow({
   onToast: (message: string) => void;
   onUnauthorized: () => void;
 }) {
+  const menuTriggerRef = useRef<HTMLButtonElement>(null);
   const actions = useCredentialActions({
     cred,
     onDeleted,
@@ -1992,12 +1960,11 @@ function GroupedSubRow({
           iconSize={15}
           disabled={actions.busyAction !== null}
           isRevealed={actions.revealedFields !== null}
+          triggerRef={menuTriggerRef}
           onOpenChange={onMenuOpenChange}
           onShow={() => void actions.onShow()}
           onCopy={() => void actions.onCopy()}
-          onEdit={() => actions.setEditingMeta(true)}
-          onRotate={() => actions.setRotatingSecret(true)}
-          onVerify={() => void actions.onCheckHealth()}
+          onEdit={() => void actions.onEdit()}
           onDelete={() => actions.setConfirmDelete(true)}
         />
       </div>
@@ -2006,6 +1973,7 @@ function GroupedSubRow({
         cred={cred}
         actions={actions}
         panelClassName={styles.credSubInlinePanel}
+        returnFocusRef={menuTriggerRef}
       />
     </div>
   );
@@ -2013,11 +1981,13 @@ function GroupedSubRow({
 
 function DeleteModal({
   cred,
+  returnFocusRef,
   onClose,
   onDeleted,
   onUnauthorized,
 }: {
   cred: Cred;
+  returnFocusRef?: RefObject<HTMLButtonElement | null>;
   onClose: () => void;
   onDeleted: () => void;
   onUnauthorized: () => void;
@@ -2049,6 +2019,8 @@ function DeleteModal({
       title={`Delete ${cred.service ?? "credential"}?`}
       subtitle="Verifies Face ID via Vouchflow before soft-deleting. Your squire and agents lose access right away, and you can undo immediately."
       onClose={onClose}
+      preventClose={busy}
+      returnFocusRef={returnFocusRef}
     >
       <div className="form">
         {error !== null && (
@@ -2063,7 +2035,7 @@ function DeleteModal({
           <button className="btn-deny" type="button" onClick={() => void del()} disabled={busy}>
             {busy ? "Verifying…" : "Delete credential"}
           </button>
-          <button className="btn-secondary" type="button" onClick={onClose}>
+          <button className="btn-secondary" type="button" onClick={onClose} disabled={busy}>
             Keep it
           </button>
         </div>
@@ -2072,215 +2044,448 @@ function DeleteModal({
   );
 }
 
+interface EditFieldRow {
+  id: string;
+  name: string;
+  value: string;
+  touched: boolean;
+}
+
+interface EditFieldsValidation {
+  error: string | null;
+  invalidNameIds: Set<string>;
+  invalidValueIds: Set<string>;
+  map: Record<string, string> | null;
+  hasAnyIssue: boolean;
+}
+
+function validateEditFieldRows(
+  rows: readonly EditFieldRow[],
+  showAllHalfFilled: boolean,
+): EditFieldsValidation {
+  const invalidNameIds = new Set<string>();
+  const invalidValueIds = new Set<string>();
+  const seen = new Set<string>();
+  const map: Record<string, string> = {};
+
+  let hardError: string | null = null;
+  let softError: string | null = null;
+  let populatedCount = 0;
+
+  // Exclude the trailing completely-empty row from validation.
+  const activeRows = rows.filter((row, index) => {
+    const isTrailing = index === rows.length - 1;
+    return !(isTrailing && row.name === "" && row.value === "");
+  });
+
+  for (const row of activeRows) {
+    const trimmedName = row.name.trim();
+    const hasName = trimmedName.length > 0;
+    const hasValue = row.value.length > 0;
+    if (!hasName && !hasValue) continue;
+    populatedCount += 1;
+
+    if (!hasName && hasValue) {
+      if (showAllHalfFilled || row.touched) {
+        invalidNameIds.add(row.id);
+        if (softError === null) softError = "Enter a field name for every value.";
+      } else if (softError === null) {
+        softError = "Enter a field name for every value.";
+      }
+      continue;
+    }
+
+    if (hasName && !hasValue) {
+      if (showAllHalfFilled || row.touched) {
+        invalidValueIds.add(row.id);
+        if (softError === null) softError = `Enter a value for "${trimmedName}".`;
+      } else if (softError === null) {
+        softError = `Enter a value for "${trimmedName}".`;
+      }
+      continue;
+    }
+
+    if (seen.has(trimmedName)) {
+      invalidNameIds.add(row.id);
+      if (hardError === null) hardError = `Duplicate field "${trimmedName}".`;
+      continue;
+    }
+    seen.add(trimmedName);
+    map[trimmedName] = row.value;
+  }
+
+  if (populatedCount === 0) {
+    hardError = "Add at least one field.";
+  }
+
+  const showSoft =
+    softError !== null &&
+    (showAllHalfFilled || invalidNameIds.size > 0 || invalidValueIds.size > 0);
+  const visibleError = hardError ?? (showSoft ? softError : null);
+  const hasAnyIssue = hardError !== null || softError !== null;
+
+  return {
+    error: visibleError,
+    invalidNameIds,
+    invalidValueIds,
+    map: hasAnyIssue ? null : map,
+    hasAnyIssue,
+  };
+}
+
+function sameFieldMaps(
+  left: Record<string, string>,
+  right: Record<string, string>,
+): boolean {
+  const leftKeys = Object.keys(left);
+  const rightKeys = Object.keys(right);
+  if (leftKeys.length !== rightKeys.length) return false;
+  return leftKeys.every(
+    (key) => Object.prototype.hasOwnProperty.call(right, key) && left[key] === right[key],
+  );
+}
+
 /**
- * Metadata-only editor: edits label and allowed/login hosts via signed
- * Vouchflow mutation approvals without ever calling legacy /reveal.
+ * Unified plain-text credential editor opened after ONE live Vouchflow Face ID
+ * attestation. Edits fields (add/edit/remove) alongside label and allowed/sign-in
+ * hosts, then commits in a single PATCH request with zero second Face ID prompt.
  */
-function EditMetadataModal({
+function EditCredentialModal({
   cred,
+  initialFields,
+  editToken,
+  returnFocusRef,
   onClose,
   onSaved,
+  onUnauthorized,
 }: {
   cred: Cred;
+  initialFields: Record<string, string>;
+  editToken: string | null;
+  returnFocusRef?: RefObject<HTMLButtonElement | null>;
   onClose: () => void;
   onSaved: () => void;
+  onUnauthorized: () => void;
 }) {
   const isLogin =
     cred.auth_strategy === "username_password" ||
     cred.field_names.some((n) => /^(password|pass|passwd|secret)$/i.test(n));
   const relevantHosts = isLogin ? cred.login_hosts : cred.allowed_hosts;
-  const [label, setLabel] = useState(cred.label === "default" ? "" : cred.label);
+
+  const labelId = useId();
+  const fieldsLabelId = useId();
+  const hostsId = useId();
+  const rowSeqRef = useRef(0);
+  const nextRowId = useCallback(() => {
+    rowSeqRef.current += 1;
+    return `edit-row-${rowSeqRef.current}`;
+  }, []);
+
+  const [label, setLabel] = useState(cred.label);
   const [hostsText, setHostsText] = useState(relevantHosts.join("\n"));
+  const [rows, setRows] = useState<EditFieldRow[]>(() => {
+    const existing: EditFieldRow[] = Object.entries(initialFields).map(([name, value], idx) => ({
+      id: `init-${idx + 1}`,
+      name,
+      value,
+      touched: true,
+    }));
+    existing.push({ id: "init-trailing", name: "", value: "", touched: false });
+    return existing;
+  });
+  const [showAllValidation, setShowAllValidation] = useState(false);
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [serverError, setServerError] = useState<string | null>(null);
+
+  const validation = useMemo(
+    () => validateEditFieldRows(rows, showAllValidation),
+    [rows, showAllValidation],
+  );
+
+  const updateRow = useCallback(
+    (id: string, key: "name" | "value", nextValue: string) => {
+      setServerError(null);
+      setRows((prev) => {
+        const next = prev.map((row) => (row.id === id ? { ...row, [key]: nextValue } : row));
+        const last = next[next.length - 1];
+        if (last !== undefined && (last.name !== "" || last.value !== "")) {
+          next.push({ id: nextRowId(), name: "", value: "", touched: false });
+        }
+        return next;
+      });
+    },
+    [nextRowId],
+  );
+
+  const markRowTouchedOnBlur = useCallback(
+    (id: string, rowElement: HTMLElement, nextFocused: EventTarget | null) => {
+      // Keep half-filled validation quiet while moving between name & value of the same row.
+      if (nextFocused instanceof Node && rowElement.contains(nextFocused)) return;
+      setRows((prev) =>
+        prev.map((row, index) => {
+          const isTrailing = index === prev.length - 1;
+          if (row.id !== id || (isTrailing && row.name === "" && row.value === "")) return row;
+          return row.touched ? row : { ...row, touched: true };
+        }),
+      );
+    },
+    [],
+  );
+
+  const removeRow = useCallback((id: string) => {
+    setServerError(null);
+    setRows((prev) => prev.filter((row) => row.id !== id));
+  }, []);
 
   const save = useCallback(async () => {
+    setShowAllValidation(true);
+    const checked = validateEditFieldRows(rows, true);
+    if (checked.map === null) {
+      return;
+    }
+
     const nextLabel = label.trim() === "" ? "default" : label.trim();
     const hosts = parseHostList(hostsText);
     const prevHosts = isLogin ? cred.login_hosts : cred.allowed_hosts;
+    const fieldsChanged = !sameFieldMaps(checked.map, initialFields);
+    const labelChanged = nextLabel !== cred.label;
     const hostsChanged =
-      hosts.length !== prevHosts.length || hosts.some((h, i) => h !== prevHosts[i]);
-    const changes: Record<string, unknown> = {};
-    if (nextLabel !== cred.label) changes.label = nextLabel;
-    if (hostsChanged) {
-      changes[isLogin ? "login_hosts" : "allowed_hosts"] = { mode: "replace", hosts };
-    }
-    if (Object.keys(changes).length === 0) {
+      hosts.length !== prevHosts.length || hosts.some((host, index) => host !== prevHosts[index]);
+
+    if (!fieldsChanged && !labelChanged && !hostsChanged) {
       onClose();
       return;
     }
 
+    const payload: Record<string, unknown> = {};
+    if (editToken !== null) payload.edit_token = editToken;
+    if (fieldsChanged) payload.fields = checked.map;
+    if (labelChanged) payload.label = nextLabel;
+    if (hostsChanged) {
+      payload[isLogin ? "login_hosts" : "allowed_hosts"] = hosts;
+    }
+
     setBusy(true);
-    setError(null);
+    setServerError(null);
     try {
-      const pairing = await getPairingState();
-      if (!pairing.enrolled) {
-        throw new Error(
-          "Enroll this device in Settings before editing credential metadata.",
-        );
-      }
-      try {
-        await registerEnrolledDevice({ auto: true });
-      } catch (claimErr) {
-        if (isDeviceEnrollmentRequired(claimErr)) {
-          throw new Error(
-            "Enroll this device in Settings before editing credential metadata.",
-          );
-        }
-        throw claimErr;
-      }
-      const approval = await apiPost<{ approval_id: string }>("/v1/vault/mutation-approvals", {
-        operation: "edit",
-        reference: cred.reference,
-        changes,
-      });
-      const ceremony = await apiGet<{ payload: unknown }>(
-        `/v1/vault/mutation-approvals/${encodeURIComponent(approval.approval_id)}/ceremony`,
-      );
-      const signed = await getVouchflow().signPayload({
-        context: "vault_credential_mutation",
-        payload: ceremony.payload,
-        minConfidence: "low",
-      });
-      await apiPost(
-        `/v1/vault/mutation-approvals/${encodeURIComponent(approval.approval_id)}/approve`,
-        { jws: signed.assertion },
-      );
+      await apiPatch(`/v1/vault/credentials/${cred.id}`, payload);
       onSaved();
     } catch (err) {
+      if (err instanceof ApiError && err.status === 401 && err.message !== "edit_token_invalid") {
+        onUnauthorized();
+        return;
+      }
       if (err instanceof ApiError && HOST_VALIDATION_ERRORS.has(err.message)) {
-        setError(
+        setServerError(
           "One of the hosts isn't valid — use a bare hostname like api.example.com (no https://, no path).",
         );
+      } else if (
+        err instanceof ApiError &&
+        (err.message === "credential_name_conflict" || err.message === "name_conflict")
+      ) {
+        setServerError("Another entry for this service already uses that label.");
+      } else if (err instanceof ApiError && err.message === "edit_token_invalid") {
+        setServerError("Edit session expired — close and re-open Edit to verify Face ID again.");
+      } else if (err instanceof ApiError && err.message === "edit_token_consumed") {
+        setServerError("This edit session was already saved — close and re-open Edit.");
       } else {
-        setError(err instanceof Error ? err.message : "Couldn't save your changes.");
+        setServerError(err instanceof Error ? err.message : "Couldn't save your changes.");
       }
       setBusy(false);
     }
-  }, [cred, hostsText, isLogin, label, onClose, onSaved]);
+  }, [
+    cred.allowed_hosts,
+    cred.id,
+    cred.label,
+    cred.login_hosts,
+    editToken,
+    hostsText,
+    initialFields,
+    isLogin,
+    label,
+    onClose,
+    onSaved,
+    onUnauthorized,
+    rows,
+  ]);
+
+  const activeError = validation.error ?? serverError;
+  const saveDisabled = busy || validation.error !== null;
 
   return (
     <Modal
       title={`Edit ${cred.service ?? "credential"}`}
-      subtitle="Update the entry label or allowed hosts. Saving verifies Face ID via Vouchflow; secret values stay sealed."
       onClose={onClose}
+      preventClose={busy}
+      returnFocusRef={returnFocusRef}
+      footer={
+        <>
+          <button type="button" className={styles.btn} onClick={onClose} disabled={busy}>
+            Cancel
+          </button>
+          <button
+            type="button"
+            className={`${styles.btn} ${styles.btnPrimary}`}
+            onClick={() => void save()}
+            disabled={saveDisabled}
+          >
+            {busy ? "Saving…" : "Save"}
+          </button>
+        </>
+      }
     >
-      <div className="form">
-        {error !== null && <div className="form-err">{error}</div>}
-        <div className="field">
-          <label htmlFor={`edit-label-${cred.id}`}>Label</label>
+      <div className={styles.editForm}>
+        {activeError !== null && (
+          <div className={styles.editAlert} role="alert">
+            {activeError}
+          </div>
+        )}
+
+        <div className={styles.editFieldGroup}>
+          <label htmlFor={labelId} className={styles.editFieldLabel}>
+            Label
+          </label>
           <input
-            id={`edit-label-${cred.id}`}
-            className="mono"
+            id={labelId}
+            type="text"
+            className={styles.editInput}
             value={label}
-            onChange={(e) => setLabel(e.target.value)}
+            onChange={(e) => {
+              setServerError(null);
+              setLabel(e.target.value);
+            }}
             placeholder="default"
             maxLength={60}
             autoComplete="off"
+            spellCheck={false}
+            disabled={busy}
           />
-          <span className="field-hint">Tells entries of the same service apart (prod/dev).</span>
         </div>
-        <div className="field">
-          <label htmlFor={`edit-hosts-${cred.id}`}>
+
+        <div
+          className={styles.editFieldGroup}
+          role="group"
+          aria-labelledby={fieldsLabelId}
+        >
+          <span id={fieldsLabelId} className={styles.editFieldLabel}>
+            Fields
+          </span>
+          <div className={styles.editFieldsList}>
+            {rows.map((row, index) => {
+              const isTrailing = index === rows.length - 1 && row.name === "" && row.value === "";
+              const trimmedName = row.name.trim();
+              const nameInvalid = validation.invalidNameIds.has(row.id);
+              const valueInvalid = validation.invalidValueIds.has(row.id);
+              const nameClass = [
+                styles.editInput,
+                styles.editFieldRowName,
+                isTrailing ? styles.editInputPlaceholder : "",
+                nameInvalid ? styles.editInputErr : "",
+              ]
+                .filter(Boolean)
+                .join(" ");
+              const valueClass = [
+                styles.editInput,
+                isTrailing ? styles.editFieldRowTrailingValue : "",
+                isTrailing ? styles.editInputPlaceholder : "",
+                valueInvalid ? styles.editInputErr : "",
+              ]
+                .filter(Boolean)
+                .join(" ");
+
+              return (
+                <div
+                  key={row.id}
+                  className={styles.editFieldRow}
+                  onBlur={(e) =>
+                    markRowTouchedOnBlur(row.id, e.currentTarget, e.relatedTarget)
+                  }
+                >
+                  <input
+                    type="text"
+                    className={nameClass}
+                    value={row.name}
+                    onChange={(e) => updateRow(row.id, "name", e.target.value)}
+                    placeholder="name"
+                    aria-label={isTrailing ? "New field name" : `Field ${index + 1} name`}
+                    aria-invalid={nameInvalid ? "true" : undefined}
+                    maxLength={120}
+                    autoComplete="off"
+                    spellCheck={false}
+                    disabled={busy}
+                  />
+                  <input
+                    type="text"
+                    className={valueClass}
+                    value={row.value}
+                    onChange={(e) => updateRow(row.id, "value", e.target.value)}
+                    placeholder="value"
+                    aria-label={
+                      isTrailing
+                        ? "New field value"
+                        : trimmedName.length > 0
+                          ? `${trimmedName} value`
+                          : `Field ${index + 1} value`
+                    }
+                    aria-invalid={valueInvalid ? "true" : undefined}
+                    autoComplete="off"
+                    spellCheck={false}
+                    disabled={busy}
+                  />
+                  {isTrailing ? (
+                    <span className={styles.editRemoveSpacer} aria-hidden="true" />
+                  ) : (
+                    <button
+                      type="button"
+                      className={styles.editRemoveBtn}
+                      aria-label={
+                        trimmedName.length > 0
+                          ? `Remove ${trimmedName} field`
+                          : `Remove field ${index + 1}`
+                      }
+                      onClick={() => removeRow(row.id)}
+                      disabled={busy}
+                    >
+                      <svg
+                        width="14"
+                        height="14"
+                        viewBox="0 0 14 14"
+                        fill="none"
+                        aria-hidden="true"
+                      >
+                        <path
+                          d="M3.5 3.5L10.5 10.5M10.5 3.5L3.5 10.5"
+                          stroke="currentColor"
+                          strokeWidth="1.6"
+                          strokeLinecap="round"
+                        />
+                      </svg>
+                    </button>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        </div>
+
+        <div className={styles.editFieldGroup}>
+          <label htmlFor={hostsId} className={styles.editFieldLabel}>
             {isLogin ? "Sign-in hosts" : "Allowed hosts"}
           </label>
           <textarea
-            id={`edit-hosts-${cred.id}`}
-            className="mono"
+            id={hostsId}
+            className={`${styles.editInput} ${styles.editTextarea}`}
             value={hostsText}
-            onChange={(e) => setHostsText(e.target.value)}
+            onChange={(e) => {
+              setServerError(null);
+              setHostsText(e.target.value);
+            }}
             placeholder={isLogin ? "example.com" : "api.example.com"}
             rows={3}
             autoComplete="off"
+            spellCheck={false}
+            disabled={busy}
           />
-          <span className="field-hint">
-            {isLogin
-              ? "Sign-in pages where Trusty Squire may fill this login. One per line."
-              : "Hosts where Trusty Squire may inject this credential. One per line."}
-          </span>
-        </div>
-        <div className="form-actions">
-          <button
-            className="btn-primary"
-            type="button"
-            onClick={() => void save()}
-            disabled={busy}
-          >
-            {busy ? "Verifying & saving…" : "Save changes"}
-          </button>
-          <button className="btn-secondary" type="button" onClick={onClose}>
-            Cancel
-          </button>
-        </div>
-      </div>
-    </Modal>
-  );
-}
-
-/**
- * Write-only secret rotation modal: replaces stored fields via
- * PATCH /v1/vault/credentials/:id without ever calling /reveal.
- */
-function RotateSecretModal({
-  cred,
-  onClose,
-  onSaved,
-}: {
-  cred: Cred;
-  onClose: () => void;
-  onSaved: () => void;
-}) {
-  const [fields, setFields] = useState<FieldsResult>({ map: null, error: null });
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-
-  const initialEmptyMap: Record<string, string> | null =
-    cred.field_names.length > 0
-      ? Object.fromEntries(cred.field_names.map((name) => [name, ""]))
-      : null;
-
-  const rotate = useCallback(async () => {
-    const map = fields.map;
-    if (map === null) {
-      setError(fields.error ?? "Enter a replacement value for each field.");
-      return;
-    }
-    setBusy(true);
-    setError(null);
-    try {
-      await apiPatch(`/v1/vault/credentials/${cred.id}`, { fields: map });
-      onSaved();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Couldn't rotate this secret.");
-      setBusy(false);
-    }
-  }, [cred.id, fields, onSaved]);
-
-  return (
-    <Modal
-      title={`Rotate ${cred.service ?? "credential"}`}
-      subtitle="Enter new secret values to replace the stored ciphertext. Existing values stay write-only; use Show on the row if you need to inspect them first."
-      onClose={onClose}
-    >
-      <div className="form">
-        {error !== null && <div className="form-err">{error}</div>}
-        <CredentialFields
-          idPrefix={`rotate-${cred.id}`}
-          initialFields={initialEmptyMap}
-          onChange={setFields}
-        />
-        <div className="form-actions">
-          <button
-            className="btn-primary"
-            type="button"
-            onClick={() => void rotate()}
-            disabled={busy}
-          >
-            {busy ? "Rotating…" : "Replace secret"}
-          </button>
-          <button className="btn-secondary" type="button" onClick={onClose}>
-            Cancel
-          </button>
         </div>
       </div>
     </Modal>

@@ -1944,3 +1944,187 @@
     padding: 11px 12px;
   }
 }
+
+/* Unified plain-text Edit Credential modal (Daylight Ledger tokens) */
+.editForm {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  min-width: 0;
+}
+
+.editFieldGroup {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.editFieldLabel {
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.35;
+  color: var(--c-ink);
+}
+
+.editFieldsList {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.editFieldRow {
+  display: grid;
+  grid-template-columns: 140px minmax(0, 1fr) 36px;
+  gap: 8px;
+  align-items: center;
+  min-width: 0;
+}
+
+.editInput {
+  width: 100%;
+  min-width: 0;
+  padding: 8px 10px;
+  font-family: var(--c-font-code);
+  font-size: 12.5px;
+  line-height: 1.4;
+  color: var(--c-ink);
+  background: var(--c-surface);
+  border: 1px solid var(--c-border-hover);
+  border-radius: 8px;
+  transition:
+    border-color 150ms ease,
+    background 150ms ease;
+}
+
+.editInput::placeholder {
+  color: var(--c-ink-tertiary);
+  opacity: 1;
+}
+
+.editInput:focus-visible {
+  outline: 2px solid var(--c-ink);
+  outline-offset: 1px;
+  border-color: var(--c-ink);
+}
+
+.editInput:disabled {
+  background: var(--c-surface-muted);
+  color: var(--c-ink-tertiary);
+  border-color: var(--c-border);
+  cursor: default;
+}
+
+.editInputPlaceholder {
+  background: var(--c-bg);
+  border-style: dashed;
+  border-color: var(--c-border-hover);
+}
+
+.editInputErr {
+  border-color: var(--c-danger-ink);
+  background: var(--c-danger-bg);
+  color: var(--c-danger-ink);
+}
+
+.editTextarea {
+  min-height: 68px;
+  resize: vertical;
+  white-space: pre-wrap;
+}
+
+.editRemoveBtn {
+  appearance: none;
+  width: 36px;
+  height: 36px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 8px;
+  border: 1px solid var(--c-border);
+  background: var(--c-surface);
+  color: var(--c-ink-secondary);
+  cursor: pointer;
+  flex-shrink: 0;
+  transition:
+    background 150ms ease,
+    border-color 150ms ease,
+    color 150ms ease;
+}
+
+.editRemoveBtn:hover:not(:disabled) {
+  background: var(--c-danger-bg);
+  border-color: var(--c-danger-border);
+  color: var(--c-danger-ink);
+}
+
+.editRemoveBtn:focus-visible {
+  outline: 2px solid var(--c-ink);
+  outline-offset: 2px;
+}
+
+.editRemoveBtn:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+.editRemoveSpacer {
+  display: block;
+  width: 36px;
+  height: 36px;
+  flex-shrink: 0;
+}
+
+.editAlert {
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--c-danger-bg);
+  border: 1px solid var(--c-danger-border);
+  color: var(--c-danger-ink);
+  font-size: 12.5px;
+  font-weight: 500;
+  line-height: 1.4;
+}
+
+@media (max-width: 560px) {
+  .editForm {
+    gap: 14px;
+  }
+
+  .editFieldRow {
+    grid-template-columns: minmax(0, 1fr) 44px;
+    padding-bottom: 10px;
+    border-bottom: 1px solid var(--c-border-subtle);
+  }
+
+  .editFieldRow:last-child {
+    padding-bottom: 0;
+    border-bottom: none;
+  }
+
+  .editFieldRowName {
+    grid-column: 1 / -1;
+  }
+
+  .editFieldRowTrailingValue {
+    grid-column: 1 / -1;
+  }
+
+  .editInput {
+    min-height: 44px;
+  }
+
+  .editTextarea {
+    min-height: 76px;
+  }
+
+  .editRemoveBtn {
+    width: 44px;
+    height: 44px;
+  }
+
+  .editRemoveSpacer {
+    display: none;
+  }
+}

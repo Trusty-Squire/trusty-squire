@@ -1,0 +1,444 @@
+import type { FastifyInstance } from "fastify";
+import { exportJWK, generateKeyPair, SignJWT } from "jose";
+import { VAULT_AUDIT_TYPES } from "@trusty-squire/vault";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { issueAgentSession } from "../auth/agent.js";
+import { issueSession, SESSION_COOKIE_NAME, signSessionJwt } from "../auth/session.js";
+import { buildServer } from "../server.js";
+import { EDIT_TOKEN_TTL_MS } from "../services/credential-edit-token.js";
+import { buildInMemoryDeps, type ApiDeps } from "../services/deps.js";
+import {
+  CREDENTIAL_FETCH_VOUCH_CONTEXT,
+  createVouchMandateVerifier,
+  type VouchMandateVerifier,
+} from "../services/vouch-mandate.js";
+
+const SESSION_SECRET = "vault-edit-session-test-secret";
+const AUDIENCE = "vault-edit-session-customer";
+const OWNER_DEVICE_TOKEN = "dev_owner_edit_session";
+const OWNER_SIGNING_DEVICE_ID = "sdev_owner_edit_faceid";
+
+type SigningKey = Awaited<ReturnType<typeof generateKeyPair>>["privateKey"];
+
+describe("single-ceremony edit_token and unified PATCH /v1/vault/credentials/:id", () => {
+  let server: FastifyInstance;
+  let deps: ApiDeps;
+  let nowMs: number;
+  let signingKey: SigningKey;
+  let vouchVerifier: VouchMandateVerifier;
+  let accountId: string;
+  let cookie: string;
+
+  beforeEach(async () => {
+    nowMs = Date.parse("2026-10-01T12:00:00.000Z");
+    vi.stubEnv("VOUCHFLOW_CUSTOMER_ID", AUDIENCE);
+    const keys = await generateKeyPair("ES256");
+    signingKey = keys.privateKey;
+    const publicJwk = await exportJWK(keys.publicKey);
+    publicJwk.kid = "vault-edit-test-key";
+    deps = buildInMemoryDeps({ sessionSecret: SESSION_SECRET, now: () => new Date(nowMs) });
+    vouchVerifier = createVouchMandateVerifier(
+      async () => Response.json({ keys: [publicJwk] }),
+      "https://vouchflow.test",
+    );
+    server = await buildServer({ deps, vouchVerifier });
+    const account = await deps.accountStore.createAccount("editor@example.test", "Editor");
+    accountId = account.id;
+    cookie = await makeWebCookie(accountId);
+    const reg = await server.inject({
+      method: "POST",
+      url: "/v1/vouchflow/devices",
+      headers: { cookie, "content-type": "application/json" },
+      payload: { device_token: OWNER_DEVICE_TOKEN },
+    });
+    expect(reg.statusCode).toBe(204);
+  });
+
+  afterEach(async () => {
+    vi.unstubAllEnvs();
+    await server.close();
+  });
+
+  async function makeWebCookie(account: string): Promise<string> {
+    const { record, jwt } = issueSession({
+      account_id: account,
+      ip: null,
+      user_agent: null,
+      now: new Date(nowMs),
+    });
+    await deps.sessionStore.insert(record);
+    return `${SESSION_COOKIE_NAME}=${signSessionJwt(jwt, SESSION_SECRET)}`;
+  }
+
+  async function makeAgentToken(account: string): Promise<string> {
+    const session = issueAgentSession({
+      account_id: account,
+      agent_identity: "codex",
+      agent_version: "test",
+      now: new Date(nowMs),
+    });
+    await deps.agentSessionStore.insert(session.record);
+    return session.raw_token;
+  }
+
+  async function createCred(
+    webCookie: string,
+    payload: Record<string, unknown>,
+  ): Promise<{ id: string; reference: string }> {
+    const res = await server.inject({
+      method: "POST",
+      url: "/v1/vault/credentials/manual",
+      headers: { cookie: webCookie, "content-type": "application/json" },
+      payload,
+    });
+    expect(res.statusCode).toBe(201);
+    const reference = (res.json() as { reference: string }).reference;
+    const list = await server.inject({
+      method: "GET",
+      url: "/v1/vault/credentials",
+      headers: { cookie: webCookie },
+    });
+    const creds = (list.json() as { credentials: Array<{ id: string; reference: string }> })
+      .credentials;
+    return creds.find((c) => c.reference === reference)!;
+  }
+
+  async function completeFetchApproval(
+    authHeader: { cookie: string } | { authorization: string },
+    reference: string,
+    deviceToken = OWNER_DEVICE_TOKEN,
+    signingDeviceId = OWNER_SIGNING_DEVICE_ID,
+  ): Promise<{ approvalId: string; fields: Record<string, string>; editToken?: string }> {
+    const created = await server.inject({
+      method: "POST",
+      url: "/v1/vault/fetch-approvals",
+      headers: { ...authHeader, "content-type": "application/json" },
+      payload: { reference, reason: "Edit credential" },
+    });
+    expect([200, 201]).toContain(created.statusCode);
+    const approvalId = (created.json() as { approval_id: string }).approval_id;
+
+    const ceremonyRes = await server.inject({
+      method: "GET",
+      url: `/v1/vault/fetch-approvals/${encodeURIComponent(approvalId)}/ceremony`,
+    });
+    expect(ceremonyRes.statusCode).toBe(200);
+    const { payload_sha256 } = ceremonyRes.json() as { payload_sha256: string };
+
+    const jws = await new SignJWT({
+      context: CREDENTIAL_FETCH_VOUCH_CONTEXT,
+      payload_sha256,
+      confidence: "low",
+      mandate_id: `mandate_${approvalId}`,
+      device_token: deviceToken,
+      signing_device_id: signingDeviceId,
+    })
+      .setProtectedHeader({ alg: "ES256", kid: "vault-edit-test-key" })
+      .setIssuer("https://vouchflow.dev")
+      .setAudience(AUDIENCE)
+      .setIssuedAt()
+      .setExpirationTime("10m")
+      .sign(signingKey);
+
+    const approveRes = await server.inject({
+      method: "POST",
+      url: `/v1/vault/fetch-approvals/${encodeURIComponent(approvalId)}/approve`,
+      headers: { "content-type": "application/json" },
+      payload: { jws },
+    });
+    expect(approveRes.statusCode).toBe(200);
+
+    const consumed = await server.inject({
+      method: "GET",
+      url: `/v1/vault/fetch-approvals/${encodeURIComponent(approvalId)}`,
+      headers: authHeader,
+    });
+    expect(consumed.statusCode).toBe(200);
+    const body = consumed.json() as {
+      fields: Record<string, string>;
+      edit_token?: string;
+    };
+    return {
+      approvalId,
+      fields: body.fields,
+      ...(body.edit_token !== undefined ? { editToken: body.edit_token } : {}),
+    };
+  }
+
+  it("mints edit_token on web fetch-approval claim, commits fields + metadata in one PATCH, audits signingDeviceId, and consumes token", async () => {
+    const cred = await createCred(cookie, {
+      service: "lulu.com",
+      fields: { username: "ops@whitejade.xyz", password: "old-password" },
+      observed_hosts: ["lulu.com"],
+    });
+
+    const opened = await completeFetchApproval({ cookie }, cred.reference);
+    expect(opened.fields).toEqual({
+      username: "ops@whitejade.xyz",
+      password: "old-password",
+    });
+    expect(opened.editToken).toMatch(/^cet1\./);
+
+    const patch = await server.inject({
+      method: "PATCH",
+      url: `/v1/vault/credentials/${cred.id}`,
+      headers: { cookie, "content-type": "application/json" },
+      payload: {
+        edit_token: opened.editToken,
+        label: "prod",
+        allowed_hosts: ["lulu.com", "api.lulu.com"],
+        fields: {
+          username: "ops@whitejade.xyz",
+          client_key: "lulu_live_9a4f8c21",
+        },
+      },
+    });
+    expect(patch.statusCode).toBe(200);
+    const patchBody = patch.json() as {
+      rotated_at: string;
+      label: string;
+      allowed_hosts: string[];
+      field_names: string[];
+    };
+    expect(typeof patchBody.rotated_at).toBe("string");
+    expect(patchBody.label).toBe("prod");
+    expect(patchBody.allowed_hosts).toEqual(["lulu.com", "api.lulu.com"]);
+    expect(patchBody.field_names).toEqual(["username", "client_key"]);
+
+    // Verify stored credential + decrypted fields reflect both edits.
+    const stored = await deps.credentialStore.findActive(cred.reference);
+    expect(stored?.label).toBe("prod");
+    expect(stored?.allowed_hosts).toEqual(["lulu.com", "api.lulu.com"]);
+    expect(stored?.field_names).toEqual(["username", "client_key"]);
+
+    const revealedAfter = await completeFetchApproval({ cookie }, cred.reference);
+    expect(revealedAfter.fields).toEqual({
+      username: "ops@whitejade.xyz",
+      client_key: "lulu_live_9a4f8c21",
+    });
+
+    // Activity audit rows carry the signingDeviceId and approvalId.
+    const audits = await deps.vaultAuditStore.list(accountId, { reference: cred.reference });
+    const metaAudit = audits.find(
+      (e) =>
+        e.type === VAULT_AUDIT_TYPES.metadataEdited &&
+        e.payload.approval_id === opened.approvalId,
+    );
+    expect(metaAudit).toBeDefined();
+    expect(metaAudit?.payload.signing_device_id).toBe(OWNER_SIGNING_DEVICE_ID);
+    expect(metaAudit?.payload.label).toBe("prod");
+
+    const rotatedAudit = audits.find(
+      (e) =>
+        e.type === VAULT_AUDIT_TYPES.rotated && e.payload.approval_id === opened.approvalId,
+    );
+    expect(rotatedAudit).toBeDefined();
+    expect(rotatedAudit?.payload.signing_device_id).toBe(OWNER_SIGNING_DEVICE_ID);
+
+    // Reusing the same edit_token fails with 409 edit_token_consumed.
+    const replay = await server.inject({
+      method: "PATCH",
+      url: `/v1/vault/credentials/${cred.id}`,
+      headers: { cookie, "content-type": "application/json" },
+      payload: {
+        edit_token: opened.editToken,
+        label: "staging",
+      },
+    });
+    expect(replay.statusCode).toBe(409);
+    expect(replay.json()).toEqual({ error: "edit_token_consumed" });
+  });
+
+  it("does not mint edit_token for agent fetch-approval claims", async () => {
+    const cred = await createCred(cookie, {
+      service: "OpenAI",
+      value: "sk-agent-test",
+    });
+    const agentToken = await makeAgentToken(accountId);
+    const opened = await completeFetchApproval(
+      { authorization: `Bearer ${agentToken}` },
+      cred.reference,
+    );
+    expect(opened.fields).toEqual({ value: "sk-agent-test" });
+    expect(opened.editToken).toBeUndefined();
+  });
+
+  it("rejects metadata modification without edit_token (403 edit_token_required) and leaves credential unchanged", async () => {
+    const cred = await createCred(cookie, {
+      service: "Stripe",
+      value: "sk_live_initial",
+      observed_hosts: ["api.stripe.com"],
+    });
+
+    const res = await server.inject({
+      method: "PATCH",
+      url: `/v1/vault/credentials/${cred.id}`,
+      headers: { cookie, "content-type": "application/json" },
+      payload: {
+        label: "tampered",
+        allowed_hosts: ["evil.example.com"],
+        fields: { value: "sk_live_tampered" },
+      },
+    });
+    expect(res.statusCode).toBe(403);
+    expect(res.json()).toEqual({ error: "edit_token_required" });
+
+    const stored = await deps.credentialStore.findActive(cred.reference);
+    expect(stored?.label).toBe("default");
+    expect(stored?.allowed_hosts).toEqual(["api.stripe.com"]);
+    const revealed = await completeFetchApproval({ cookie }, cred.reference);
+    expect(revealed.fields).toEqual({ value: "sk_live_initial" });
+  });
+
+  it("rejects edit_token from another credential, another account, tampered token, or expired token with 401 edit_token_invalid", async () => {
+    const credA = await createCred(cookie, { service: "ServiceA", value: "secret-a" });
+    const credB = await createCred(cookie, { service: "ServiceB", value: "secret-b" });
+
+    const openedA = await completeFetchApproval({ cookie }, credA.reference);
+    expect(openedA.editToken).toBeDefined();
+
+    // 1. Token minted for credA used on credB.
+    const wrongCred = await server.inject({
+      method: "PATCH",
+      url: `/v1/vault/credentials/${credB.id}`,
+      headers: { cookie, "content-type": "application/json" },
+      payload: { edit_token: openedA.editToken, label: "hijack" },
+    });
+    expect(wrongCred.statusCode).toBe(401);
+    expect(wrongCred.json()).toEqual({ error: "edit_token_invalid" });
+
+    // 2. Account B uses Account A's token on Account B's own credential.
+    const otherAccount = await deps.accountStore.createAccount("other@example.test", "Other");
+    const otherCookie = await makeWebCookie(otherAccount.id);
+    const otherCred = await createCred(otherCookie, { service: "OtherSvc", value: "secret-o" });
+    const wrongAccount = await server.inject({
+      method: "PATCH",
+      url: `/v1/vault/credentials/${otherCred.id}`,
+      headers: { cookie: otherCookie, "content-type": "application/json" },
+      payload: { edit_token: openedA.editToken, label: "cross-account" },
+    });
+    expect(wrongAccount.statusCode).toBe(401);
+    expect(wrongAccount.json()).toEqual({ error: "edit_token_invalid" });
+
+    // 3. Tampered token.
+    const tampered = await server.inject({
+      method: "PATCH",
+      url: `/v1/vault/credentials/${credA.id}`,
+      headers: { cookie, "content-type": "application/json" },
+      payload: { edit_token: `${openedA.editToken!.slice(0, -4)}AAAA`, label: "tamper" },
+    });
+    expect(tampered.statusCode).toBe(401);
+    expect(tampered.json()).toEqual({ error: "edit_token_invalid" });
+
+    // 4. Expired token (advance past 10m TTL).
+    nowMs += EDIT_TOKEN_TTL_MS + 1000;
+    const expired = await server.inject({
+      method: "PATCH",
+      url: `/v1/vault/credentials/${credA.id}`,
+      headers: { cookie, "content-type": "application/json" },
+      payload: { edit_token: openedA.editToken, label: "late" },
+    });
+    expect(expired.statusCode).toBe(401);
+    expect(expired.json()).toEqual({ error: "edit_token_invalid" });
+  });
+
+  it("leaves edit_token unconsumed and writes nothing on 400 invalid host or 409 label conflict, allowing retry without re-auth", async () => {
+    const cred1 = await createCred(cookie, {
+      service: "lulu.com",
+      label: "default",
+      fields: { username: "a@example.test", password: "pw1" },
+      auth_strategy: "username_password",
+      login_hosts: ["lulu.com"],
+    });
+    await createCred(cookie, {
+      service: "lulu.com",
+      label: "staging",
+      fields: { username: "b@example.test", password: "pw2" },
+      auth_strategy: "username_password",
+      login_hosts: ["lulu.com"],
+    });
+
+    const opened = await completeFetchApproval({ cookie }, cred1.reference);
+
+    // 1. Invalid login host -> 400; neither fields nor metadata written; token stays valid.
+    const badHost = await server.inject({
+      method: "PATCH",
+      url: `/v1/vault/credentials/${cred1.id}`,
+      headers: { cookie, "content-type": "application/json" },
+      payload: {
+        edit_token: opened.editToken,
+        login_hosts: ["not a valid host"],
+        fields: { username: "a@example.test", password: "pw-changed" },
+      },
+    });
+    expect(badHost.statusCode).toBe(400);
+    expect(badHost.json()).toEqual({ error: "invalid_login_host" });
+
+    // 2. Colliding label -> 409; neither fields nor metadata written; token stays valid.
+    const conflict = await server.inject({
+      method: "PATCH",
+      url: `/v1/vault/credentials/${cred1.id}`,
+      headers: { cookie, "content-type": "application/json" },
+      payload: {
+        edit_token: opened.editToken,
+        label: "staging",
+        login_hosts: ["lulu.com"],
+        fields: { username: "a@example.test", password: "pw-changed" },
+      },
+    });
+    expect(conflict.statusCode).toBe(409);
+    expect(conflict.json()).toEqual({ error: "credential_name_conflict" });
+
+    // 3. Empty fields object -> 400; token stays valid.
+    const emptyFields = await server.inject({
+      method: "PATCH",
+      url: `/v1/vault/credentials/${cred1.id}`,
+      headers: { cookie, "content-type": "application/json" },
+      payload: {
+        edit_token: opened.editToken,
+        fields: {},
+      },
+    });
+    expect(emptyFields.statusCode).toBe(400);
+
+    // Verify original fields were NEVER modified by the failed attempts.
+    const checkMid = await completeFetchApproval({ cookie }, cred1.reference);
+    expect(checkMid.fields).toEqual({ username: "a@example.test", password: "pw1" });
+
+    // 4. Retry with the ORIGINAL edit_token after fixing typo -> 200 without second Face ID!
+    const retry = await server.inject({
+      method: "PATCH",
+      url: `/v1/vault/credentials/${cred1.id}`,
+      headers: { cookie, "content-type": "application/json" },
+      payload: {
+        edit_token: opened.editToken,
+        label: "prod",
+        login_hosts: ["lulu.com", "account.lulu.com"],
+        fields: { username: "a@example.test", password: "pw-changed" },
+      },
+    });
+    expect(retry.statusCode).toBe(200);
+    const stored = await deps.credentialStore.findActive(cred1.reference);
+    expect(stored?.label).toBe("prod");
+    expect(stored?.metadata.login_hosts).toEqual(["lulu.com", "account.lulu.com"]);
+  });
+
+  it("preserves backward-compatible field-only PATCH without edit_token", async () => {
+    const cred = await createCred(cookie, {
+      service: "Anthropic",
+      fields: { api_key: "sk-ant-1" },
+    });
+
+    const patch = await server.inject({
+      method: "PATCH",
+      url: `/v1/vault/credentials/${cred.id}`,
+      headers: { cookie, "content-type": "application/json" },
+      payload: { fields: { api_key: "sk-ant-2" } },
+    });
+    expect(patch.statusCode).toBe(200);
+    expect(typeof (patch.json() as { rotated_at: string }).rotated_at).toBe("string");
+
+    const revealed = await completeFetchApproval({ cookie }, cred.reference);
+    expect(revealed.fields).toEqual({ api_key: "sk-ant-2" });
+  });
+});

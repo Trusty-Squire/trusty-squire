@@ -31,7 +31,13 @@ import type { ApiDeps } from "../services/deps.js";
 import type { EmailForwarder } from "../services/email-forwarder.js";
 import { buildEmailForwarder } from "../services/webhook-forwarder.js";
 import { clearSessionCookie } from "../auth/middleware.js";
-import { credentialLabelSchema } from "../services/credential-metadata.js";
+import {
+  applyCredentialMetadataChanges,
+  credentialLabelSchema,
+  editableMetadata,
+  type CredentialMutationMetadata,
+} from "../services/credential-metadata.js";
+import type { CredentialEditTokenPayload } from "../services/credential-edit-token.js";
 
 const AUDIT_TYPE_VALUES = Object.values(VAULT_AUDIT_TYPES) as [VaultAuditType, ...VaultAuditType[]];
 
@@ -106,11 +112,25 @@ const patchBody = z
   .object({
     value: z.string().min(1).max(8192).optional(),
     fields: z.record(z.string().min(1).max(8192)).optional(),
+    label: credentialLabelSchema.optional(),
+    allowed_hosts: z.array(z.string().min(1).max(256)).max(50).optional(),
+    login_hosts: z.array(z.string().min(1).max(253)).max(20).optional(),
+    edit_token: z.string().min(1).max(4096).optional(),
+  })
+  .strict()
+  .refine((b) => b.fields === undefined || Object.keys(b.fields).length > 0, {
+    message: "fields must include at least one entry",
   })
   .refine(
-    (b) => b.value !== undefined || (b.fields !== undefined && Object.keys(b.fields).length > 0),
+    (b) =>
+      b.value !== undefined ||
+      (b.fields !== undefined && Object.keys(b.fields).length > 0) ||
+      b.label !== undefined ||
+      b.allowed_hosts !== undefined ||
+      b.login_hosts !== undefined,
     {
-      message: "one of value or fields is required",
+      message:
+        "at least one of value, fields, label, allowed_hosts, or login_hosts is required",
     },
   );
 
@@ -153,6 +173,58 @@ function fieldsFrom(b: {
 }): Record<string, string> {
   if (b.fields !== undefined && Object.keys(b.fields).length > 0) return b.fields;
   return { value: b.value! };
+}
+
+function normalizePatchFields(b: {
+  value?: string | undefined;
+  fields?: Record<string, string> | undefined;
+}): { ok: true; fields: Record<string, string> } | { ok: false; error: string } {
+  if (b.fields === undefined) {
+    return { ok: true, fields: { value: b.value! } };
+  }
+  const normalized: Record<string, string> = {};
+  for (const [rawName, val] of Object.entries(b.fields)) {
+    const name = rawName.trim();
+    if (name.length === 0 || name.length > 120) {
+      return { ok: false, error: "invalid_field_name" };
+    }
+    if (Object.prototype.hasOwnProperty.call(normalized, name)) {
+      return { ok: false, error: "duplicate_field_name" };
+    }
+    normalized[name] = val;
+  }
+  if (Object.keys(normalized).length === 0) {
+    return { ok: false, error: "fields_required" };
+  }
+  return { ok: true, fields: normalized };
+}
+
+function sameMetadata(
+  left: CredentialMutationMetadata,
+  right: CredentialMutationMetadata,
+): boolean {
+  return (
+    left.label === right.label &&
+    left.auth_strategy === right.auth_strategy &&
+    left.allowed_hosts.length === right.allowed_hosts.length &&
+    left.allowed_hosts.every((value, index) => value === right.allowed_hosts[index]) &&
+    left.login_hosts.length === right.login_hosts.length &&
+    left.login_hosts.every((value, index) => value === right.login_hosts[index])
+  );
+}
+
+function metadataAfterEdit(
+  current: Record<string, unknown>,
+  after: CredentialMutationMetadata,
+): Record<string, unknown> {
+  const next: Record<string, unknown> = { ...current };
+  delete next.auth_strategy;
+  delete next.login_hosts;
+  next.login_hosts = after.login_hosts;
+  if (after.auth_strategy !== null) {
+    next.auth_strategy = after.auth_strategy;
+  }
+  return next;
 }
 
 function normaliseLoginHosts(rawHosts: string[] | undefined): string[] | undefined | null {
@@ -310,7 +382,7 @@ export const registerVaultRoute: FastifyPluginAsync<{
     },
   );
 
-  // ── replace fields (web): rotate / field edit ────────────────
+  // ── replace fields and/or metadata (web): unified edit / rotate ──
   fastify.patch<{ Params: { id: string } }>(
     "/v1/vault/credentials/:id",
     { preHandler: opts.requireWeb },
@@ -330,14 +402,233 @@ export const registerVaultRoute: FastifyPluginAsync<{
         reply.code(404).send({ error: "credential_not_found" });
         return;
       }
+
+      const data = parsed.data;
+      const hasFieldsInput = data.value !== undefined || data.fields !== undefined;
+      const hasMetadataInput =
+        data.label !== undefined ||
+        data.allowed_hosts !== undefined ||
+        data.login_hosts !== undefined;
+
+      // Any metadata modification on PATCH must be backed by a valid, unconsumed
+      // KMS-sealed edit_token minted from a live Vouchflow fetch approval for
+      // this exact (account, credential).
+      if (hasMetadataInput && data.edit_token === undefined) {
+        reply.code(403).send({ error: "edit_token_required" });
+        return;
+      }
+
+      let editTokenPayload: CredentialEditTokenPayload | null = null;
+      if (data.edit_token !== undefined) {
+        const verified = await opts.deps.credentialEditTokens.verify(data.edit_token, {
+          accountId: auth.account_id,
+          credentialId: target.id,
+          reference: target.reference,
+        });
+        if (!verified.ok) {
+          reply.code(verified.error === "edit_token_consumed" ? 409 : 401).send({
+            error: verified.error,
+          });
+          return;
+        }
+        editTokenPayload = verified.payload;
+      }
+
+      // Validate fields BEFORE writing anything so validation errors never
+      // partially mutate the credential or consume the edit_token.
+      let normalizedFields: Record<string, string> | null = null;
+      if (hasFieldsInput) {
+        const checked = normalizePatchFields(data);
+        if (!checked.ok) {
+          reply.code(400).send({ error: checked.error });
+          return;
+        }
+        normalizedFields = checked.fields;
+      }
+
+      // Validate metadata (host normalization + label uniqueness) BEFORE writing.
+      const beforeMeta = editableMetadata(target);
+      let nextMeta: CredentialMutationMetadata = beforeMeta;
+      let metadataChanged = false;
+      if (hasMetadataInput) {
+        if (data.allowed_hosts !== undefined) {
+          for (const rawHost of data.allowed_hosts) {
+            const normalizedOne = normalizeCredentialHosts([rawHost], "allowed");
+            if (normalizedOne === null || normalizedOne.length === 0) {
+              reply.code(400).send({ error: "invalid_allowed_host" });
+              return;
+            }
+          }
+        }
+        const applied = applyCredentialMetadataChanges(beforeMeta, {
+          ...(data.label !== undefined ? { label: data.label } : {}),
+          ...(data.allowed_hosts !== undefined
+            ? { allowed_hosts: { mode: "replace", hosts: data.allowed_hosts } }
+            : {}),
+          ...(data.login_hosts !== undefined
+            ? { login_hosts: { mode: "replace", hosts: data.login_hosts } }
+            : {}),
+        });
+        if ("error" in applied) {
+          reply.code(400).send({ error: applied.error });
+          return;
+        }
+        nextMeta = applied;
+        metadataChanged = !sameMetadata(beforeMeta, nextMeta);
+
+        if (
+          metadataChanged &&
+          nextMeta.label !== target.label &&
+          typeof target.metadata.service === "string"
+        ) {
+          const collision = await opts.deps.credentialStore.findActiveByServiceLabel(
+            auth.account_id,
+            target.metadata.service,
+            nextMeta.label,
+          );
+          if (collision !== null && collision.id !== target.id) {
+            reply.code(409).send({ error: "credential_name_conflict" });
+            return;
+          }
+        }
+      }
+
+      if (
+        editTokenPayload !== null &&
+        !opts.deps.credentialEditTokens.beginCommit(editTokenPayload.tokenId)
+      ) {
+        reply.code(409).send({ error: "edit_token_consumed" });
+        return;
+      }
+
+      const service = typeof target.metadata.service === "string" ? target.metadata.service : null;
+      let metadataWritten = false;
+      let nextMetadataObject: Record<string, unknown> | null = null;
       try {
-        const result = await opts.deps.vault.replaceFields(
-          target.reference,
-          auth.account_id,
-          fieldsFrom(parsed.data),
-        );
-        return reply.code(200).send(result);
+        if (metadataChanged) {
+          nextMetadataObject = metadataAfterEdit(target.metadata, nextMeta);
+          const updated = await opts.deps.credentialStore.updateMetadata(
+            target.reference,
+            {
+              label: target.label,
+              allowed_hosts: target.allowed_hosts,
+              metadata: target.metadata,
+            },
+            {
+              label: nextMeta.label,
+              allowed_hosts: nextMeta.allowed_hosts,
+              metadata: nextMetadataObject,
+            },
+          );
+          if (updated === "conflict") {
+            if (editTokenPayload !== null) {
+              opts.deps.credentialEditTokens.abortCommit(editTokenPayload.tokenId);
+            }
+            reply.code(409).send({ error: "credential_name_conflict" });
+            return;
+          }
+          if (updated === "changed") {
+            if (editTokenPayload !== null) {
+              opts.deps.credentialEditTokens.abortCommit(editTokenPayload.tokenId);
+            }
+            reply.code(409).send({ error: "credential_metadata_changed" });
+            return;
+          }
+          metadataWritten = true;
+        }
+
+        let rotateResult: { rotated_at: string } | null = null;
+        if (normalizedFields !== null) {
+          rotateResult = await opts.deps.vault.replaceFields(
+            target.reference,
+            auth.account_id,
+            normalizedFields,
+            editTokenPayload !== null
+              ? {
+                  task_id: null,
+                  agent_identity: null,
+                  invocation_id: editTokenPayload.approvalId,
+                  purpose: "credential_edit",
+                }
+              : undefined,
+          );
+          if (editTokenPayload !== null) {
+            const recentRotated = await opts.deps.vaultAuditStore.list(auth.account_id, {
+              reference: target.reference,
+              type: VAULT_AUDIT_TYPES.rotated,
+              limit: 5,
+            });
+            const matching = recentRotated.find(
+              (entry) => entry.payload.attribution?.invocation_id === editTokenPayload.approvalId,
+            );
+            if (matching !== undefined) {
+              await opts.deps.vaultAuditStore.amend(matching.id, {
+                approval_id: editTokenPayload.approvalId,
+                label: nextMeta.label,
+                ...(service !== null ? { service } : {}),
+                ...(editTokenPayload.signingDeviceId !== null
+                  ? { signing_device_id: editTokenPayload.signingDeviceId }
+                  : {}),
+              });
+            }
+          }
+        }
+
+        if (metadataChanged && editTokenPayload !== null) {
+          await opts.deps.vaultAuditStore.record({
+            account_id: auth.account_id,
+            type: VAULT_AUDIT_TYPES.metadataEdited,
+            payload: {
+              reference: target.reference,
+              requester: "user",
+              ...(service !== null ? { service } : {}),
+              label: nextMeta.label,
+              approval_id: editTokenPayload.approvalId,
+              ...(editTokenPayload.signingDeviceId !== null
+                ? { signing_device_id: editTokenPayload.signingDeviceId }
+                : {}),
+            },
+          });
+        }
+
+        if (editTokenPayload !== null) {
+          opts.deps.credentialEditTokens.commitSuccess(
+            editTokenPayload.tokenId,
+            editTokenPayload.exp,
+          );
+        }
+
+        return reply.code(200).send({
+          ...(rotateResult !== null ? rotateResult : {}),
+          id: target.id,
+          reference: target.reference,
+          label: nextMeta.label,
+          allowed_hosts: nextMeta.allowed_hosts,
+          login_hosts: nextMeta.login_hosts,
+          field_names:
+            normalizedFields !== null ? Object.keys(normalizedFields) : target.field_names,
+        });
       } catch (err) {
+        if (metadataWritten && nextMetadataObject !== null) {
+          await opts.deps.credentialStore
+            .updateMetadata(
+              target.reference,
+              {
+                label: nextMeta.label,
+                allowed_hosts: nextMeta.allowed_hosts,
+                metadata: nextMetadataObject,
+              },
+              {
+                label: target.label,
+                allowed_hosts: target.allowed_hosts,
+                metadata: target.metadata,
+              },
+            )
+            .catch(() => undefined);
+        }
+        if (editTokenPayload !== null) {
+          opts.deps.credentialEditTokens.abortCommit(editTokenPayload.tokenId);
+        }
         if (err instanceof CredentialNotFoundError) {
           reply.code(404).send({ error: "credential_not_found" });
           return;
