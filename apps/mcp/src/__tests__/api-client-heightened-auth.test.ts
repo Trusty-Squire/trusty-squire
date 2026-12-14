@@ -55,4 +55,32 @@ describe("ApiClient heightened-auth notification", () => {
       digit: "28",
     });
   });
+
+  it("propagates revoked boolean from POST /v1/takeovers/:attemptId/revoke", async () => {
+    const responses = [
+      { ok: true, revoked: true },
+      { ok: true, revoked: false },
+    ];
+    let idx = 0;
+    const fetchImpl = vi.fn(async () => {
+      const payload = responses[idx++] ?? { ok: true, revoked: false };
+      return new Response(JSON.stringify(payload), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    });
+    const client = new ApiClient({
+      apiBaseUrl: "https://api.test",
+      registryBaseUrl: "https://registry.test",
+      agentSessionToken: "machine-session",
+      fetch: fetchImpl,
+    });
+
+    await expect(client.revokeTakeover("attempt-active", "sess-1")).resolves.toEqual({
+      revoked: true,
+    });
+    await expect(client.revokeTakeover("attempt-redeemed", "sess-1")).resolves.toEqual({
+      revoked: false,
+    });
+  });
 });

@@ -177,13 +177,20 @@ export async function buildServer(opts: BuildServerOpts = {}): Promise<FastifyIn
   const billingEnabled =
     process.env.BILLING_ENABLED === "true" || process.env.BILLING_ENABLED === "1";
 
-  // Omit query strings on takeover relay routes (/t/*) so capability tokens
-  // cannot leak into server logs under any query parameter encoding (%6b, etc.).
-  const sanitizeLoggedRequestUrl = (rawUrl: string): string => {
+  // Omit query strings on takeover relay routes (/t/*) — keyed off the matched
+  // route pattern AND decoded pathname — so capability tokens cannot leak into
+  // server logs under any path or query encoding (/%74/..., ?%6b=..., etc.).
+  const sanitizeLoggedRequestUrl = (rawUrl: string, routeUrl?: string): string => {
     const queryIndex = rawUrl.indexOf("?");
     if (queryIndex === -1) return rawUrl;
     const pathname = rawUrl.slice(0, queryIndex);
-    return pathname.startsWith("/t/") ? pathname : rawUrl;
+    if (routeUrl?.startsWith("/t/")) return pathname;
+    try {
+      if (decodeURIComponent(pathname).startsWith("/t/")) return pathname;
+    } catch {
+      return pathname;
+    }
+    return rawUrl;
   };
 
   const logger =
@@ -197,7 +204,7 @@ export async function buildServer(opts: BuildServerOpts = {}): Promise<FastifyIn
             req(request: FastifyRequest) {
               return {
                 method: request.method,
-                url: sanitizeLoggedRequestUrl(request.url),
+                url: sanitizeLoggedRequestUrl(request.url, request.routeOptions?.url),
                 hostname: request.hostname,
                 remoteAddress: request.ip,
                 ...(request.socket?.remotePort !== undefined

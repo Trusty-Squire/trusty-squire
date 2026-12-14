@@ -985,7 +985,23 @@ describe("Authenticated human takeover relay & notifications", () => {
     expect(forwarder.calls[0]!.text).not.toContain("?k=");
     expect(forwarder.calls[0]!.text).toContain("requires your Trusty Squire sign-in");
 
-    // Request logs omit query strings on /t/* even for percent-encoded parameter names (%6b / %6B).
+    // Request logs omit query strings on /t/* under both encoded query keys (%6b / %6B)
+    // and percent-encoded relay paths (/%74/...) — including a real 303 capability redemption.
+    const encodedAttemptRes = await postTakeover(owner, {
+      session_id: "sess-encoded-path",
+      real_origin: "https://accounts.shopify.com",
+      upstream_ticket_url: "https://share-example.trycloudflare.com/s/shopify_encoded_path_001/",
+    });
+    expect(encodedAttemptRes.statusCode).toBe(200);
+    const encodedAttemptId = (encodedAttemptRes.json() as { attempt_id: string }).attempt_id;
+    const encodedTgMsg = tgMessages[tgMessages.length - 1] ?? "";
+    const encodedCapMatch = /https?:\/\/[^\s]+\/t\/([A-Za-z0-9_-]+)\?k=([A-Za-z0-9_-]+)/.exec(
+      encodedTgMsg,
+    );
+    expect(encodedCapMatch).not.toBeNull();
+    expect(encodedCapMatch![1]).toBe(encodedAttemptId);
+    const encodedCap = encodedCapMatch![2]!;
+
     const loggedChunks: string[] = [];
     const loggedApp = await buildServer({
       deps,
@@ -999,6 +1015,24 @@ describe("Authenticated human takeover relay & notifications", () => {
       }),
     });
     try {
+      const encodedTapRes = await loggedApp.inject({
+        method: "GET",
+        url: `/%74/${encodedAttemptId}?k=${encodedCap}`,
+        headers: {
+          accept: "text/html",
+          "user-agent":
+            "Mozilla/5.0 (Linux; Android 15) AppleWebKit/537.36 Chrome/131.0.0.0 Mobile Safari/537.36",
+        },
+      });
+      expect(encodedTapRes.statusCode).toBe(303);
+      expect(encodedTapRes.headers.location).toBe(
+        "https://share-example.trycloudflare.com/s/shopify_encoded_path_001/",
+      );
+      await loggedApp.inject({
+        method: "GET",
+        url: `/%74/${encodedAttemptId}?%6b=${encodedCap}`,
+        headers: { "user-agent": "TelegramBot" },
+      });
       await loggedApp.inject({
         method: "GET",
         url: `/t/${attemptId}?k=${cap}`,
@@ -1018,7 +1052,9 @@ describe("Authenticated human takeover relay & notifications", () => {
       await loggedApp.close();
     }
     const allLogs = loggedChunks.join("");
+    expect(allLogs).toContain(`"url":"/%74/${encodedAttemptId}"`);
     expect(allLogs).toContain(`"url":"/t/${attemptId}"`);
+    expect(allLogs).not.toContain(encodedCap);
     expect(allLogs).not.toContain(cap);
     expect(allLogs).not.toContain("%6b");
     expect(allLogs).not.toContain("%6B");

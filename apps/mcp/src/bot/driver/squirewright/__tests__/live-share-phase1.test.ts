@@ -2854,7 +2854,7 @@ describe("Model B Phase 1 — Live share security, popup adoption, cookie journa
       else process.env.TRUSTY_SQUIRE_SHARE_LOCAL_ONLY = prevLocalOnly;
     });
 
-    const runScenario = async (mode: "handback" | "expiry" | "stalled_revoke") => {
+    const runScenario = async (mode: "handback" | "expiry" | "stalled_revoke" | "explicit_close") => {
       stderrLines.length = 0;
       const fake = createFakeDriver();
       const pageHandle = {
@@ -2934,7 +2934,9 @@ describe("Model B Phase 1 — Live share security, popup adoption, cookie journa
                 attemptState.expiresAtMs > nowMs
               ) {
                 attemptState.revokedAtMs = nowMs;
+                return { revoked: true };
               }
+              return { revoked: false };
             },
             listCredentials: async () => ({ credentials: [] }),
           }) as unknown as ApiClient,
@@ -2968,6 +2970,16 @@ describe("Model B Phase 1 — Live share security, popup adoption, cookie journa
       });
       expect(capturedUpstreamTicketUrl).toMatch(/^http:\/\/127\.0\.0\.1:\d+\/s\//);
 
+      if (mode === "explicit_close") {
+        // Explicit agent close before the owner opens the link -> API confirms revoked: true.
+        await broker.closeSession(principal, { sessionId: opened.sessionId }, `req_close_${mode}`);
+        await vi.waitFor(() => expect(driverClosed).toBe(true), { timeout: 3_000 });
+        expect(revokedCalls).toEqual([{ attemptId, sessionId: opened.sessionId }]);
+        expect(stderrLines.join("")).toContain(`revoked takeover ${attemptId}`);
+        expect(resolveUnavailableReason(Date.now())).toBe("revoked");
+        return;
+      }
+
       // MCP client disconnects while owner is about to tap the Telegram link!
       await broker.disconnect(principal, true);
 
@@ -2984,7 +2996,12 @@ describe("Model B Phase 1 — Live share security, popup adoption, cookie journa
         viewer.ws.send(JSON.stringify({ type: "handback" }));
         await vi.waitFor(() => expect(driverClosed).toBe(true), { timeout: 3_000 });
         expect(revokedCalls).toEqual([{ attemptId, sessionId: opened.sessionId }]);
-        expect(stderrLines.join("")).toContain(`revoked takeover ${attemptId} reason=handback`);
+        // API returned { revoked: false } because the attempt was already redeemed:
+        // broker MUST NOT log "revoked takeover" as if it revoked the row.
+        expect(stderrLines.join("")).toContain(
+          `takeover revoke no-op ${attemptId} reason=handback`,
+        );
+        expect(stderrLines.join("")).not.toContain(`revoked takeover ${attemptId}`);
         // Reopening after redemption + handback MUST still report "redeemed", not "revoked".
         expect(resolveUnavailableReason(Date.now())).toBe("redeemed");
       } else if (mode === "expiry") {
@@ -3015,6 +3032,7 @@ describe("Model B Phase 1 — Live share security, popup adoption, cookie journa
     };
 
     await runScenario("handback");
+    await runScenario("explicit_close");
     await runScenario("expiry");
     await runScenario("stalled_revoke");
   });

@@ -49,7 +49,11 @@ export interface TakeoverApiAdapter {
     expiresAt?: string,
     signal?: AbortSignal,
   ): Promise<void>;
-  revokeTakeover(attemptId: string, sessionId: string, signal?: AbortSignal): Promise<void>;
+  revokeTakeover(
+    attemptId: string,
+    sessionId: string,
+    signal?: AbortSignal,
+  ): Promise<{ readonly revoked: boolean } | void>;
 }
 
 export interface CoordinatedShareStarted {
@@ -222,13 +226,19 @@ export class BrokerTakeoverCoordinator {
       timer.unref();
     });
     try {
-      await Promise.race([
+      const result = await Promise.race([
         api.revokeTakeover(attemptId, sessionId, controller.signal),
         timeoutPromise,
       ]);
-      process.stderr.write(
-        `[browser-broker] revoked takeover ${attemptId} reason=${reason} session=${sessionId}\n`,
-      );
+      if (result !== undefined && result.revoked === true) {
+        process.stderr.write(
+          `[browser-broker] revoked takeover ${attemptId} reason=${reason} session=${sessionId}\n`,
+        );
+      } else {
+        process.stderr.write(
+          `[browser-broker] takeover revoke no-op ${attemptId} reason=${reason} session=${sessionId} revoked=false\n`,
+        );
+      }
     } catch (error) {
       const msg = error instanceof Error ? error.message : String(error);
       process.stderr.write(
