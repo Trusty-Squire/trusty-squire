@@ -131,7 +131,11 @@ import {
   probeProviderSessionsAfterCeremony,
   requestBrokerCeremony,
 } from "../bot/google-login.js";
-import type { CeremonyRequest, CeremonyView } from "../bot/broker/ceremony.js";
+import {
+  prepareCeremonyRelogin,
+  type CeremonyRequest,
+  type CeremonyView,
+} from "../bot/broker/ceremony.js";
 import { finalizeCeremonyClaim, resolveServerLaunch } from "../install/ceremony-finalize.js";
 import { clearBrowserProfile, clearProviderCookies } from "../bot/login-state.js";
 import { ProfileBusyError } from "../bot/profile.js";
@@ -270,6 +274,9 @@ async function emulateBrokerCeremony(
   request: CeremonyRequest,
 ): Promise<CeremonyView> {
   if (request.action !== "start") return { state: "none" };
+  const logout = request.forceRelogin
+    ? await prepareCeremonyRelogin(profileDir, request.forceRelogin)
+    : [];
   const status = await installPoll(request.apiBase, request.setupCode);
   if (status.status === "claimed" && status.agent_session_token !== undefined) {
     await finalizeCeremonyClaim(
@@ -287,6 +294,7 @@ async function emulateBrokerCeremony(
   return {
     state: "live",
     confirm_url: request.confirmUrl,
+    ...(logout.length ? { deferredRelogin: true as const } : {}),
     browser_location:
       request.skipBrowser === true ? { kind: "none" } : { kind: "virtual", url: TUNNEL_URL },
     reused: false,
@@ -604,7 +612,7 @@ describe("connect --target=<agent> writes a valid config", () => {
   // The incident had two connects 47s apart, each with its own token and tab on
   // the same display. A connect while a ceremony is live joins it instead.
   it.each([false, true])(
-    "joins a live ceremony before preflight (forceRelogin=%s)",
+    "respects broker admission before preflight (forceRelogin=%s)",
     async (forceRelogin) => {
       const storage = await openSessionStorage();
       await storage.write({
@@ -616,6 +624,8 @@ describe("connect --target=<agent> writes a valid config", () => {
       vi.mocked(detectProviderSessionsFromProfile).mockClear();
       vi.mocked(requestBrokerCeremony).mockImplementation(async (_profileDir, request) => {
         if (request.action === "join") {
+          if (request.forceRelogin)
+            throw new BrokerRefusal("ceremony_active", "Finish sign-in first.");
           return {
             state: "live",
             confirm_url: "https://test.invalid/install?token=first_code",
@@ -634,8 +644,11 @@ describe("connect --target=<agent> writes a valid config", () => {
       vi.stubEnv("TRUSTY_SQUIRE_BROKER_SOCKET", socket);
       const channel = captureMachineChannel();
       const error = vi.spyOn(console, "error").mockImplementation(() => {});
+      const exit = vi.spyOn(process, "exit").mockImplementation((code) => {
+        throw new Error(`exit:${code}`);
+      });
       try {
-        await connect({
+        const result = connect({
           command: "connect",
           target: "hermes",
           apiBase: "https://test.invalid",
@@ -645,8 +658,11 @@ describe("connect --target=<agent> writes a valid config", () => {
           noInteractive: true,
           json: true,
         });
+        if (forceRelogin) await expect(result).rejects.toThrow("exit:1");
+        else await result;
         expect(requestBrokerCeremony).toHaveBeenCalledWith(expect.any(String), {
           action: "join",
+          ...(forceRelogin ? { forceRelogin: "all" } : {}),
           agentConfigs: [
             expect.objectContaining({ target: "hermes", configPath: AGENTS.hermes.config_path() }),
           ],
@@ -654,9 +670,12 @@ describe("connect --target=<agent> writes a valid config", () => {
         expect(detectProviderSessionsFromProfile).not.toHaveBeenCalled();
         expect(installInitiate).not.toHaveBeenCalled();
         expect(issueMachineToken).not.toHaveBeenCalled();
-        expect(error.mock.calls.flat().join("\n")).toContain(TUNNEL_URL);
-        // Nothing about the live sign-in is disturbed, not even by a re-login.
         expect(clearProviderCookies).not.toHaveBeenCalled();
+        if (forceRelogin) {
+          expect(error.mock.calls.flat().join("\n")).not.toContain(TUNNEL_URL);
+          return;
+        }
+        expect(error.mock.calls.flat().join("\n")).toContain(TUNNEL_URL);
         expect(channel.terminal()).toMatchObject({
           state: "needs-sign-in",
           terminal: true,
@@ -664,6 +683,7 @@ describe("connect --target=<agent> writes a valid config", () => {
           browser_location: { kind: "virtual", url: TUNNEL_URL },
         });
       } finally {
+        exit.mockRestore();
         error.mockRestore();
         channel.restore();
         vi.unstubAllEnvs();
@@ -973,7 +993,7 @@ describe("connect --target=<agent> writes a valid config", () => {
         noInteractive: true,
       });
       // The busy profile's cookie clear rides the ceremony tab instead.
-      expect(lastCeremonyStart().forceReloginProviders).toEqual(["google", "github"]);
+      expect(lastCeremonyStart().forceRelogin).toBe("all");
       expect(clearBrowserProfile).not.toHaveBeenCalledWith(hermesProfile);
       expect(await readBrokerAccountBinding(hermesProfile)).toBe("acct_new");
       const marker = readBrokerUnitMarkerSync(hermesProfile);
@@ -1991,6 +2011,30 @@ describe("connect --target=<agent> writes a valid config", () => {
 });
 
 describe("connect profile selection", () => {
+  it("does not settle an unbound default from a named account's session", async () => {
+    const work = path.join(tmpHome, ".trusty-squire", "profiles", "work");
+    await rebindBrokerProfileAccount(work, "acct_work");
+    await (
+      await openSessionStorage()
+    ).write({
+      api_base_url: "https://test.invalid",
+      saved_at: new Date().toISOString(),
+      machine_token: "fixture",
+      agent_session_token: "fixture",
+      account_id: "acct_work",
+    });
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response("[]"));
+    vi.mocked(requestBrokerCeremony).mockImplementation(async (_, request) =>
+      pendingCeremony(request),
+    );
+    try {
+      await connect(parseArgs(["connect", "--no-wait"]));
+      expect(lastCeremonyStart().profile).toBeUndefined();
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+
   it("uses the single broker, isolates relogin and settles against each binding", async () => {
     const root = process.env.TRUSTY_SQUIRE_PROFILE_DIR!;
     const work = path.join(tmpHome, ".trusty-squire", "profiles", "work");
@@ -2046,6 +2090,31 @@ describe("connect profile selection", () => {
     }
   });
 
+  it("prints the single-use link for named desktop sign-in without waiting", async () => {
+    vi.mocked(requestBrokerCeremony).mockImplementation(async (_, request) => {
+      if (request.action !== "start") return { state: "none" };
+      return {
+        state: "live",
+        reused: false,
+        reservedProfile: true,
+        confirm_url: request.confirmUrl,
+        browser_location: { kind: "host_screen" },
+      };
+    });
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      await connect(parseArgs(["connect", "--new-profile=desk", "--no-wait"]));
+      const output = error.mock.calls.flat().join("\n");
+      expect(output).toContain("Profile: desk");
+      expect(output).toContain(lastCeremonyStart().confirmUrl);
+      expect(output.indexOf("Profile: desk")).toBeLessThan(
+        output.indexOf(lastCeremonyStart().confirmUrl),
+      );
+    } finally {
+      error.mockRestore();
+    }
+  });
+
   it("leaves a new reservation intact when an older waiter sees expiry", async () => {
     const dir = path.join(tmpHome, ".trusty-squire", "profiles", "work");
     const stdin = Object.getOwnPropertyDescriptor(process.stdin, "isTTY");
@@ -2086,6 +2155,7 @@ describe("connect profile selection", () => {
     return {
       state: "live",
       reused: false,
+      ...(request.reservedProfile ? { reservedProfile: true as const } : {}),
       confirm_url: request.confirmUrl,
       browser_location: { kind: "none" },
     };

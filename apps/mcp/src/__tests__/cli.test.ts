@@ -6,6 +6,8 @@
 // so the provider session lands in the profile as a side effect of
 // the install confirm itself.
 
+import { writeFile } from "node:fs/promises";
+import { dirname, join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { captureMachineChannel } from "./machine-channel.js";
 import { parseArgs, resolveConnectTargetContext, runCli } from "../install/cli.js";
@@ -376,7 +378,17 @@ it("lists local identities and marks the most recent sign-in without printing pa
     const work = resolveNamedProfileDir("work");
     const signedInAt = "2026-12-10T12:00:00.000Z";
     await rebindBrokerProfileAccount(work, "acct_work");
-    await recordProfileSignIn(work, { signedInAt, signedInGitHubUsernames: ["worker"] });
+    await recordProfileSignIn(work, {
+      accountId: "acct_previous",
+      defaultGoogleEmail: "old@example.com",
+      defaultGitHubUsername: "old",
+      signedInGoogleEmails: ["old@example.com"],
+    });
+    await recordProfileSignIn(work, {
+      accountId: "acct_work",
+      signedInAt,
+      signedInGitHubUsernames: ["worker"],
+    });
     await (
       await openSessionStorage()
     ).write({
@@ -423,7 +435,19 @@ it("lists local identities and marks the most recent sign-in without printing pa
     });
     output.mockClear();
     await runCli(["profiles"]);
-    expect(output.mock.calls.flat().join("\n")).toContain("* work     current@example.com   connected");
+    expect(output.mock.calls.flat().join("\n")).toContain(
+      "* work     current@example.com   connected",
+    );
+
+    const storage = await openSessionStorage();
+    await storage.write({ ...(await storage.read("acct_work"))!, account_id: "acct_legacy" });
+    await writeFile(join(dirname(storage.path), "sessions", "acct_work.json"), "{");
+    output.mockClear();
+    await runCli(["profiles", "--json"]);
+    expect(JSON.parse(output.mock.calls[0]![0]).profiles).toMatchObject([
+      { name: "default", account_id: "acct_legacy", connected: true },
+      { name: "work", account_id: "acct_work", connected: false },
+    ]);
   } finally {
     output.mockRestore();
   }

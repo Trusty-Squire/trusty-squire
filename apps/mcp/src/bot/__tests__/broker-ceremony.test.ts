@@ -3,6 +3,7 @@
 // claim writes the session, `/status` reporting Finish closes the window, and
 // nothing about it depends on the connect that asked still running.
 
+import { resolveNamedProfileDir } from "../profile-path.js";
 import { promises as fsPromises } from "node:fs";
 import { mkdtemp, readdir, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -349,6 +350,17 @@ describe("broker-owned connect ceremony", () => {
         h.host.call({ action: "join", profile: "work", agentConfigs: [] }),
       ).resolves.toMatchObject({ reused: true });
       await expect(h.host.call(startRequest())).rejects.toMatchObject({ code: "ceremony_active" });
+      await expect(
+        h.host.call({ action: "join", profile: "work", forceRelogin: "google", agentConfigs: [] }),
+      ).rejects.toMatchObject({ code: "ceremony_active" });
+      for (const profile of ["work", "staging"]) {
+        await expect(
+          h.host.call(startRequest({ profile, forceRelogin: "all" })),
+        ).rejects.toMatchObject({
+          code: "ceremony_active",
+        });
+      }
+      expect(h.deps.logoutProviders).not.toHaveBeenCalled();
       h.setStatus(CLAIMED);
       await vi.waitFor(() =>
         expect(h.finalize).toHaveBeenCalledWith(
@@ -357,6 +369,30 @@ describe("broker-owned connect ceremony", () => {
           expect.stringMatching(/profiles[/]work$/),
         ),
       );
+    } finally {
+      await h.host.shutdown();
+    }
+  });
+
+  it.each(["start", "join"])("takes over a racing creator's reservation on %s", async (action) => {
+    const h = harness();
+    const profile = "reserved-work";
+    const dir = resolveNamedProfileDir(profile);
+    await fsPromises.mkdir(dir, { recursive: true });
+    try {
+      await h.host.call(startRequest({ profile }));
+      const creator =
+        action === "start"
+          ? startRequest({ profile, reservedProfile: true })
+          : { action, profile, reservedProfile: true, agentConfigs: [] };
+      await expect(h.host.call(creator)).resolves.toMatchObject({
+        reused: true,
+        reservedProfile: true,
+      });
+      h.setStatus({ status: "expired" });
+      await vi.waitFor(async () => {
+        await expect(fsPromises.stat(dir)).rejects.toMatchObject({ code: "ENOENT" });
+      });
     } finally {
       await h.host.shutdown();
     }

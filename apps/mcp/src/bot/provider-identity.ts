@@ -189,15 +189,16 @@ export async function recordProfileSignIn(
     readonly signedInGitHubUsernames?: readonly string[];
   } = {},
 ): Promise<ProfileSignInRecord> {
-  const existing = await readProfileSignInRecord(profileDir);
+  const previous = await readProfileSignInRecord(profileDir);
+  // Pins and sign-in history belong to the account that recorded them.
+  const accountId =
+    input.accountId?.trim() || (await readBrokerAccountBinding(profileDir)) || previous?.accountId;
+  // Keep pre-enrollment sign-ins when a profile receives its first binding.
+  const existing = previous?.accountId && previous.accountId !== accountId ? null : previous;
   const signedInAt =
     input.signedInAt !== undefined && !Number.isNaN(Date.parse(input.signedInAt))
       ? input.signedInAt
       : new Date().toISOString();
-  const accountId =
-    input.accountId !== undefined && input.accountId.trim().length > 0
-      ? input.accountId.trim()
-      : existing?.accountId;
   const defaultGoogleEmail =
     input.defaultGoogleEmail === null
       ? undefined

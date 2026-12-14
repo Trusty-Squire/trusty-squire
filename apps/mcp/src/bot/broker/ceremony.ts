@@ -15,6 +15,8 @@
 // profile can join a live sign-in.
 
 import { resolveNamedProfileDir, validateNamedProfileSlug } from "../profile-path.js";
+import { clearBrowserProfile, clearProviderCookies } from "../login-state.js";
+import { ProfileBusyError, withProfileOperationGuard } from "../profile.js";
 import { BrokerRefusal } from "./refusal.js";
 import { rmdir } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
@@ -50,11 +52,16 @@ const oauthProvider = z.enum(["google", "github"]);
 
 const ceremonyProfile = z.string().transform(validateNamedProfileSlug).optional();
 
+const ceremonyTarget = {
+  profile: ceremonyProfile,
+  reservedProfile: z.literal(true).optional(),
+  forceRelogin: z.enum(["all", "google", "github"]).optional(),
+};
+
 export const ceremonyStartSchema = z
   .object({
     action: z.literal("start"),
-    profile: ceremonyProfile,
-    reservedProfile: z.literal(true).optional(),
+    ...ceremonyTarget,
     confirmUrl: z.string().url(),
     setupCode: z.string().min(1),
     // Short-lived install-scoped capability minted by /v1/mcp/install/initiate
@@ -94,13 +101,41 @@ const ceremonyRequestSchema = z.union([
   z
     .object({
       action: z.literal("join"),
-      profile: ceremonyProfile,
+      ...ceremonyTarget,
       agentConfigs: z.array(agentConfigPlanSchema),
     })
     .strict(),
   z.object({ action: z.literal("probe_google"), profile: ceremonyProfile }).strict(),
 ]);
 export type CeremonyRequest = z.infer<typeof ceremonyRequestSchema>;
+
+// Hold the same lease across clearing cookies and resetting the profile.
+// If Chrome already owns it, sign out through the admitted ceremony tab.
+export async function prepareCeremonyRelogin(
+  profileDir: string,
+  force: NonNullable<CeremonyStartRequest["forceRelogin"]>,
+): Promise<OAuthProviderId[]> {
+  try {
+    return await withProfileOperationGuard(profileDir, async () => {
+      const cleared =
+        force === "all"
+          ? await clearProviderCookies(profileDir)
+          : await clearProviderCookies(profileDir, force);
+      if (!cleared) {
+        throw new BrokerRefusal(
+          "cookie_clear_failed",
+          "I couldn't verify that the previous provider cookies were cleared. " +
+            "Close every Chrome process using the bot profile and retry with --force-relogin.",
+        );
+      }
+      if (force === "all") clearBrowserProfile(profileDir);
+      return [];
+    });
+  } catch (err) {
+    if (!(err instanceof ProfileBusyError)) throw err;
+    return force === "all" ? ["google", "github"] : [force];
+  }
+}
 
 export type CeremonyTerminalOutcome = "completed" | "expired" | "failed";
 
@@ -115,6 +150,9 @@ export type CeremonyView =
         | { kind: "none" };
       // True when this call joined a ceremony that was already running.
       reused: boolean;
+      // The broker will release the empty directory if this sign-in expires.
+      reservedProfile?: true;
+      deferredRelogin?: true;
     }
   // Authoritative terminal outcome for a specific ceremony (`get` with `confirmUrl`).
   | {
@@ -367,9 +405,12 @@ export class BrokerCeremonyHost {
     if (request.action === "join") {
       await this.starting?.catch(() => undefined);
       while (this.live?.ended) await this.live.ended;
+      if (this.live && request.forceRelogin && this.live.request.profile !== request.profile) {
+        throw new BrokerRefusal("ceremony_active", "Finish sign-in on the other profile first.");
+      }
       return this.live === null || this.live.request.profile !== request.profile
         ? { state: "none" }
-        : await this.join(this.live, request.agentConfigs);
+        : await this.join(this.live, request, request.agentConfigs);
     }
     return await this.start(request);
   }
@@ -440,6 +481,7 @@ export class BrokerCeremonyHost {
       }
       return await this.join(
         this.live,
+        request,
         request.finalize.agentConfigs,
         request.finalize.twoCaptchaKey,
       );
@@ -468,9 +510,23 @@ export class BrokerCeremonyHost {
   // the same claim. Its other choices do not override the running ceremony.
   private async join(
     live: LiveCeremony,
+    request: Extract<CeremonyRequest, { action: "join" | "start" }>,
     configs: readonly AgentConfigPlan[],
     twoCaptchaKey?: string,
   ): Promise<CeremonyView> {
+    if (
+      request.forceRelogin ||
+      (request.action === "start" && request.forceReloginProviders?.length)
+    ) {
+      throw new BrokerRefusal(
+        "ceremony_active",
+        "Finish the open sign-in before forcing a new one.",
+      );
+    }
+    if (request.reservedProfile && request.profile) {
+      live.request.reservedProfile = true;
+      live.view.reservedProfile = true;
+    }
     const added = configs.filter(
       (config) => !live.finalize.agentConfigs.some((known) => sameConfig(known, config)),
     );
@@ -520,6 +576,12 @@ export class BrokerCeremonyHost {
       ? resolveNamedProfileDir(request.profile)
       : this.deps.profileDir;
     const deadline = this.now() + request.ttlMs;
+    const logout = request.forceRelogin
+      ? await prepareCeremonyRelogin(profileDir, request.forceRelogin)
+      : request.forceReloginProviders;
+    if (logout?.length && request.skipBrowser) {
+      throw new BrokerRefusal("profile_busy", "Close Chrome or retry without --skip-browser.");
+    }
     this.recentOutcomes.delete(request.confirmUrl);
     if (request.skipBrowser === true) {
       let markSettled!: () => void;
@@ -535,6 +597,7 @@ export class BrokerCeremonyHost {
           confirm_url: request.confirmUrl,
           browser_location: { kind: "none" },
           reused: false,
+          ...(request.reservedProfile && request.profile ? { reservedProfile: true as const } : {}),
         },
         tab: null,
         beforeIdentities: null,
@@ -568,8 +631,8 @@ export class BrokerCeremonyHost {
     let exposure: SharedCeremonyExposure;
     let openAborted = false;
     try {
-      if (request.forceReloginProviders?.length) {
-        await this.deps.logoutProviders(tab, request.confirmUrl, request.forceReloginProviders);
+      if (logout?.length) {
+        await this.deps.logoutProviders(tab, request.confirmUrl, logout);
       }
       const beforeIdentities = (await tab.readIdentities?.().catch(() => null)) ?? null;
       let live: LiveCeremony | null = null;
@@ -737,7 +800,9 @@ export class BrokerCeremonyHost {
             exposure.kind === "exposed"
               ? { kind: "virtual", url: publicShareUrl! }
               : { kind: "host_screen" },
+          ...(logout?.length ? { deferredRelogin: true as const } : {}),
           reused: false,
+          ...(request.reservedProfile && request.profile ? { reservedProfile: true as const } : {}),
         },
         tab,
         beforeIdentities,

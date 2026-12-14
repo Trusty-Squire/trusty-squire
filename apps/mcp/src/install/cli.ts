@@ -35,7 +35,7 @@ import {
   validateNamedProfileSlug,
 } from "../bot/profile-path.js";
 import { readProfileSignInRecord, resolveDefaultDurableProfile } from "../bot/provider-identity.js";
-import { readBrokerAccountBinding } from "../bot/broker/account-binding.js";
+import { hasNamedProfileBinding, readBrokerAccountBinding } from "../bot/broker/account-binding.js";
 import { cpSync, mkdirSync, rmdirSync, rmSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
@@ -66,14 +66,12 @@ import {
 import type { CeremonyView } from "../bot/broker/ceremony.js";
 import { namedTunnelConfig, printRemoteSignInBanner } from "../bot/xvfb-display.js";
 import { type OAuthProviderId } from "../bot/oauth-providers.js";
-import { clearBrowserProfile, clearProviderCookies } from "../bot/login-state.js";
 import {
   CHROME_PROFILE_DIR,
   currentProfileHolderPid,
   PROFILE_BUSY_MESSAGE,
   ProfileBusyError,
   profilePathIdentity,
-  withProfileOperationGuard,
 } from "../bot/profile.js";
 import {
   isBrowserContentionRefusal,
@@ -678,6 +676,20 @@ function latestSignIn(history?: Readonly<Record<string, string>>): string | null
   return entries[0]?.[0] ?? null;
 }
 
+async function profileSession(
+  storage: Awaited<ReturnType<typeof openSessionStorage>>,
+  binding: string | null,
+  named: boolean,
+  explicitAccountId?: string,
+): Promise<SessionData | null> {
+  if (named) return binding ? storage.readAccountFile(binding) : null;
+  const session = await storage.read(binding ?? explicitAccountId);
+  if (binding) return session?.account_id === binding ? session : null;
+  // The legacy pointer follows the last sign-in, including named profiles.
+  if (session?.account_id && (await hasNamedProfileBinding(session.account_id))) return null;
+  return session;
+}
+
 async function listProfiles(json = false): Promise<void> {
   const storage = await openSessionStorage();
   const local = await resolveDefaultDurableProfile({ defaultProfileDir: CHROME_PROFILE_DIR });
@@ -686,16 +698,18 @@ async function listProfiles(json = false): Promise<void> {
       .filter((p) => p.name !== "default")
       .map(async (p) => {
         const dir = p.name ? resolveNamedProfileDir(p.name) : CHROME_PROFILE_DIR;
-        const [account, record] = await Promise.all([
+        const [binding, metadata] = await Promise.all([
           readBrokerAccountBinding(dir),
           readProfileSignInRecord(dir),
         ]);
-        const session =
-          account && p.name
-            ? await storage.readAccountFile(account)
-            : account
-              ? await storage.read(account)
-              : null;
+        const session = await profileSession(
+          storage,
+          binding,
+          Boolean(p.name),
+          process.env.TRUSTY_SQUIRE_ACCOUNT_ID,
+        ).catch(() => null);
+        const account = binding ?? session?.account_id ?? null;
+        const record = metadata?.accountId && metadata.accountId !== account ? null : metadata;
         return {
           name: p.name ?? "default",
           is_default: p.isDefault,
@@ -705,7 +719,7 @@ async function listProfiles(json = false): Promise<void> {
           account_id: account,
           google_email: record?.defaultGoogleEmail ?? latestSignIn(record?.googleSignIns),
           github_username: record?.defaultGitHubUsername ?? latestSignIn(record?.githubSignIns),
-          signed_in_at: p.signedInAt,
+          signed_in_at: record?.signedInAt ?? null,
         };
       }),
   );
@@ -920,7 +934,7 @@ async function connect(args: Argv, argv: readonly string[] = []): Promise<void> 
         });
         try {
           await installBrokerService(brokerProfileDir);
-          live = await liveBrokerCeremony(brokerProfileDir, agentConfigs, args.profileName);
+          live = await liveBrokerCeremony(brokerProfileDir, agentConfigs, args);
         } finally {
           brokerSpinner.stop();
         }
@@ -952,7 +966,11 @@ async function connect(args: Argv, argv: readonly string[] = []): Promise<void> 
     if (err instanceof ProfileBusyError || err instanceof BrokerRefusal) {
       const contended = err instanceof ProfileBusyError || isBrowserContentionRefusal(err);
       emitConnectStatus(args, {
-        outcome: contended ? { kind: "profile_busy" } : { kind: "run_failed" },
+        outcome: contended
+          ? { kind: "profile_busy" }
+          : err instanceof BrokerRefusal && err.code === "cookie_clear_failed"
+            ? { kind: "cookie_clear_failed" }
+            : { kind: "run_failed" },
         profileDir: reportProfileDir,
         browser_location: placed.value ?? { kind: "none" },
         ownBrowserPid: placed.ownBrowserPid,
@@ -1098,8 +1116,13 @@ async function settleAlreadyConnected(
   const preflight = await checkAlreadyProvisioned(profileDir, accountId, args.profileName);
   if (preflight.kind === "ceremony") return false;
   ui.divider();
-  await hydrateArgsFromStoredPreferences(args, accountId);
-  await ensureConsentRecorded(consentFromArgs(args), args.advancedConfigured === true, accountId);
+  const settledAccount = preflight.session.account_id;
+  await hydrateArgsFromStoredPreferences(args, settledAccount);
+  await ensureConsentRecorded(
+    consentFromArgs(args),
+    args.advancedConfigured === true,
+    settledAccount,
+  );
   const providers = preflight.providers;
   const reconnectGithub =
     !args.profileName &&
@@ -1147,62 +1170,6 @@ async function runConnectInstall(
   wantInteractive: boolean,
   placed: BrowserPlacementSlot,
 ): Promise<void> {
-  // --force-relogin means "redo the OAuth dance from scratch". The scoped
-  // form clears only one provider; bare --force-relogin is the full-profile
-  // account-switch escape hatch.
-  //
-  // clearProviderCookies launches its own short-lived headless Chrome and
-  // fail-fasts while any other browser holds the profile — including the
-  // resident broker's Chrome. Run it BEFORE clearBrowserProfile so an
-  // account-switch on a busy machine is refused at the gate instead of
-  // deleting the profile directory out from under a live Chrome. Both steps
-  // hold ONE profile operation lease (the guard is re-entrant, so the
-  // clear's own inner acquisition nests): releasing between them would let
-  // a browser claim the now-uncontended profile in the window before the
-  // wipe deletes its live user-data-dir. When the clear DOES busy-fail, the
-  // clear now rides the upcoming ceremony instead of hard-refusing the
-  // re-login: the confirm tab signs the providers out through the shared
-  // browser (or the self-launched context, when it wins the profile) — no
-  // second Chrome, no drain.
-  let deferredReloginProviders: OAuthProviderId[] = [];
-  if (args.forceRelogin) {
-    const wanted: OAuthProviderId[] =
-      args.forceReloginProvider !== undefined ? [args.forceReloginProvider] : ["google", "github"];
-    let cleared = false;
-    let busy = false;
-    try {
-      await withProfileOperationGuard(profileDir, async () => {
-        if (args.forceReloginProvider !== undefined) {
-          cleared = await clearProviderCookies(profileDir, args.forceReloginProvider);
-        } else {
-          cleared = await clearProviderCookies(profileDir);
-          if (cleared) clearBrowserProfile(profileDir);
-        }
-      });
-    } catch (err) {
-      if (!(err instanceof ProfileBusyError)) throw err;
-      busy = true;
-    }
-    if (busy) {
-      deferredReloginProviders = wanted;
-      ui.warn(
-        "The bot profile is busy; old provider sessions will be signed out " +
-          "through the browser sign-in instead.",
-      );
-    } else if (!cleared) {
-      emitConnectStatus(args, {
-        outcome: { kind: "cookie_clear_failed" },
-        profileDir,
-        browser_location: { kind: "none" },
-      });
-      ui.fail(
-        "I couldn't verify that the previous provider cookies were cleared. " +
-          "Close every Chrome process using the bot profile and retry with --force-relogin.",
-      );
-      process.exit(1);
-    }
-  }
-
   const consent = consentFromArgs(args);
 
   const signInSpinner = ui.startTransientSpinner("Starting sign-in…", {
@@ -1239,8 +1206,7 @@ async function runConnectInstall(
     claim = await runInstallClaim(args.apiBase, agentIdentity, baseSession, args.skipBrowser, {
       applyServerPrefs: true,
       profileDir: args.profileName ? CHROME_PROFILE_DIR : profileDir,
-      ...(args.profileName ? { profile: args.profileName } : {}),
-      ...(args.newProfile ? { reservedProfile: true } : {}),
+      ...ceremonyTarget(args),
       agentConfigs: [...agentConfigs],
       placed,
       ...(args.forceReloginProvider === undefined
@@ -1253,9 +1219,6 @@ async function runConnectInstall(
           browser_location,
           ownBrowserPid: placed.ownBrowserPid,
         }),
-      ...(deferredReloginProviders.length
-        ? { forceReloginProviders: deferredReloginProviders }
-        : {}),
     });
   } finally {
     signInSpinner.stop();
@@ -1360,20 +1323,28 @@ async function runConnectInstall(
   closeConnect(targetsLabel, wantInteractive);
 }
 
+function ceremonyTarget(args: Argv) {
+  return {
+    ...(args.profileName ? { profile: args.profileName } : {}),
+    ...(args.newProfile ? { reservedProfile: true as const } : {}),
+    ...(args.forceRelogin ? { forceRelogin: args.forceReloginProvider ?? ("all" as const) } : {}),
+  };
+}
+
 // The broker's live ceremony, if any. A broker from before the daemon owned
 // the ceremony cannot be running one, so its refusal is "none", not a failure:
 // an already-connected machine must still settle without it.
 async function liveBrokerCeremony(
   profileDir: string,
   agentConfigs: readonly AgentConfigPlan[],
-  profile?: string,
+  args: Argv,
 ): Promise<Extract<CeremonyView, { state: "live" }> | null> {
   // No listening broker, no live ceremony: do not wait for one to start.
   if (!(await liveUnixSocket(resolveBrokerSocket(profileDir)))) return null;
   try {
     const view = await requestBrokerCeremony(profileDir, {
       action: "join",
-      ...(profile ? { profile } : {}),
+      ...ceremonyTarget(args),
       agentConfigs: [...agentConfigs],
     });
     // From this connect's side, a ceremony that was already running is reused.
@@ -1519,7 +1490,19 @@ async function reportCeremonyHandedOff(
 ): Promise<void> {
   // Once live, only the broker releases the reservation. By the time a waiter
   // observes expiry another caller may already have reused the name.
-  delete placed.reservedProfileDir;
+  if (placed.reservedProfileDir && ceremony.reused && !ceremony.reservedProfile) {
+    throw new BrokerRefusal(
+      "broker_outdated",
+      "The broker did not accept the new profile reservation. Restart it and retry.",
+    );
+  }
+  if (ceremony.reservedProfile) delete placed.reservedProfileDir;
+  if (ceremony.deferredRelogin && args.forceRelogin) {
+    ui.warn(
+      "The bot profile is busy; old provider sessions will be signed out " +
+        "through the browser sign-in instead.",
+    );
+  }
   placed.value = ceremony.browser_location;
   emitConnectStatus(args, {
     outcome: { kind: "sign_in_handed_off", confirm_url: ceremony.confirm_url },
@@ -1534,6 +1517,7 @@ async function reportCeremonyHandedOff(
   } else if (ceremony.browser_location.kind === "none") {
     printRemoteSignInBanner(ceremony.confirm_url);
   } else {
+    if (args.explicitProfileName) printRemoteSignInBanner(ceremony.confirm_url);
     console.error("\nSign-in opened in your browser.\n");
     const warning = sharedBrowserDisclosureWarning(ceremony.browser_location);
     if (warning !== null) console.error(`${warning}\n`);
@@ -1651,10 +1635,12 @@ async function checkAlreadyProvisioned(
 ): Promise<CheckedConnectPreflight> {
   try {
     const storage = await openSessionStorage();
-    const session =
-      profileName && accountId
-        ? await storage.readAccountFile(accountId)
-        : await storage.read(accountId);
+    const session = await profileSession(
+      storage,
+      await readBrokerAccountBinding(profileDir),
+      Boolean(profileName),
+      accountId,
+    );
     if (
       session === null ||
       !session.machine_token ||
@@ -1787,7 +1773,7 @@ async function runInstallClaim(
     requestedProvider?: OAuthProviderId;
     placed: BrowserPlacementSlot;
     reportSignInOpen: (confirm_url: string, browser_location: ConnectBrowserLocation) => void;
-    forceReloginProviders?: readonly OAuthProviderId[];
+    forceRelogin?: "all" | OAuthProviderId;
   },
 ): Promise<InstallClaimResult> {
   const initiate = await installInitiate(apiBase, agentIdentity, baseSession.machine_token ?? null);
@@ -1819,9 +1805,7 @@ async function runInstallClaim(
     ...(skipBrowser ? { skipBrowser: true } : {}),
     ...(namedTunnel !== null ? { namedTunnel } : {}),
     ...(options.requestedProvider === "github" ? { requestedProvider: "github" as const } : {}),
-    ...(options.forceReloginProviders?.length
-      ? { forceReloginProviders: [...options.forceReloginProviders] }
-      : {}),
+    ...(options.forceRelogin ? { forceRelogin: options.forceRelogin } : {}),
     finalize: {
       baseSession,
       applyServerPrefs: options.applyServerPrefs,

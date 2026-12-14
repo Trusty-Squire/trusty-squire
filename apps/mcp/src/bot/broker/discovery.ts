@@ -1,5 +1,4 @@
-import { readdir } from "node:fs/promises";
-import { namedProfilesRootDir, resolveNamedProfileDir } from "../profile-path.js";
+import { resolveNamedProfileDir } from "../profile-path.js";
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { existsSync, lstatSync } from "node:fs";
@@ -15,7 +14,7 @@ import {
   profilePathIdentity,
 } from "../profile.js";
 import { BrokerClient } from "./transport.js";
-import { readBrokerAccountBinding } from "./account-binding.js";
+import { hasNamedProfileBinding, readBrokerAccountBinding } from "./account-binding.js";
 import { BrokerRefusal } from "./refusal.js";
 import { sharedMcpSocketPath } from "./mcp-socket-path.js";
 import {
@@ -412,16 +411,7 @@ async function assertJoinAccount(
   const clientBinding =
     options.accountId ?? (await readBrokerAccountBinding(profilePathIdentity(profileDir)));
   if (clientBinding !== declared && clientBinding && options.profile === undefined) {
-    const entries = await readdir(namedProfilesRootDir(), { withFileTypes: true }).catch(() => []);
-    for (const entry of entries) {
-      if (!entry.isDirectory()) continue;
-      try {
-        if ((await readBrokerAccountBinding(resolveNamedProfileDir(entry.name))) === clientBinding)
-          return;
-      } catch {
-        // Invalid or aliased directories cannot authorize an account.
-      }
-    }
+    if (await hasNamedProfileBinding(clientBinding)) return;
   }
   if (clientBinding !== declared) {
     throw new BrokerRefusal(

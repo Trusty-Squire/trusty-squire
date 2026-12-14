@@ -1,4 +1,5 @@
-import { readFile } from "node:fs/promises";
+import { namedProfilesRootDir, resolveNamedProfileDir } from "../profile-path.js";
+import { readdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
 
 /** The account a profile's browser is enrolled to. The broker runtime writes
@@ -28,4 +29,18 @@ export async function readBrokerAccountBinding(profileDir: string): Promise<stri
   const { version, accountId } = binding as Partial<BrokerAccountBinding>;
   if (version !== 1 || typeof accountId !== "string" || accountId.length === 0) return null;
   return accountId;
+}
+
+export async function hasNamedProfileBinding(accountId: string): Promise<boolean> {
+  const entries = await readdir(namedProfilesRootDir(), { withFileTypes: true }).catch(() => []);
+  for (const entry of entries) {
+    if (!entry.isDirectory()) continue;
+    try {
+      if ((await readBrokerAccountBinding(resolveNamedProfileDir(entry.name))) === accountId)
+        return true;
+    } catch {
+      // Invalid or aliased directories cannot authorize an account.
+    }
+  }
+  return false;
 }
