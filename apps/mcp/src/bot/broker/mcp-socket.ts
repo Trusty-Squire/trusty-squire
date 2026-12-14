@@ -3,7 +3,7 @@ import { createConnection, createServer, type Server as NetServer, type Socket }
 import { chmod, lstat, mkdir, unlink } from "node:fs/promises";
 import { dirname } from "node:path";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
-import { ApiClient } from "../../api-client.js";
+import { ApiClient, registryBaseUrl } from "../../api-client.js";
 import { ApprovalDecisionClaims } from "../../approval-decided-notifier.js";
 import { buildServer, createServerCallAdmission, runBoundedServerCleanup } from "../../server.js";
 import { shutdownDeadlineMs } from "../../server.js";
@@ -126,8 +126,14 @@ export async function listenSharedMcp(
           return session?.agent_session_token
             ? new ApiClient({
                 apiBaseUrl: session.api_base_url,
-                registryBaseUrl:
-                  process.env.ADAPTER_REGISTRY_URL ?? "https://registry.trustysquire.ai",
+                registryBaseUrl: registryBaseUrl(),
+                playbookConsent: async () => {
+                  const current = await guard.bind().catch(() => null);
+                  return (
+                    current?.account_id === session.account_id &&
+                    current?.consent_skillify_telemetry === true
+                  );
+                },
                 agentSessionToken: session.agent_session_token,
                 agentIdentity: agentId,
                 ...(session.account_id ? { accountId: session.account_id } : {}),

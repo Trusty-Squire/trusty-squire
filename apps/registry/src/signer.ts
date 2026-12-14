@@ -1,4 +1,4 @@
-// Ed25519 signer for published Skills. Signs canonical-bytes of the
+// Ed25519 signer for Skills and playbooks. Signs canonical-bytes of the
 // Skill JSON; the published `signature` field is base64url-encoded.
 //
 // Key material lives in env vars as base64url-encoded DER (PKCS8 for
@@ -9,8 +9,7 @@
 // The env var name is `ADAPTER_SIGNING_PRIVATE_KEY` (and the class
 // keeps the historical `ManifestSigner` name) — both predate the 0.8
 // native-provision sunset, but renaming them now would require a
-// fly-secrets dance and offers no functional gain. The signed payload
-// today is always a Skill.
+// fly-secrets dance.
 
 import { Buffer } from "node:buffer";
 import { createPrivateKey, createPublicKey, sign as nodeSign, verify as nodeVerify, type KeyObject } from "node:crypto";
@@ -61,7 +60,11 @@ export class ManifestSigner {
   }
 
   signSkill(skill: Skill): SignedManifestEnvelope {
-    const bytes = canonicalBytes(skill);
+    return this.signPayload(skill);
+  }
+
+  signPayload(payload: object): SignedManifestEnvelope {
+    const bytes = canonicalBytes(payload);
     const sig = nodeSign(null, bytes, this.privateKey);
     return {
       signature: Buffer.from(sig).toString("base64url"),
@@ -101,7 +104,7 @@ export function verifySkillSignature(
   }
 }
 
-function canonicalBytes(payload: Skill): Buffer {
+function canonicalBytes(payload: object): Buffer {
   const json = canonicalize(payload);
   if (typeof json !== "string") {
     throw new SignerConfigError("payload could not be canonicalized");

@@ -1,3 +1,4 @@
+import type { RecordRow } from "./playbook-store.js";
 import { createRequire } from "node:module";
 
 export interface RegistryPrismaClient {
@@ -5,6 +6,15 @@ export interface RegistryPrismaClient {
   $disconnect(): Promise<void>;
   $transaction<T>(fn: (tx: RegistryPrismaTransaction) => Promise<T>): Promise<T>;
   $queryRawUnsafe<T = unknown>(query: string, ...args: unknown[]): Promise<T>;
+  playbookRecord: {
+    findMany(args: object): Promise<RecordRow[]>;
+    findUnique(args: object): Promise<RecordRow | null>;
+    findFirst(args: object): Promise<RecordRow | null>;
+    count(args: object): Promise<number>;
+    create(args: { data: RecordRow }): Promise<RecordRow>;
+    updateMany(args: object): Promise<unknown>;
+  };
+  playbookOutcomeRecord: { create(args: object): Promise<unknown> };
   skillRecord: SkillRecordDelegate;
   skillReplayRecord: SkillReplayDelegate;
   skillCaptureRecord: SkillCaptureDelegate;

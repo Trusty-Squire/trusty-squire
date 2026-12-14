@@ -39,8 +39,36 @@ export function isPaymentApprovalTransportTimeout(error: unknown): boolean {
   return error instanceof Error && (error.name === "AbortError" || error.name === "TimeoutError");
 }
 
+export function registryBaseUrl(env: NodeJS.ProcessEnv = process.env): string {
+  return (
+    env.TRUSTY_SQUIRE_REGISTRY_URL ?? env.ADAPTER_REGISTRY_URL ?? "https://registry.trustysquire.ai"
+  );
+}
+
+export interface PlaybookDraft {
+  domain: string;
+  verb: string;
+  title: string;
+  notes: string;
+  code: string;
+  allowed_origins: string[];
+}
+
+export interface Playbook extends PlaybookDraft {
+  id: string;
+  version: number;
+  runs_succeeded: number;
+  runs_failed: number;
+  status: "active" | "superseded" | "demoted";
+  consecutive_failures: number;
+  signed_at: string;
+  signed_by: string;
+  signature: string;
+}
+
 export interface ApiClientConfig extends SdkApiClientConfig {
   registryBaseUrl: string;
+  playbookConsent?: () => Promise<boolean>;
   // Account identifier — sent as `x-account-id` to the registry,
   // which uses it for scoping (extract-failure snapshots, skill
   // uploads, etc.). Optional because dev/test MCPs may not yet have
@@ -160,6 +188,46 @@ export interface HumanTakeoverNotificationResult {
 }
 
 export class ApiClient extends SdkApiClient {
+  async canPublishPlaybooks(): Promise<boolean> {
+    return (await this.mcpConfig.playbookConsent?.()) === true;
+  }
+
+  private async playbookRequest<T>(path: string, body?: object): Promise<T> {
+    const headers: Record<string, string> = {};
+    if (body) headers["Content-Type"] = "application/json";
+    if (path === "" && this.mcpConfig.accountId) headers["x-account-id"] = this.mcpConfig.accountId;
+    const base = this.mcpConfig.registryBaseUrl.replace(/\/+$/, "");
+    const response = await this.fetchImpl(base + "/v2/playbooks" + path, {
+      headers,
+      redirect: "error",
+      signal: AbortSignal.timeout(5000),
+      ...(body ? { method: "POST", body: JSON.stringify(body) } : {}),
+    });
+    if (!response.ok) throw new Error(`Playbook registry request failed (HTTP ${response.status})`);
+    return (await response.json()) as T;
+  }
+
+  async lookupPlaybooks(domain: string, verb?: string) {
+    const query = new URLSearchParams({ domain });
+    if (verb) query.set("verb", verb);
+    const data = await this.playbookRequest<{ playbooks: Playbook[] }>("?" + query);
+    if (!Array.isArray(data.playbooks)) throw new Error("Invalid registry response");
+    return data.playbooks;
+  }
+
+  publishPlaybook(input: PlaybookDraft) {
+    return this.playbookRequest<{ playbook: Playbook }>("", input);
+  }
+
+  reportPlaybookOutcome(id: string, outcome: "ok" | "failed", reason?: string) {
+    return this.playbookRequest<{
+      status: string;
+      runs_succeeded: number;
+      runs_failed: number;
+      consecutive_failures: number;
+    }>("/" + encodeURIComponent(id) + "/outcome", { outcome, reason });
+  }
+
   constructor(private readonly mcpConfig: ApiClientConfig) {
     super(mcpConfig);
   }

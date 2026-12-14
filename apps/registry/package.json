@@ -25,6 +25,7 @@
     "canonicalize": "^2.0.0",
     "fastify": "^4.28.0",
     "semver": "^7.6.3",
+    "tldts": "^7.0.30",
     "zod": "^3.23.8"
   },
   "devDependencies": {

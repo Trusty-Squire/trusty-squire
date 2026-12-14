@@ -7,6 +7,7 @@ export function inputJsonSchema(schema: ZodTypeAny): Record<string, unknown> {
     target: "jsonSchema7",
     $refStrategy: "none",
     effectStrategy: "input",
+    pipeStrategy: "input",
     // A default Zod object strips unknown keys while accepting the call.
     // Keep the advertised schema permissive for those objects; .strict()
     // objects still advertise additionalProperties: false.

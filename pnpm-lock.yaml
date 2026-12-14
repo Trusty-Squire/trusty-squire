@@ -211,6 +211,9 @@ importers:
       semver:
         specifier: ^7.6.3
         version: 7.8.0
+      tldts:
+        specifier: ^7.0.30
+        version: 7.0.30
       zod:
         specifier: ^3.23.8
         version: 3.25.76

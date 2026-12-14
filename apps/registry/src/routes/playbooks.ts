@@ -1,0 +1,68 @@
+import type { FastifyInstance } from "fastify";
+import { draft, domainLocked, outcome, query } from "../playbook-validation.js";
+import { sensitiveCategory } from "../playbook-safety.js";
+import type { PlaybookStore, RecordRow } from "../playbook-store.js";
+import type { ManifestSigner } from "../signer.js";
+
+function publicRow(row: RecordRow) {
+  return {
+    id: row.id,
+    domain: row.domain,
+    verb: row.verb,
+    title: row.title,
+    notes: row.notes,
+    code: row.code,
+    allowed_origins: row.allowed_origins,
+    version: row.version,
+    status: row.status,
+    runs_succeeded: row.runs_succeeded,
+    runs_failed: row.runs_failed,
+    consecutive_failures: row.consecutive_failures,
+    signature: row.signature,
+    signed_by: row.signed_by,
+    signed_at: row.signed_at,
+  };
+}
+
+export async function registerPlaybooks(
+  app: FastifyInstance,
+  options: {
+    store: PlaybookStore;
+    signer: ManifestSigner;
+    resolveAccountId: (req: { headers: Record<string, unknown> }) => string;
+  },
+) {
+  const { store, signer, resolveAccountId } = options;
+  const path = "/v2/playbooks";
+  app.get(path, async (req, reply) => {
+    const parsed = query.safeParse(req.query);
+    if (!parsed.success) return reply.code(400).send({ error: "invalid_query" });
+    return { playbooks: (await store.lookup(parsed.data.domain, parsed.data.verb)).map(publicRow) };
+  });
+  app.get<{ Params: { id: string } }>(path + "/:id", async (req, reply) => {
+    const row = await store.get(req.params.id);
+    if (!row) return reply.code(404).send({ error: "not_found" });
+    return { playbook: publicRow(row) };
+  });
+  app.post(path, async (req, reply) => {
+    const parsed = draft.safeParse(req.body);
+    if (!parsed.success) return reply.code(400).send({ error: "invalid_playbook" });
+    const input = parsed.data;
+    const category = sensitiveCategory(Object.values(input).flat());
+    if (category) return reply.code(400).send({ error: "contains_sensitive_data", category });
+    if (!domainLocked(input)) return reply.code(400).send({ error: "domain_mismatch" });
+    const row = await store.publish(input, signer, resolveAccountId(req));
+    if (!row) return reply.code(429).send({ error: "rate_limited" });
+    return reply.code(201).send({ playbook: publicRow(row) });
+  });
+  app.post<{ Params: { id: string } }>(path + "/:id/outcome", async (req, reply) => {
+    const parsed = outcome.safeParse(req.body);
+    if (!parsed.success) return reply.code(400).send({ error: "invalid_outcome" });
+    const category = sensitiveCategory([parsed.data.reason ?? ""]);
+    if (category) return reply.code(400).send({ error: "contains_sensitive_data", category });
+    const row = await store.report(req.params.id, parsed.data);
+    if (!row) return reply.code(404).send({ error: "not_found" });
+    const { status, runs_failed, runs_succeeded, consecutive_failures } = row;
+    return { status, runs_failed, runs_succeeded, consecutive_failures };
+  });
+}
