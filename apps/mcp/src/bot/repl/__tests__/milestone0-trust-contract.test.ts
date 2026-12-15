@@ -419,6 +419,7 @@ function createSyntheticVault(opts?: {
     kind: string;
     recipientFrameOrigin: string;
   }) => boolean;
+  onResolveCardSecret?: () => Promise<void> | void;
 }): ReplVaultProvider {
   const allowApprovals = opts?.allowApprovals ?? true;
   return {
@@ -454,6 +455,9 @@ function createSyntheticVault(opts?: {
       return null;
     },
     resolveCardSecret: async (cardId) => {
+      if (opts?.onResolveCardSecret !== undefined) {
+        await opts.onResolveCardSecret();
+      }
       if (cardId === "card_visa_4242") {
         return {
           pan: SYNTHETIC_PAN,
@@ -526,7 +530,10 @@ describe("Milestone 0 trust-contract harness", () => {
   async function buildHarness(
     walPath?: string,
     limitOverrides?: Partial<ReplWorkerHost["limits"]>,
-    vaultOpts?: { allowApprovals?: boolean },
+    vaultOpts?: {
+      allowApprovals?: boolean;
+      onResolveCardSecret?: () => Promise<void> | void;
+    },
   ) {
     const dir = mkdtempSync(join(tmpdir(), "ts-m0-wal-"));
     tempDirs.push(dir);
@@ -2884,7 +2891,12 @@ describe("Milestone 0 trust-contract harness", () => {
   });
 
   it("supports split-iframe PCI fields, main-frame submit, combined MM/YY expiry, and strict sibling frame pinning (R1)", async () => {
-    const { host, driver } = await buildHarness();
+    let onResolveCardSecretHook: (() => Promise<void> | void) | undefined;
+    const { host, driver, journal } = await buildHarness(undefined, undefined, {
+      onResolveCardSecret: async () => {
+        await onResolveCardSecretHook?.();
+      },
+    });
     const SHOPIFY_PCI_ORIGIN = "https://checkout.pci.shopifyinc.com";
     const EVIL_ORIGIN = "https://evil-iframe.invalid";
 
@@ -3224,6 +3236,25 @@ describe("Milestone 0 trust-contract harness", () => {
         },
       });
 
+      // Frame-pinned approval with all card fields in the pinned frame ("6"),
+      // but a child-frame submitTarget in a different same-origin sibling ("8")
+      // MUST be rejected before any writes.
+      const singleGrantChildSubmitSibling = await runExpectFail({
+        approvalId: "appr_single_pinned",
+        cardId: "card_visa_4242",
+        submitIntentId: "intent_neg_3b",
+        contextId: p.contextId,
+        pageId: p.pageId,
+        docGen: p.docGen,
+        topOrigin: ${JSON.stringify(MERCHANT_ORIGIN)},
+        recipientFrameOrigin: ${JSON.stringify(SHOPIFY_PCI_ORIGIN)},
+        fields: {
+          panTarget: { kind: "ref", ref: "ref_pan_6" },
+          cvvTarget: { kind: "ref", ref: "ref_pan_6" },
+          submitTarget: { kind: "ref", ref: "ref_cvv_8" },
+        },
+      });
+
       const perFieldDocGenMismatch = await runExpectFail({
         approvalId: "appr_split_neg",
         cardId: "card_visa_4242",
@@ -3240,13 +3271,20 @@ describe("Milestone 0 trust-contract harness", () => {
         },
       });
 
-      return { crossOriginCvv, crossOriginSubmit, singleGrantWidened, perFieldDocGenMismatch };
+      return {
+        crossOriginCvv,
+        crossOriginSubmit,
+        singleGrantWidened,
+        singleGrantChildSubmitSibling,
+        perFieldDocGenMismatch,
+      };
     `);
     expect(negChecks.ok, JSON.stringify(negChecks.error)).toBe(true);
     expect(negChecks.value).toEqual({
       crossOriginCvv: "target_binding_mismatch",
       crossOriginSubmit: "target_binding_mismatch",
       singleGrantWidened: "binding_mismatch",
+      singleGrantChildSubmitSibling: "binding_mismatch",
       perFieldDocGenMismatch: "target_binding_mismatch",
     });
     expect(driver.fills).toHaveLength(0);
@@ -3324,5 +3362,171 @@ describe("Milestone 0 trust-contract harness", () => {
     } finally {
       driver.onAfterType = undefined;
     }
+
+    // (f) Sibling iframe 8 changes DURING resolveCardSecret (before PAN write):
+    //     broker must revalidate the full set after card release -> 0 writes, 0 submits!
+    cvvFrame.frameOrigin = SHOPIFY_PCI_ORIGIN;
+    cvvFrame.frameUrl = `${SHOPIFY_PCI_ORIGIN}/verification_value`;
+    cvvFrame.frameId = "frame_cvv_8";
+    cvvFrame.frameDocGen = asDocumentGeneration(2);
+    driver.fills.length = 0;
+    driver.submits.length = 0;
+    onResolveCardSecretHook = () => {
+      cvvFrame.frameId = "frame_cvv_8_swapped_during_release";
+    };
+    try {
+      const swappedDuringRelease = await host.eval(`
+        const p = await browser.currentPage();
+        try {
+          await vault.pay({
+            approvalId: "appr_split_neg",
+            cardId: "card_visa_4242",
+            submitIntentId: "intent_neg_7",
+            contextId: p.contextId,
+            pageId: p.pageId,
+            docGen: p.docGen,
+            topOrigin: ${JSON.stringify(MERCHANT_ORIGIN)},
+            recipientFrameOrigin: ${JSON.stringify(SHOPIFY_PCI_ORIGIN)},
+            fields: {
+              panTarget: { kind: "ref", ref: "ref_pan_6" },
+              cvvTarget: { kind: "ref", ref: "ref_cvv_8" },
+              submitTarget: { kind: "ref", ref: "ref_submit_main" },
+            },
+          });
+          return { unexpected: true };
+        } catch (e) {
+          return { code: e.code };
+        }
+      `);
+      expect(swappedDuringRelease.ok).toBe(true);
+      expect((swappedDuringRelease.value as { code: string }).code).toBe("frame_replaced_mid_fill");
+      expect(driver.fills).toHaveLength(0);
+      expect(driver.submits).toHaveLength(0);
+    } finally {
+      onResolveCardSecretHook = undefined;
+    }
+
+    // (g) Sibling iframe 6 (PAN) is replaced AFTER its own field was filled (right after
+    //     CVV fill, before submit): broker must revalidate the full set before committing
+    //     submit intent -> 0 submits and approval stays pending!
+    cvvFrame.frameId = "frame_cvv_8";
+    const panFrame = driver.frames.find((f) => f.framePath === "6")!;
+    driver.fills.length = 0;
+    driver.submits.length = 0;
+    driver.onAfterType = (target) => {
+      if (target.kind === "frame" && target.frame.framePath === "8") {
+        panFrame.frameId = "frame_pan_6_swapped_after_fill";
+      }
+    };
+    try {
+      const swappedAfterOwnFill = await host.eval(`
+        const p = await browser.currentPage();
+        try {
+          await vault.pay({
+            approvalId: "appr_split_neg",
+            cardId: "card_visa_4242",
+            submitIntentId: "intent_neg_8",
+            contextId: p.contextId,
+            pageId: p.pageId,
+            docGen: p.docGen,
+            topOrigin: ${JSON.stringify(MERCHANT_ORIGIN)},
+            recipientFrameOrigin: ${JSON.stringify(SHOPIFY_PCI_ORIGIN)},
+            fields: {
+              panTarget: { kind: "ref", ref: "ref_pan_6" },
+              cvvTarget: { kind: "ref", ref: "ref_cvv_8" },
+              submitTarget: { kind: "ref", ref: "ref_submit_main" },
+            },
+          });
+          return { unexpected: true };
+        } catch (e) {
+          return { code: e.code };
+        }
+      `);
+      expect(swappedAfterOwnFill.ok).toBe(true);
+      expect((swappedAfterOwnFill.value as { code: string }).code).toBe("frame_replaced_mid_fill");
+      expect(driver.submits).toHaveLength(0);
+      expect(journal.getApproval("appr_split_neg")?.status).toBe("pending");
+    } finally {
+      driver.onAfterType = undefined;
+      panFrame.frameId = "frame_pan_6";
+    }
+
+    // (h) CeremonyJournal preserves exact frame matching for grant replays (`recordApproval`)
+    //     and for non-payment (`login`) approval consumption; wildcard matching is scoped
+    //     strictly to origin-scoped `payment` consumption.
+    const baseBinding = {
+      principal: { agentId: "agent-a", clientId: "client-a" },
+      accountId: "acct_journal_exact",
+      contextId: driver.contextId,
+      pageId: driver.pageId,
+      docGen: driver.docGen,
+      topOrigin: MERCHANT_ORIGIN,
+      recipientFrameOrigin: SHOPIFY_PCI_ORIGIN,
+    };
+    journal.recordApproval({
+      approvalId: "appr_pay_replay_exact",
+      kind: "payment",
+      binding: baseBinding,
+    });
+    // Exact replay (still no frameId/frameDocGen) is idempotent.
+    expect(
+      journal.recordApproval({
+        approvalId: "appr_pay_replay_exact",
+        kind: "payment",
+        binding: baseBinding,
+      }).approvalId,
+    ).toBe("appr_pay_replay_exact");
+    // Replaying recordApproval with a narrower frameId or frameDocGen MUST fail with binding_mismatch.
+    expect(() =>
+      journal.recordApproval({
+        approvalId: "appr_pay_replay_exact",
+        kind: "payment",
+        binding: { ...baseBinding, frameId: "frame_pan_6" },
+      }),
+    ).toThrow(/different binding/);
+    expect(() =>
+      journal.recordApproval({
+        approvalId: "appr_pay_replay_exact",
+        kind: "payment",
+        binding: { ...baseBinding, frameDocGen: asDocumentGeneration(2) },
+      }),
+    ).toThrow(/different binding/);
+
+    // Login approval recorded without frameId/frameDocGen MUST NOT match a consumption binding
+    // that introduces a frameId or frameDocGen.
+    journal.recordApproval({
+      approvalId: "appr_login_exact",
+      kind: "login",
+      binding: { ...baseBinding, recipientFrameOrigin: MERCHANT_ORIGIN },
+    });
+    expect(
+      journal.verifyPendingApproval({
+        approvalId: "appr_login_exact",
+        kind: "login",
+        binding: {
+          ...baseBinding,
+          recipientFrameOrigin: MERCHANT_ORIGIN,
+          frameId: "frame_login_1",
+        },
+      }),
+    ).toMatchObject({ ok: false, reason: "binding_mismatch" });
+    expect(
+      journal.verifyPendingApproval({
+        approvalId: "appr_login_exact",
+        kind: "login",
+        binding: {
+          ...baseBinding,
+          recipientFrameOrigin: MERCHANT_ORIGIN,
+          frameDocGen: asDocumentGeneration(1),
+        },
+      }),
+    ).toMatchObject({ ok: false, reason: "binding_mismatch" });
+    expect(
+      journal.verifyPendingApproval({
+        approvalId: "appr_login_exact",
+        kind: "login",
+        binding: { ...baseBinding, recipientFrameOrigin: MERCHANT_ORIGIN },
+      }),
+    ).toMatchObject({ ok: true });
   });
 });

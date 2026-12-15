@@ -5546,36 +5546,45 @@ export class ReplBrokerBridge {
           );
           this.assertNotFenced(callSignal);
 
+          const revalidateAllPinnedFrames = async (): Promise<void> => {
+            for (const frameSpec of pinnedFramesByPath.values()) {
+              await this.resolveLiveRecipientFrame(handle, frameSpec);
+              this.assertNotFenced(callSignal);
+            }
+          };
+
           // Pin and verify every involved live frame (all sibling PCI iframes + submit frame)
           // BEFORE checking approval & filling any field!
-          for (const frameSpec of pinnedFramesByPath.values()) {
-            await this.resolveLiveRecipientFrame(handle, frameSpec);
-            this.assertNotFenced(callSignal);
-          }
+          await revalidateAllPinnedFrames();
 
-          const cardTargets: ValidatedPaymentTarget[] = [
+          // Bind all card-secret targets AND any child-frame submitTarget to the approved
+          // recipient frame; main-frame submitTarget remains bound to topOrigin + docGen.
+          const recipientBoundTargets: ValidatedPaymentTarget[] = [
             panTarget,
             cvvTarget,
             ...(expiryTarget !== undefined ? [expiryTarget] : []),
             ...(expMonthTarget !== undefined ? [expMonthTarget] : []),
             ...(expYearTarget !== undefined ? [expYearTarget] : []),
             ...(holderTarget !== undefined ? [holderTarget] : []),
+            ...(!submitTarget.recipient.isMainFrame ? [submitTarget] : []),
           ];
-          const cardFrameIds = new Set<string>();
-          const cardFrameDocGens = new Set<DocumentGeneration>();
-          let anyMainCardField = false;
-          for (const ct of cardTargets) {
-            cardFrameDocGens.add(ct.recipient.frameDocGen);
-            if (ct.recipient.isMainFrame) {
-              anyMainCardField = true;
-            } else if (ct.recipient.frameId !== undefined) {
-              cardFrameIds.add(ct.recipient.frameId);
+          const recipientFrameIds = new Set<string>();
+          const recipientFrameDocGens = new Set<DocumentGeneration>();
+          let anyMainRecipientTarget = false;
+          for (const target of recipientBoundTargets) {
+            recipientFrameDocGens.add(target.recipient.frameDocGen);
+            if (target.recipient.isMainFrame) {
+              anyMainRecipientTarget = true;
+            } else if (target.recipient.frameId !== undefined) {
+              recipientFrameIds.add(target.recipient.frameId);
             }
           }
-          const singleCardFrameId =
-            !anyMainCardField && cardFrameIds.size === 1 ? [...cardFrameIds][0] : undefined;
-          const singleCardFrameDocGen =
-            cardFrameDocGens.size === 1 ? [...cardFrameDocGens][0] : undefined;
+          const singleRecipientFrameId =
+            !anyMainRecipientTarget && recipientFrameIds.size === 1
+              ? [...recipientFrameIds][0]
+              : undefined;
+          const singleRecipientFrameDocGen =
+            recipientFrameDocGens.size === 1 ? [...recipientFrameDocGens][0] : undefined;
 
           const approvalBinding = {
             principal: this.principal,
@@ -5585,8 +5594,10 @@ export class ReplBrokerBridge {
             docGen: handle.docGen,
             topOrigin: pageInfo.origin,
             recipientFrameOrigin: parsed.recipientFrameOrigin,
-            ...(singleCardFrameId !== undefined ? { frameId: singleCardFrameId } : {}),
-            ...(singleCardFrameDocGen !== undefined ? { frameDocGen: singleCardFrameDocGen } : {}),
+            ...(singleRecipientFrameId !== undefined ? { frameId: singleRecipientFrameId } : {}),
+            ...(singleRecipientFrameDocGen !== undefined
+              ? { frameDocGen: singleRecipientFrameDocGen }
+              : {}),
           };
 
           const preCheck = this.journal.verifyPendingApproval({
@@ -5630,10 +5641,7 @@ export class ReplBrokerBridge {
                 receiptReconciliationRequired = inCeremonyCheck.reason === "outcome_unknown";
                 throw new BrokerRefusal(inCeremonyCheck.reason, inCeremonyCheck.message);
               }
-              for (const frameSpec of pinnedFramesByPath.values()) {
-                await this.resolveLiveRecipientFrame(handle, frameSpec);
-                this.assertNotFenced(callSignal);
-              }
+              await revalidateAllPinnedFrames();
               const card = await this.vault.resolveCardSecret(parsed.cardId, parsed.approvalId);
               this.assertNotFenced(callSignal);
               if (card === null) {
@@ -5643,6 +5651,8 @@ export class ReplBrokerBridge {
                 );
               }
               this.authority.ceremonyGate.registerCardMask({ pan: card.pan, cvv: card.cvv });
+              // Revalidate EVERY pinned sibling/submit frame after card release and before the first write.
+              await revalidateAllPinnedFrames();
 
               const fillPinned = async (
                 validated: ValidatedPaymentTarget,
@@ -5693,6 +5703,8 @@ export class ReplBrokerBridge {
                 await fillPinned(holderTarget, card.holder, false);
               }
 
+              // Revalidate EVERY pinned sibling/submit frame before committing WAL submit intent.
+              await revalidateAllPinnedFrames();
               const { liveFrame: submitFrame } = await this.resolveLiveRecipientFrame(
                 handle,
                 submitTarget.recipient,
