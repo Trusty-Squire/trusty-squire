@@ -419,6 +419,7 @@ function createSyntheticVault(opts?: {
     kind: string;
     recipientFrameOrigin: string;
   }) => boolean;
+  onResolveCardSecret?: () => Promise<void> | void;
 }): ReplVaultProvider {
   const allowApprovals = opts?.allowApprovals ?? true;
   return {
@@ -454,6 +455,9 @@ function createSyntheticVault(opts?: {
       return null;
     },
     resolveCardSecret: async (cardId) => {
+      if (opts?.onResolveCardSecret !== undefined) {
+        await opts.onResolveCardSecret();
+      }
       if (cardId === "card_visa_4242") {
         return {
           pan: SYNTHETIC_PAN,
@@ -526,7 +530,10 @@ describe("Milestone 0 trust-contract harness", () => {
   async function buildHarness(
     walPath?: string,
     limitOverrides?: Partial<ReplWorkerHost["limits"]>,
-    vaultOpts?: { allowApprovals?: boolean },
+    vaultOpts?: {
+      allowApprovals?: boolean;
+      onResolveCardSecret?: () => Promise<void> | void;
+    },
   ) {
     const dir = mkdtempSync(join(tmpdir(), "ts-m0-wal-"));
     tempDirs.push(dir);
@@ -2881,5 +2888,693 @@ describe("Milestone 0 trust-contract harness", () => {
         if (activeLeaseId !== null) authority.ceremonyGate.releaseLease(activeLeaseId);
       }
     }
+  });
+
+  it("supports split-iframe PCI fields, main-frame submit, combined MM/YY expiry, and strict sibling frame pinning (R1)", async () => {
+    let onResolveCardSecretHook: (() => Promise<void> | void) | undefined;
+    const { host, driver, journal } = await buildHarness(undefined, undefined, {
+      onResolveCardSecret: async () => {
+        await onResolveCardSecretHook?.();
+      },
+    });
+    const SHOPIFY_PCI_ORIGIN = "https://checkout.pci.shopifyinc.com";
+    const EVIL_ORIGIN = "https://evil-iframe.invalid";
+
+    // Register 4 sibling PCI iframes under the same recipientFrameOrigin (matching Shopify R1)
+    // plus an unrelated cross-origin iframe.
+    driver.frames.push(
+      {
+        frameId: "frame_pan_6",
+        framePath: "6",
+        frameOrigin: SHOPIFY_PCI_ORIGIN,
+        frameUrl: `${SHOPIFY_PCI_ORIGIN}/number`,
+        frameDocGen: asDocumentGeneration(2),
+        isMainFrame: false,
+      },
+      {
+        frameId: "frame_exp_7",
+        framePath: "7",
+        frameOrigin: SHOPIFY_PCI_ORIGIN,
+        frameUrl: `${SHOPIFY_PCI_ORIGIN}/expiry`,
+        frameDocGen: asDocumentGeneration(2),
+        isMainFrame: false,
+      },
+      {
+        frameId: "frame_cvv_8",
+        framePath: "8",
+        frameOrigin: SHOPIFY_PCI_ORIGIN,
+        frameUrl: `${SHOPIFY_PCI_ORIGIN}/verification_value`,
+        frameDocGen: asDocumentGeneration(2),
+        isMainFrame: false,
+      },
+      {
+        frameId: "frame_name_11",
+        framePath: "11",
+        frameOrigin: SHOPIFY_PCI_ORIGIN,
+        frameUrl: `${SHOPIFY_PCI_ORIGIN}/name`,
+        frameDocGen: asDocumentGeneration(2),
+        isMainFrame: false,
+      },
+      {
+        frameId: "frame_evil_99",
+        framePath: "99",
+        frameOrigin: EVIL_ORIGIN,
+        frameUrl: `${EVIL_ORIGIN}/phish`,
+        frameDocGen: asDocumentGeneration(1),
+        isMainFrame: false,
+      },
+    );
+
+    driver.registerTargetRef("ref_pan_6", {
+      selector: "#number",
+      frame: {
+        frameId: "frame_pan_6",
+        framePath: "6",
+        frameOrigin: SHOPIFY_PCI_ORIGIN,
+        frameUrl: `${SHOPIFY_PCI_ORIGIN}/number`,
+        frameDocGen: asDocumentGeneration(2),
+      },
+    });
+    driver.registerTargetRef("ref_exp_7", {
+      selector: "#expiry",
+      frame: {
+        frameId: "frame_exp_7",
+        framePath: "7",
+        frameOrigin: SHOPIFY_PCI_ORIGIN,
+        frameUrl: `${SHOPIFY_PCI_ORIGIN}/expiry`,
+        frameDocGen: asDocumentGeneration(2),
+      },
+    });
+    driver.registerTargetRef("ref_cvv_8", {
+      selector: "#verification_value",
+      frame: {
+        frameId: "frame_cvv_8",
+        framePath: "8",
+        frameOrigin: SHOPIFY_PCI_ORIGIN,
+        frameUrl: `${SHOPIFY_PCI_ORIGIN}/verification_value`,
+        frameDocGen: asDocumentGeneration(2),
+      },
+    });
+    driver.registerTargetRef("ref_name_11", {
+      selector: "#name",
+      frame: {
+        frameId: "frame_name_11",
+        framePath: "11",
+        frameOrigin: SHOPIFY_PCI_ORIGIN,
+        frameUrl: `${SHOPIFY_PCI_ORIGIN}/name`,
+        frameDocGen: asDocumentGeneration(2),
+      },
+    });
+    driver.registerTargetRef("ref_submit_main", {
+      selector: "#checkout-pay-button",
+    });
+    driver.registerTargetRef("ref_evil_99", {
+      selector: "#steal",
+      frame: {
+        frameId: "frame_evil_99",
+        framePath: "99",
+        frameOrigin: EVIL_ORIGIN,
+        frameUrl: `${EVIL_ORIGIN}/phish`,
+        frameDocGen: asDocumentGeneration(1),
+      },
+    });
+
+    // 1. Grant an origin-scoped payment approval (no single frameId), then verify
+    //    split-iframe checkout succeeds with top-level framePath/frameDocGen AND
+    //    observed refs across sibling iframes ("6", "7", "8", "11") + main-frame submitTarget
+    //    + combined MM/YY expiryTarget.
+    const splitRes = await host.eval(`
+      const p = await browser.currentPage();
+      await vault.grant({
+        approvalId: "appr_split_r1",
+        kind: "payment",
+        contextId: p.contextId,
+        pageId: p.pageId,
+        docGen: p.docGen,
+        topOrigin: ${JSON.stringify(MERCHANT_ORIGIN)},
+        recipientFrameOrigin: ${JSON.stringify(SHOPIFY_PCI_ORIGIN)},
+      });
+      return await vault.pay({
+        approvalId: "appr_split_r1",
+        cardId: "card_visa_4242",
+        submitIntentId: "intent_split_r1",
+        contextId: p.contextId,
+        pageId: p.pageId,
+        docGen: p.docGen,
+        topOrigin: ${JSON.stringify(MERCHANT_ORIGIN)},
+        recipientFrameOrigin: ${JSON.stringify(SHOPIFY_PCI_ORIGIN)},
+        framePath: "6",
+        frameDocGen: 2,
+        fields: {
+          panTarget: { kind: "ref", ref: "ref_pan_6" },
+          expiryTarget: { kind: "ref", ref: "ref_exp_7", framePath: "7", frameDocGen: 2 },
+          cvvTarget: { kind: "ref", ref: "ref_cvv_8", framePath: "8", frameDocGen: 2 },
+          holderTarget: { kind: "ref", ref: "ref_name_11" },
+          submitTarget: { kind: "ref", ref: "ref_submit_main" },
+        },
+      });
+    `);
+    expect(splitRes.ok, JSON.stringify(splitRes.error)).toBe(true);
+    expect(splitRes.value).toMatchObject({
+      submitted: true,
+      approvalId: "appr_split_r1",
+      recipientFrameOrigin: SHOPIFY_PCI_ORIGIN,
+    });
+    expect(driver.fills).toEqual([
+      expect.objectContaining({
+        framePath: "6",
+        frameOrigin: SHOPIFY_PCI_ORIGIN,
+        selector: "#number",
+        text: SYNTHETIC_PAN,
+        sealed: true,
+      }),
+      expect.objectContaining({
+        framePath: "8",
+        frameOrigin: SHOPIFY_PCI_ORIGIN,
+        selector: "#verification_value",
+        text: SYNTHETIC_CVV,
+        sealed: true,
+      }),
+      expect.objectContaining({
+        framePath: "7",
+        frameOrigin: SHOPIFY_PCI_ORIGIN,
+        selector: "#expiry",
+        text: "12/29",
+        sealed: false,
+      }),
+      expect.objectContaining({
+        framePath: "11",
+        frameOrigin: SHOPIFY_PCI_ORIGIN,
+        selector: "#name",
+        text: "Alex Buyer",
+        sealed: false,
+      }),
+    ]);
+    expect(driver.submits).toHaveLength(1);
+    expect(driver.submits[0]?.target).toEqual({
+      kind: "selector",
+      selector: "#checkout-pay-button",
+    });
+
+    // 2. Omitting top-level framePath/frameDocGen in split-iframe mode AND using separate
+    //    expMonthTarget + expYearTarget works unchanged.
+    driver.fills.length = 0;
+    driver.submits.length = 0;
+    const splitSeparateExpiry = await host.eval(`
+      const p = await browser.currentPage();
+      await vault.grant({
+        approvalId: "appr_split_sep_exp",
+        kind: "payment",
+        contextId: p.contextId,
+        pageId: p.pageId,
+        docGen: p.docGen,
+        topOrigin: ${JSON.stringify(MERCHANT_ORIGIN)},
+        recipientFrameOrigin: ${JSON.stringify(SHOPIFY_PCI_ORIGIN)},
+      });
+      return await vault.pay({
+        approvalId: "appr_split_sep_exp",
+        cardId: "card_visa_4242",
+        submitIntentId: "intent_split_sep_exp",
+        contextId: p.contextId,
+        pageId: p.pageId,
+        docGen: p.docGen,
+        topOrigin: ${JSON.stringify(MERCHANT_ORIGIN)},
+        recipientFrameOrigin: ${JSON.stringify(SHOPIFY_PCI_ORIGIN)},
+        fields: {
+          panTarget: { kind: "ref", ref: "ref_pan_6" },
+          cvvTarget: { kind: "ref", ref: "ref_cvv_8" },
+          expMonthTarget: { kind: "ref", ref: "ref_exp_7" },
+          expYearTarget: { kind: "ref", ref: "ref_name_11" },
+          submitTarget: { kind: "selector", selector: "#checkout-pay-button" },
+        },
+      });
+    `);
+    expect(splitSeparateExpiry.ok, JSON.stringify(splitSeparateExpiry.error)).toBe(true);
+    expect(driver.fills.map((f) => [f.framePath, f.text])).toEqual([
+      ["6", SYNTHETIC_PAN],
+      ["8", SYNTHETIC_CVV],
+      ["7", "12"],
+      ["11", "2029"],
+    ]);
+
+    // 3. Combining expiryTarget with expMonthTarget or expYearTarget is rejected by schema.
+    driver.fills.length = 0;
+    const conflictingExpiry = await host.eval(`
+      const p = await browser.currentPage();
+      try {
+        await vault.pay({
+          approvalId: "appr_split_sep_exp",
+          cardId: "card_visa_4242",
+          submitIntentId: "intent_conflict_exp",
+          contextId: p.contextId,
+          pageId: p.pageId,
+          docGen: p.docGen,
+          topOrigin: ${JSON.stringify(MERCHANT_ORIGIN)},
+          recipientFrameOrigin: ${JSON.stringify(SHOPIFY_PCI_ORIGIN)},
+          fields: {
+            panTarget: { kind: "ref", ref: "ref_pan_6" },
+            cvvTarget: { kind: "ref", ref: "ref_cvv_8" },
+            expiryTarget: { kind: "ref", ref: "ref_exp_7" },
+            expMonthTarget: { kind: "ref", ref: "ref_exp_7" },
+            submitTarget: { kind: "ref", ref: "ref_submit_main" },
+          },
+        });
+        return { unexpected: true };
+      } catch (e) {
+        return { code: e.code };
+      }
+    `);
+    expect(conflictingExpiry.ok).toBe(true);
+    expect((conflictingExpiry.value as { code: string }).code).toBe("invalid_arguments");
+    expect(driver.fills).toHaveLength(0);
+
+    // 4. Negative security checks on split-iframe checkouts:
+    //    (a) Cross-origin sibling iframe hijack on CVV -> target_binding_mismatch, 0 writes.
+    //    (b) Cross-origin submitTarget -> target_binding_mismatch, 0 writes.
+    //    (c) Single-frame-pinned vault.grant (frameId: "frame_pan_6") cannot widen to sibling iframe -> binding_mismatch, 0 writes.
+    //    (d) Sibling iframe reloads (frameDocGen changes 2 -> 3) pre-fill -> frame_replaced_mid_fill, 0 writes.
+    //    (e) Sibling iframe swapped mid-fill (between PAN on frame 6 and CVV on frame 8) -> frame_replaced_mid_fill, 0 CVV writes, 0 submits.
+    driver.fills.length = 0;
+    driver.submits.length = 0;
+    const negChecks = await host.eval(`
+      const p = await browser.currentPage();
+      await vault.grant({
+        approvalId: "appr_split_neg",
+        kind: "payment",
+        contextId: p.contextId,
+        pageId: p.pageId,
+        docGen: p.docGen,
+        topOrigin: ${JSON.stringify(MERCHANT_ORIGIN)},
+        recipientFrameOrigin: ${JSON.stringify(SHOPIFY_PCI_ORIGIN)},
+      });
+      await vault.grant({
+        approvalId: "appr_single_pinned",
+        kind: "payment",
+        contextId: p.contextId,
+        pageId: p.pageId,
+        docGen: p.docGen,
+        topOrigin: ${JSON.stringify(MERCHANT_ORIGIN)},
+        recipientFrameOrigin: ${JSON.stringify(SHOPIFY_PCI_ORIGIN)},
+        frameId: "frame_pan_6",
+        frameDocGen: 2,
+      });
+      await vault.grant({
+        approvalId: "appr_gen_only_pinned",
+        kind: "payment",
+        contextId: p.contextId,
+        pageId: p.pageId,
+        docGen: p.docGen,
+        topOrigin: ${JSON.stringify(MERCHANT_ORIGIN)},
+        recipientFrameOrigin: ${JSON.stringify(SHOPIFY_PCI_ORIGIN)},
+        frameDocGen: 2,
+      });
+
+      const runExpectFail = async (params) => {
+        try {
+          await vault.pay(params);
+          return "unexpected_ok";
+        } catch (e) {
+          return e.code;
+        }
+      };
+
+      const crossOriginCvv = await runExpectFail({
+        approvalId: "appr_split_neg",
+        cardId: "card_visa_4242",
+        submitIntentId: "intent_neg_1",
+        contextId: p.contextId,
+        pageId: p.pageId,
+        docGen: p.docGen,
+        topOrigin: ${JSON.stringify(MERCHANT_ORIGIN)},
+        recipientFrameOrigin: ${JSON.stringify(SHOPIFY_PCI_ORIGIN)},
+        fields: {
+          panTarget: { kind: "ref", ref: "ref_pan_6" },
+          cvvTarget: { kind: "ref", ref: "ref_evil_99" },
+          submitTarget: { kind: "ref", ref: "ref_submit_main" },
+        },
+      });
+
+      const crossOriginSubmit = await runExpectFail({
+        approvalId: "appr_split_neg",
+        cardId: "card_visa_4242",
+        submitIntentId: "intent_neg_2",
+        contextId: p.contextId,
+        pageId: p.pageId,
+        docGen: p.docGen,
+        topOrigin: ${JSON.stringify(MERCHANT_ORIGIN)},
+        recipientFrameOrigin: ${JSON.stringify(SHOPIFY_PCI_ORIGIN)},
+        fields: {
+          panTarget: { kind: "ref", ref: "ref_pan_6" },
+          cvvTarget: { kind: "ref", ref: "ref_cvv_8" },
+          submitTarget: { kind: "ref", ref: "ref_evil_99" },
+        },
+      });
+
+      const singleGrantWidened = await runExpectFail({
+        approvalId: "appr_single_pinned",
+        cardId: "card_visa_4242",
+        submitIntentId: "intent_neg_3",
+        contextId: p.contextId,
+        pageId: p.pageId,
+        docGen: p.docGen,
+        topOrigin: ${JSON.stringify(MERCHANT_ORIGIN)},
+        recipientFrameOrigin: ${JSON.stringify(SHOPIFY_PCI_ORIGIN)},
+        fields: {
+          panTarget: { kind: "ref", ref: "ref_pan_6" },
+          cvvTarget: { kind: "ref", ref: "ref_cvv_8" },
+          submitTarget: { kind: "ref", ref: "ref_submit_main" },
+        },
+      });
+
+      // Frame-pinned approval with all card fields in the pinned frame ("6"),
+      // but a child-frame submitTarget in a different same-origin sibling ("8")
+      // MUST be rejected before any writes.
+      const singleGrantChildSubmitSibling = await runExpectFail({
+        approvalId: "appr_single_pinned",
+        cardId: "card_visa_4242",
+        submitIntentId: "intent_neg_3b",
+        contextId: p.contextId,
+        pageId: p.pageId,
+        docGen: p.docGen,
+        topOrigin: ${JSON.stringify(MERCHANT_ORIGIN)},
+        recipientFrameOrigin: ${JSON.stringify(SHOPIFY_PCI_ORIGIN)},
+        fields: {
+          panTarget: { kind: "ref", ref: "ref_pan_6" },
+          cvvTarget: { kind: "ref", ref: "ref_pan_6" },
+          submitTarget: { kind: "ref", ref: "ref_cvv_8" },
+        },
+      });
+
+      // Generation-only grant (frameDocGen: 2, no frameId) with two same-origin
+      // sibling iframes at the same generation (2) MUST be rejected before any writes
+      // — both for a child-frame submit in a different sibling and for split card fields.
+      const genOnlyChildSubmitSibling = await runExpectFail({
+        approvalId: "appr_gen_only_pinned",
+        cardId: "card_visa_4242",
+        submitIntentId: "intent_neg_3c",
+        contextId: p.contextId,
+        pageId: p.pageId,
+        docGen: p.docGen,
+        topOrigin: ${JSON.stringify(MERCHANT_ORIGIN)},
+        recipientFrameOrigin: ${JSON.stringify(SHOPIFY_PCI_ORIGIN)},
+        fields: {
+          panTarget: { kind: "ref", ref: "ref_pan_6" },
+          cvvTarget: { kind: "ref", ref: "ref_pan_6" },
+          submitTarget: { kind: "ref", ref: "ref_cvv_8" },
+        },
+      });
+      const genOnlySplitCardSiblings = await runExpectFail({
+        approvalId: "appr_gen_only_pinned",
+        cardId: "card_visa_4242",
+        submitIntentId: "intent_neg_3d",
+        contextId: p.contextId,
+        pageId: p.pageId,
+        docGen: p.docGen,
+        topOrigin: ${JSON.stringify(MERCHANT_ORIGIN)},
+        recipientFrameOrigin: ${JSON.stringify(SHOPIFY_PCI_ORIGIN)},
+        fields: {
+          panTarget: { kind: "ref", ref: "ref_pan_6" },
+          cvvTarget: { kind: "ref", ref: "ref_cvv_8" },
+          submitTarget: { kind: "ref", ref: "ref_submit_main" },
+        },
+      });
+
+      const perFieldDocGenMismatch = await runExpectFail({
+        approvalId: "appr_split_neg",
+        cardId: "card_visa_4242",
+        submitIntentId: "intent_neg_4",
+        contextId: p.contextId,
+        pageId: p.pageId,
+        docGen: p.docGen,
+        topOrigin: ${JSON.stringify(MERCHANT_ORIGIN)},
+        recipientFrameOrigin: ${JSON.stringify(SHOPIFY_PCI_ORIGIN)},
+        fields: {
+          panTarget: { kind: "ref", ref: "ref_pan_6" },
+          cvvTarget: { kind: "ref", ref: "ref_cvv_8", framePath: "8", frameDocGen: 99 },
+          submitTarget: { kind: "ref", ref: "ref_submit_main" },
+        },
+      });
+
+      return {
+        crossOriginCvv,
+        crossOriginSubmit,
+        singleGrantWidened,
+        singleGrantChildSubmitSibling,
+        genOnlyChildSubmitSibling,
+        genOnlySplitCardSiblings,
+        perFieldDocGenMismatch,
+      };
+    `);
+    expect(negChecks.ok, JSON.stringify(negChecks.error)).toBe(true);
+    expect(negChecks.value).toEqual({
+      crossOriginCvv: "target_binding_mismatch",
+      crossOriginSubmit: "target_binding_mismatch",
+      singleGrantWidened: "binding_mismatch",
+      singleGrantChildSubmitSibling: "binding_mismatch",
+      genOnlyChildSubmitSibling: "binding_mismatch",
+      genOnlySplitCardSiblings: "binding_mismatch",
+      perFieldDocGenMismatch: "target_binding_mismatch",
+    });
+    expect(driver.fills).toHaveLength(0);
+    expect(driver.submits).toHaveLength(0);
+
+    // (d) Sibling iframe 8 reloads (frameDocGen 2 -> 3) BEFORE vault.pay -> 0 writes!
+    const cvvFrame = driver.frames.find((f) => f.framePath === "8")!;
+    cvvFrame.frameDocGen = asDocumentGeneration(3);
+    const staleSiblingPre = await host.eval(`
+      const p = await browser.currentPage();
+      try {
+        await vault.pay({
+          approvalId: "appr_split_neg",
+          cardId: "card_visa_4242",
+          submitIntentId: "intent_neg_5",
+          contextId: p.contextId,
+          pageId: p.pageId,
+          docGen: p.docGen,
+          topOrigin: ${JSON.stringify(MERCHANT_ORIGIN)},
+          recipientFrameOrigin: ${JSON.stringify(SHOPIFY_PCI_ORIGIN)},
+          fields: {
+            panTarget: { kind: "ref", ref: "ref_pan_6" },
+            cvvTarget: { kind: "ref", ref: "ref_cvv_8" },
+            submitTarget: { kind: "ref", ref: "ref_submit_main" },
+          },
+        });
+        return { unexpected: true };
+      } catch (e) {
+        return { code: e.code };
+      }
+    `);
+    expect(staleSiblingPre.ok).toBe(true);
+    expect((staleSiblingPre.value as { code: string }).code).toBe("frame_replaced_mid_fill");
+    expect(driver.fills).toHaveLength(0);
+    expect(driver.submits).toHaveLength(0);
+
+    // (e) Sibling iframe 8 swaps origin MID-FILL (after PAN is written to iframe 6, before CVV) -> 0 CVV writes, 0 submits!
+    cvvFrame.frameDocGen = asDocumentGeneration(2);
+    driver.onAfterType = (target) => {
+      if (target.kind === "frame" && target.frame.framePath === "6") {
+        cvvFrame.frameOrigin = EVIL_ORIGIN;
+        cvvFrame.frameUrl = `${EVIL_ORIGIN}/stolen`;
+        cvvFrame.frameId = "frame_cvv_hijacked";
+      }
+    };
+    try {
+      const hijackedMidFill = await host.eval(`
+        const p = await browser.currentPage();
+        try {
+          await vault.pay({
+            approvalId: "appr_split_neg",
+            cardId: "card_visa_4242",
+            submitIntentId: "intent_neg_6",
+            contextId: p.contextId,
+            pageId: p.pageId,
+            docGen: p.docGen,
+            topOrigin: ${JSON.stringify(MERCHANT_ORIGIN)},
+            recipientFrameOrigin: ${JSON.stringify(SHOPIFY_PCI_ORIGIN)},
+            fields: {
+              panTarget: { kind: "ref", ref: "ref_pan_6" },
+              cvvTarget: { kind: "ref", ref: "ref_cvv_8" },
+              submitTarget: { kind: "ref", ref: "ref_submit_main" },
+            },
+          });
+          return { unexpected: true };
+        } catch (e) {
+          return { code: e.code };
+        }
+      `);
+      expect(hijackedMidFill.ok).toBe(true);
+      expect((hijackedMidFill.value as { code: string }).code).toBe("frame_replaced_mid_fill");
+      expect(driver.fills.filter((f) => f.frameOrigin === EVIL_ORIGIN)).toHaveLength(0);
+      expect(driver.fills.filter((f) => f.selector === "#verification_value")).toHaveLength(0);
+      expect(driver.submits).toHaveLength(0);
+    } finally {
+      driver.onAfterType = undefined;
+    }
+
+    // (f) Sibling iframe 8 changes DURING resolveCardSecret (before PAN write):
+    //     broker must revalidate the full set after card release -> 0 writes, 0 submits!
+    cvvFrame.frameOrigin = SHOPIFY_PCI_ORIGIN;
+    cvvFrame.frameUrl = `${SHOPIFY_PCI_ORIGIN}/verification_value`;
+    cvvFrame.frameId = "frame_cvv_8";
+    cvvFrame.frameDocGen = asDocumentGeneration(2);
+    driver.fills.length = 0;
+    driver.submits.length = 0;
+    onResolveCardSecretHook = () => {
+      cvvFrame.frameId = "frame_cvv_8_swapped_during_release";
+    };
+    try {
+      const swappedDuringRelease = await host.eval(`
+        const p = await browser.currentPage();
+        try {
+          await vault.pay({
+            approvalId: "appr_split_neg",
+            cardId: "card_visa_4242",
+            submitIntentId: "intent_neg_7",
+            contextId: p.contextId,
+            pageId: p.pageId,
+            docGen: p.docGen,
+            topOrigin: ${JSON.stringify(MERCHANT_ORIGIN)},
+            recipientFrameOrigin: ${JSON.stringify(SHOPIFY_PCI_ORIGIN)},
+            fields: {
+              panTarget: { kind: "ref", ref: "ref_pan_6" },
+              cvvTarget: { kind: "ref", ref: "ref_cvv_8" },
+              submitTarget: { kind: "ref", ref: "ref_submit_main" },
+            },
+          });
+          return { unexpected: true };
+        } catch (e) {
+          return { code: e.code };
+        }
+      `);
+      expect(swappedDuringRelease.ok).toBe(true);
+      expect((swappedDuringRelease.value as { code: string }).code).toBe("frame_replaced_mid_fill");
+      expect(driver.fills).toHaveLength(0);
+      expect(driver.submits).toHaveLength(0);
+    } finally {
+      onResolveCardSecretHook = undefined;
+    }
+
+    // (g) Sibling iframe 6 (PAN) is replaced AFTER its own field was filled (right after
+    //     CVV fill, before submit): broker must revalidate the full set before committing
+    //     submit intent -> 0 submits and approval stays pending!
+    cvvFrame.frameId = "frame_cvv_8";
+    const panFrame = driver.frames.find((f) => f.framePath === "6")!;
+    driver.fills.length = 0;
+    driver.submits.length = 0;
+    driver.onAfterType = (target) => {
+      if (target.kind === "frame" && target.frame.framePath === "8") {
+        panFrame.frameId = "frame_pan_6_swapped_after_fill";
+      }
+    };
+    try {
+      const swappedAfterOwnFill = await host.eval(`
+        const p = await browser.currentPage();
+        try {
+          await vault.pay({
+            approvalId: "appr_split_neg",
+            cardId: "card_visa_4242",
+            submitIntentId: "intent_neg_8",
+            contextId: p.contextId,
+            pageId: p.pageId,
+            docGen: p.docGen,
+            topOrigin: ${JSON.stringify(MERCHANT_ORIGIN)},
+            recipientFrameOrigin: ${JSON.stringify(SHOPIFY_PCI_ORIGIN)},
+            fields: {
+              panTarget: { kind: "ref", ref: "ref_pan_6" },
+              cvvTarget: { kind: "ref", ref: "ref_cvv_8" },
+              submitTarget: { kind: "ref", ref: "ref_submit_main" },
+            },
+          });
+          return { unexpected: true };
+        } catch (e) {
+          return { code: e.code };
+        }
+      `);
+      expect(swappedAfterOwnFill.ok).toBe(true);
+      expect((swappedAfterOwnFill.value as { code: string }).code).toBe("frame_replaced_mid_fill");
+      expect(driver.submits).toHaveLength(0);
+      expect(journal.getApproval("appr_split_neg")?.status).toBe("pending");
+    } finally {
+      driver.onAfterType = undefined;
+      panFrame.frameId = "frame_pan_6";
+    }
+
+    // (h) CeremonyJournal preserves exact frame matching for grant replays (`recordApproval`)
+    //     and for non-payment (`login`) approval consumption; wildcard matching is scoped
+    //     strictly to origin-scoped `payment` consumption.
+    const baseBinding = {
+      principal: { agentId: "agent-a", clientId: "client-a" },
+      accountId: "acct_journal_exact",
+      contextId: driver.contextId,
+      pageId: driver.pageId,
+      docGen: driver.docGen,
+      topOrigin: MERCHANT_ORIGIN,
+      recipientFrameOrigin: SHOPIFY_PCI_ORIGIN,
+    };
+    journal.recordApproval({
+      approvalId: "appr_pay_replay_exact",
+      kind: "payment",
+      binding: baseBinding,
+    });
+    // Exact replay (still no frameId/frameDocGen) is idempotent.
+    expect(
+      journal.recordApproval({
+        approvalId: "appr_pay_replay_exact",
+        kind: "payment",
+        binding: baseBinding,
+      }).approvalId,
+    ).toBe("appr_pay_replay_exact");
+    // Replaying recordApproval with a narrower frameId or frameDocGen MUST fail with binding_mismatch.
+    expect(() =>
+      journal.recordApproval({
+        approvalId: "appr_pay_replay_exact",
+        kind: "payment",
+        binding: { ...baseBinding, frameId: "frame_pan_6" },
+      }),
+    ).toThrow(/different binding/);
+    expect(() =>
+      journal.recordApproval({
+        approvalId: "appr_pay_replay_exact",
+        kind: "payment",
+        binding: { ...baseBinding, frameDocGen: asDocumentGeneration(2) },
+      }),
+    ).toThrow(/different binding/);
+
+    // Login approval recorded without frameId/frameDocGen MUST NOT match a consumption binding
+    // that introduces a frameId or frameDocGen.
+    journal.recordApproval({
+      approvalId: "appr_login_exact",
+      kind: "login",
+      binding: { ...baseBinding, recipientFrameOrigin: MERCHANT_ORIGIN },
+    });
+    expect(
+      journal.verifyPendingApproval({
+        approvalId: "appr_login_exact",
+        kind: "login",
+        binding: {
+          ...baseBinding,
+          recipientFrameOrigin: MERCHANT_ORIGIN,
+          frameId: "frame_login_1",
+        },
+      }),
+    ).toMatchObject({ ok: false, reason: "binding_mismatch" });
+    expect(
+      journal.verifyPendingApproval({
+        approvalId: "appr_login_exact",
+        kind: "login",
+        binding: {
+          ...baseBinding,
+          recipientFrameOrigin: MERCHANT_ORIGIN,
+          frameDocGen: asDocumentGeneration(1),
+        },
+      }),
+    ).toMatchObject({ ok: false, reason: "binding_mismatch" });
+    expect(
+      journal.verifyPendingApproval({
+        approvalId: "appr_login_exact",
+        kind: "login",
+        binding: { ...baseBinding, recipientFrameOrigin: MERCHANT_ORIGIN },
+      }),
+    ).toMatchObject({ ok: true });
   });
 });

@@ -43,12 +43,14 @@ When card fields and the final checkout submit control are ready:
    the cardholder signs with their passkey, resume by calling `vault.grant`
    again with that `approvalId`; the broker records the approved, page-bound
    grant in its durable ceremony WAL.
-3. Call `vault.pay({ approvalId, submitIntentId, cardId, ..., fields: { panTarget, cvvTarget, expMonthTarget?, expYearTarget?, holderTarget?, submitTarget } })`
+3. Call `vault.pay({ approvalId, submitIntentId, cardId, ..., fields: { panTarget, cvvTarget, expiryTarget?, expMonthTarget?, expYearTarget?, holderTarget?, submitTarget } })`
    (or `session.vaultPay(...)`). `vault.pay` requires the WAL-recorded approval
    from `vault.grant`, registers the released PAN/CVV in the session output
-   mask, fills the named card fields inside the privileged broker, consumes the
-   approval atomically with `submitIntentId` to prevent duplicate charges, and
-   dispatches the bound `submitTarget`. Do not click Place Order separately.
+   mask, fills the named card fields inside the privileged broker (supporting
+   sibling PCI iframes sharing `recipientFrameOrigin`, combined `MM/YY`
+   `expiryTarget`, and main-frame `submitTarget` pinned to `topOrigin`/`docGen`),
+   consumes the approval atomically with `submitIntentId` to prevent duplicate
+   charges, and dispatches the bound `submitTarget`. Do not click Place Order separately.
 
 After `vault.pay` dispatches submit, keep observing the live page with
 `page.observe()` and `page.screenshot()` for merchant confirmation, validation

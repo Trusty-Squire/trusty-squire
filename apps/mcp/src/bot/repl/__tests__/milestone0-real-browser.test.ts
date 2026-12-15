@@ -502,4 +502,227 @@ describe("Milestone 0 real-Chromium composed broker proof (Squirewright)", () =>
     },
     45_000,
   );
+
+  it.runIf(CHROMIUM_EXECUTABLE !== null)(
+    "executes real Chromium split-iframe PCI payment (4 sibling iframes + combined MM/YY expiry + main-frame submit, R1)",
+    async () => {
+      const capturedFields: Record<string, string> = {};
+      let submittedPayload: Record<string, string> | null = null;
+
+      const pci = await listenHttpServer((req, res) => {
+        if (req.method === "POST" && req.url === "/field") {
+          let body = "";
+          req.on("data", (chunk: Buffer) => {
+            body += chunk.toString("utf8");
+          });
+          req.on("end", () => {
+            try {
+              const parsed = JSON.parse(body) as { field: string; value: string };
+              capturedFields[parsed.field] = parsed.value;
+            } catch {
+              // Ignore malformed body.
+            }
+            res.writeHead(200, { "content-type": "application/json" });
+            res.end(JSON.stringify({ ok: true }));
+          });
+          return;
+        }
+        const field = (req.url ?? "/").replace(/^\//, "");
+        const inputConfigs: Record<string, { id: string; placeholder: string; autocomplete: string }> = {
+          number: { id: "number", placeholder: "Card number", autocomplete: "cc-number" },
+          expiry: { id: "expiry", placeholder: "Expiration date (MM / YY)", autocomplete: "cc-exp" },
+          verification_value: {
+            id: "verification_value",
+            placeholder: "Security code",
+            autocomplete: "cc-csc",
+          },
+          name: { id: "name", placeholder: "Name on card", autocomplete: "cc-name" },
+        };
+        const cfg = inputConfigs[field] ?? inputConfigs.number!;
+        res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+        res.end(`<!doctype html>
+<html>
+  <head>
+    <style>
+      html, body { margin: 0; padding: 4px; background: #fff; }
+      input { width: 260px; height: 34px; font-size: 16px; }
+    </style>
+  </head>
+  <body>
+    <input id="${cfg.id}" name="${cfg.id}" placeholder="${cfg.placeholder}" autocomplete="${cfg.autocomplete}" />
+    <script>
+      const el = document.getElementById(${JSON.stringify(cfg.id)});
+      const report = () => {
+        fetch("/field", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ field: ${JSON.stringify(cfg.id)}, value: el.value }),
+        });
+      };
+      el.addEventListener("input", report);
+      el.addEventListener("change", report);
+    </script>
+  </body>
+</html>`);
+      });
+      openCleanups.push(
+        () =>
+          new Promise<void>((resolve) => {
+            pci.server.close(() => resolve());
+          }),
+      );
+
+      const merchant = await listenHttpServer((req, res) => {
+        if (req.method === "POST" && req.url === "/place-order") {
+          submittedPayload = { ...capturedFields };
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({ ok: true }));
+          return;
+        }
+        res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+        res.end(`<!doctype html>
+<html>
+  <head>
+    <style>
+      body { font-family: sans-serif; padding: 16px; }
+      iframe { display: block; width: 300px; height: 48px; border: 1px solid #ccc; margin-bottom: 8px; }
+      button { width: 180px; height: 40px; font-size: 16px; }
+    </style>
+  </head>
+  <body>
+    <h1>Split-Iframe Checkout</h1>
+    <iframe name="card-fields-number" src="${pci.origin}/number"></iframe>
+    <iframe name="card-fields-expiry" src="${pci.origin}/expiry"></iframe>
+    <iframe name="card-fields-cvv" src="${pci.origin}/verification_value"></iframe>
+    <iframe name="card-fields-name" src="${pci.origin}/name"></iframe>
+    <button id="checkout-pay-button" type="button">Pay now</button>
+    <script>
+      document.getElementById("checkout-pay-button").addEventListener("click", async () => {
+        await fetch("/place-order", { method: "POST" });
+        document.body.dataset.orderSubmitted = "1";
+      });
+    </script>
+  </body>
+</html>`);
+      });
+      openCleanups.push(
+        () =>
+          new Promise<void>((resolve) => {
+            merchant.server.close(() => resolve());
+          }),
+      );
+
+      const dir = mkdtempSync(join(tmpdir(), "ts-m0-split-pci-"));
+      tempDirs.push(dir);
+      const sockPath = join(dir, "broker.sock");
+      const operator = new OperatorBroker({
+        registryBaseUrl: "https://registry.invalid",
+        ceremonyJournalPath: join(dir, "ceremony-journal.sqlite"),
+        defaultProfileDir: join(dir, "profile"),
+        squirewrightHeadless: true,
+        replVaultProviderFactory: () => createRealBrowserVault(),
+      });
+      const listener = await listenBroker(sockPath, operator);
+      openCleanups.push(async () => {
+        await listener.close();
+        await operator.shutdown();
+      });
+
+      const client = await BrokerClient.connect(sockPath);
+      openCleanups.push(async () => {
+        await client.close();
+      });
+
+      const opened = (await client.call("open", {
+        serviceUrl: merchant.origin,
+        repl: true,
+        background: true,
+        ephemeral: true,
+      })) as { sessionId: string };
+      const host = createWireReplWorkerHost(client, opened.sessionId);
+      openHosts.push(host);
+
+      const turn = await host.eval(`
+        let obs = await page.observe({ mode: "full" });
+        const deadline = Date.now() + 8000;
+        const findField = (elements, id) =>
+          elements.find((e) => e.id === id || e.name === id);
+        while (Date.now() < deadline) {
+          const els = obs.elements ?? [];
+          if (
+            findField(els, "number") &&
+            findField(els, "expiry") &&
+            findField(els, "verification_value") &&
+            findField(els, "name") &&
+            findField(els, "checkout-pay-button")
+          ) {
+            break;
+          }
+          await new Promise((r) => setTimeout(r, 150));
+          obs = await page.observe({ mode: "full" });
+        }
+        const els = obs.elements ?? [];
+        const panEl = findField(els, "number");
+        const expEl = findField(els, "expiry");
+        const cvvEl = findField(els, "verification_value");
+        const nameEl = findField(els, "name");
+        const payEl = findField(els, "checkout-pay-button");
+        if (!panEl || !expEl || !cvvEl || !nameEl || !payEl) {
+          throw new Error("missing_split_elements:" + JSON.stringify(els.map((e) => e.id)));
+        }
+
+        const frames = await page.frames();
+        const panFrame = frames.find((f) => f.framePath === panEl.framePath);
+
+        const grant = await vault.grant({
+          approvalId: "appr_real_split_1",
+          kind: "payment",
+          contextId: obs.contextId,
+          pageId: obs.pageId,
+          docGen: obs.docGen,
+          topOrigin: ${JSON.stringify(merchant.origin)},
+          recipientFrameOrigin: ${JSON.stringify(pci.origin)},
+        });
+
+        const pay = await vault.pay({
+          approvalId: grant.approvalId,
+          cardId: "card_visa_4242",
+          submitIntentId: "intent_real_split_1",
+          contextId: obs.contextId,
+          pageId: obs.pageId,
+          docGen: obs.docGen,
+          topOrigin: ${JSON.stringify(merchant.origin)},
+          recipientFrameOrigin: ${JSON.stringify(pci.origin)},
+          framePath: panFrame.framePath,
+          frameDocGen: panFrame.frameDocGen,
+          fields: {
+            panTarget: { kind: "ref", ref: panEl.ref },
+            expiryTarget: { kind: "ref", ref: expEl.ref },
+            cvvTarget: { kind: "ref", ref: cvvEl.ref },
+            holderTarget: { kind: "ref", ref: nameEl.ref },
+            submitTarget: { kind: "ref", ref: payEl.ref },
+          },
+        });
+        return { pay, framePaths: [panEl.framePath, expEl.framePath, cvvEl.framePath, nameEl.framePath] };
+      `, { wallTimeoutMs: 25_000 });
+
+      expect(turn.ok, JSON.stringify(turn.error)).toBe(true);
+      const val = turn.value as { pay: { submitted: boolean }; framePaths: string[] };
+      expect(val.pay.submitted).toBe(true);
+      // All 4 card inputs lived in 4 distinct sibling iframes.
+      expect(new Set(val.framePaths).size).toBe(4);
+
+      const waitUntil = Date.now() + 5_000;
+      while (submittedPayload === null && Date.now() < waitUntil) {
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      expect(submittedPayload).toEqual({
+        number: SYNTHETIC_PAN,
+        expiry: "12/29",
+        verification_value: SYNTHETIC_CVV,
+        name: "Alex Buyer",
+      });
+    },
+    45_000,
+  );
 });

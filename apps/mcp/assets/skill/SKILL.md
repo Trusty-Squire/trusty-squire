@@ -268,7 +268,9 @@ Outside `repl`, use the direct MCP vault tools:
      `vault.grant` again with the same parameters plus `approvalId` so the broker
      records the page-bound approval in its durable ceremony WAL.
 4. **Fill card fields and submit atomically via `vault.pay`**:
-   - Call `await vault.pay({ approvalId, submitIntentId, cardId, contextId, pageId, docGen, topOrigin, recipientFrameOrigin, frameId?, framePath, frameDocGen, amountCents?, currency?, merchant?, fields: { panTarget, cvvTarget, expMonthTarget?, expYearTarget?, holderTarget?, submitTarget } })`.
+   - Call `await vault.pay({ approvalId, submitIntentId, cardId, contextId, pageId, docGen, topOrigin, recipientFrameOrigin, frameId?, framePath?, frameDocGen?, amountCents?, currency?, merchant?, fields: { panTarget, cvvTarget, expiryTarget?, expMonthTarget?, expYearTarget?, holderTarget?, submitTarget } })`.
+   - For split-iframe PCI checkouts (such as Shopify Checkout or Stripe Elements) where PAN, expiry, CVV, and cardholder name live in sibling iframes sharing `recipientFrameOrigin` while the Pay button lives in the main frame (`topOrigin`), omit `frameId` and `frameDocGen` in `vault.grant` and pass each observed `{ kind: "ref", ref }` target (each sibling iframe is pinned to `recipientFrameOrigin` and its verified `frameDocGen`; `submitTarget` stays pinned to `topOrigin`/`docGen` or the recipient iframe).
+   - Use `expiryTarget` for single combined `MM / YY` expiry inputs (mutually exclusive with `expMonthTarget` / `expYearTarget`, which remain for separate month and year fields).
    - Supply a unique `submitIntentId` per checkout submit. `vault.pay` requires the
      WAL-recorded approval from `vault.grant`, registers the released PAN/CVV in
      the session output mask, fills the named card fields inside the privileged

@@ -231,7 +231,11 @@ function rowToRecord(row: ApprovalRow): CeremonyJournalRecord {
   };
 }
 
-function bindingsEqual(row: ApprovalRow, binding: CeremonyBinding): boolean {
+function bindingsEqual(
+  row: ApprovalRow,
+  binding: CeremonyBinding,
+  options?: { readonly allowOriginScopedFrameWildcard?: boolean },
+): boolean {
   if (
     row.principal_client_id !== binding.principal.clientId ||
     row.principal_agent_id !== binding.principal.agentId ||
@@ -244,10 +248,11 @@ function bindingsEqual(row: ApprovalRow, binding: CeremonyBinding): boolean {
   ) {
     return false;
   }
-  if (row.frame_id !== null || binding.frameId !== undefined) {
+  const allowWildcard = options?.allowOriginScopedFrameWildcard === true;
+  if (row.frame_id !== null || (!allowWildcard && binding.frameId !== undefined)) {
     if (row.frame_id !== (binding.frameId ?? null)) return false;
   }
-  if (row.frame_doc_gen !== null || binding.frameDocGen !== undefined) {
+  if (row.frame_doc_gen !== null || (!allowWildcard && binding.frameDocGen !== undefined)) {
     return row.frame_doc_gen === (binding.frameDocGen ?? null);
   }
   return true;
@@ -649,7 +654,11 @@ export class CeremonyJournal {
         record,
       };
     }
-    if (row.kind !== input.kind || !bindingsEqual(row, input.binding)) {
+    const allowOriginScopedFrameWildcard = row.kind === "payment" && input.kind === "payment";
+    if (
+      row.kind !== input.kind ||
+      !bindingsEqual(row, input.binding, { allowOriginScopedFrameWildcard })
+    ) {
       return {
         ok: false,
         reason: "binding_mismatch",
