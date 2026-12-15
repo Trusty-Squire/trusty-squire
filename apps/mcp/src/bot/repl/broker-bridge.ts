@@ -5568,10 +5568,12 @@ export class ReplBrokerBridge {
             ...(holderTarget !== undefined ? [holderTarget] : []),
             ...(!submitTarget.recipient.isMainFrame ? [submitTarget] : []),
           ];
+          const recipientFramePaths = new Set<string>();
           const recipientFrameIds = new Set<string>();
           const recipientFrameDocGens = new Set<DocumentGeneration>();
           let anyMainRecipientTarget = false;
           for (const target of recipientBoundTargets) {
+            recipientFramePaths.add(target.recipient.framePath);
             recipientFrameDocGens.add(target.recipient.frameDocGen);
             if (target.recipient.isMainFrame) {
               anyMainRecipientTarget = true;
@@ -5579,12 +5581,19 @@ export class ReplBrokerBridge {
               recipientFrameIds.add(target.recipient.frameId);
             }
           }
+          // When a stored approval pins either frameId or frameDocGen, every card
+          // target and any child-frame submitTarget must share ONE recipient frame.
+          const singleRecipientFrame =
+            recipientFramePaths.size === 1 &&
+            (anyMainRecipientTarget || recipientFrameIds.size <= 1);
           const singleRecipientFrameId =
-            !anyMainRecipientTarget && recipientFrameIds.size === 1
+            singleRecipientFrame && !anyMainRecipientTarget && recipientFrameIds.size === 1
               ? [...recipientFrameIds][0]
               : undefined;
           const singleRecipientFrameDocGen =
-            recipientFrameDocGens.size === 1 ? [...recipientFrameDocGens][0] : undefined;
+            singleRecipientFrame && recipientFrameDocGens.size === 1
+              ? [...recipientFrameDocGens][0]
+              : undefined;
 
           const approvalBinding = {
             principal: this.principal,

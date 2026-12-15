@@ -3178,6 +3178,16 @@ describe("Milestone 0 trust-contract harness", () => {
         frameId: "frame_pan_6",
         frameDocGen: 2,
       });
+      await vault.grant({
+        approvalId: "appr_gen_only_pinned",
+        kind: "payment",
+        contextId: p.contextId,
+        pageId: p.pageId,
+        docGen: p.docGen,
+        topOrigin: ${JSON.stringify(MERCHANT_ORIGIN)},
+        recipientFrameOrigin: ${JSON.stringify(SHOPIFY_PCI_ORIGIN)},
+        frameDocGen: 2,
+      });
 
       const runExpectFail = async (params) => {
         try {
@@ -3255,6 +3265,40 @@ describe("Milestone 0 trust-contract harness", () => {
         },
       });
 
+      // Generation-only grant (frameDocGen: 2, no frameId) with two same-origin
+      // sibling iframes at the same generation (2) MUST be rejected before any writes
+      // — both for a child-frame submit in a different sibling and for split card fields.
+      const genOnlyChildSubmitSibling = await runExpectFail({
+        approvalId: "appr_gen_only_pinned",
+        cardId: "card_visa_4242",
+        submitIntentId: "intent_neg_3c",
+        contextId: p.contextId,
+        pageId: p.pageId,
+        docGen: p.docGen,
+        topOrigin: ${JSON.stringify(MERCHANT_ORIGIN)},
+        recipientFrameOrigin: ${JSON.stringify(SHOPIFY_PCI_ORIGIN)},
+        fields: {
+          panTarget: { kind: "ref", ref: "ref_pan_6" },
+          cvvTarget: { kind: "ref", ref: "ref_pan_6" },
+          submitTarget: { kind: "ref", ref: "ref_cvv_8" },
+        },
+      });
+      const genOnlySplitCardSiblings = await runExpectFail({
+        approvalId: "appr_gen_only_pinned",
+        cardId: "card_visa_4242",
+        submitIntentId: "intent_neg_3d",
+        contextId: p.contextId,
+        pageId: p.pageId,
+        docGen: p.docGen,
+        topOrigin: ${JSON.stringify(MERCHANT_ORIGIN)},
+        recipientFrameOrigin: ${JSON.stringify(SHOPIFY_PCI_ORIGIN)},
+        fields: {
+          panTarget: { kind: "ref", ref: "ref_pan_6" },
+          cvvTarget: { kind: "ref", ref: "ref_cvv_8" },
+          submitTarget: { kind: "ref", ref: "ref_submit_main" },
+        },
+      });
+
       const perFieldDocGenMismatch = await runExpectFail({
         approvalId: "appr_split_neg",
         cardId: "card_visa_4242",
@@ -3276,6 +3320,8 @@ describe("Milestone 0 trust-contract harness", () => {
         crossOriginSubmit,
         singleGrantWidened,
         singleGrantChildSubmitSibling,
+        genOnlyChildSubmitSibling,
+        genOnlySplitCardSiblings,
         perFieldDocGenMismatch,
       };
     `);
@@ -3285,6 +3331,8 @@ describe("Milestone 0 trust-contract harness", () => {
       crossOriginSubmit: "target_binding_mismatch",
       singleGrantWidened: "binding_mismatch",
       singleGrantChildSubmitSibling: "binding_mismatch",
+      genOnlyChildSubmitSibling: "binding_mismatch",
+      genOnlySplitCardSiblings: "binding_mismatch",
       perFieldDocGenMismatch: "target_binding_mismatch",
     });
     expect(driver.fills).toHaveLength(0);
