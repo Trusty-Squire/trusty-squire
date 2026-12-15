@@ -255,14 +255,24 @@ it("wires real ReplToolRuntime + ReplBrokerBridge pending vault.grant and vault.
     expiresAt,
   });
 
-  let releaseFirst!: (value: { status: string }) => void;
-  const first = new Promise<{ status: string }>((resolve) => {
-    releaseFirst = resolve;
-  });
+  let releaseFirst!: (value: { status: string; jws: string | null; sealed_card: string | null }) => void;
+  const first = new Promise<{ status: string; jws: string | null; sealed_card: string | null }>(
+    (resolve) => {
+      releaseFirst = resolve;
+    },
+  );
+  // Real payment approval lifecycle (R2): after the human signs the Vouchflow
+  // mandate on /vault/pay/:id, the API keeps status === "pending" until the
+  // broker resumes vault.grant and confirms it, while returning the verified
+  // jws + sealed_card candidate on non-consuming wait-peek reads.
   const getPaymentApproval = vi
     .fn()
     .mockImplementationOnce(async () => await first)
-    .mockResolvedValueOnce({ status: "approved" });
+    .mockResolvedValueOnce({
+      status: "pending",
+      jws: "eyJhbGciOiJFUzI1NiJ9.eyJzdWIiOiJ0ZXN0In0.sig",
+      sealed_card: "sealed-card-ciphertext",
+    });
   const getCredentialFetchApprovalStatus = vi.fn().mockResolvedValueOnce({ status: "denied" });
   const notification = vi.fn(async (_message: unknown) => {});
   const notifier = new ApprovalDecidedNotifier({ notification } as unknown as Server);
@@ -278,12 +288,12 @@ it("wires real ReplToolRuntime + ReplBrokerBridge pending vault.grant and vault.
   await vi.waitFor(() => expect(getPaymentApproval).toHaveBeenCalledTimes(1));
   expect(getPaymentApproval.mock.calls[0]?.slice(0, 3)).toEqual([
     "pay_real_1",
-    "wait-decision-peek",
+    "wait-peek",
     15_000,
   ]);
   await new Promise((resolve) => setTimeout(resolve, 100));
   expect(getPaymentApproval).toHaveBeenCalledTimes(1);
-  releaseFirst({ status: "pending" });
+  releaseFirst({ status: "pending", jws: null, sealed_card: null });
   await vi.waitFor(() => expect(getPaymentApproval).toHaveBeenCalledTimes(2));
   await vi.waitFor(() => expect(notification).toHaveBeenCalledTimes(1));
   expect(notification.mock.calls[0]?.[0]).toMatchObject({
@@ -476,3 +486,127 @@ it("sends each approved or denied decision once on the originating stdio relay o
     alice.frames.filter((frame) => frame.method === "notifications/approval_decided"),
   ).toHaveLength(1);
 }, 15_000);
+
+it("emits notifications/approval_decided for real HTTP payment wait-peek candidate submission and denial (R2)", async () => {
+  const { ApiClient } = await import("../api-client.js");
+  const expiresAt = new Date(Date.now() + 60_000).toISOString();
+  type PayState = {
+    status: "pending" | "approved" | "denied";
+    jws: string | null;
+    sealed_card: string | null;
+    peekQueries: string[];
+  };
+  const states = new Map<string, PayState>([
+    ["pay_http_approved", { status: "pending", jws: null, sealed_card: null, peekQueries: [] }],
+    ["pay_http_denied", { status: "pending", jws: null, sealed_card: null, peekQueries: [] }],
+  ]);
+
+  const apiServer = createServer(async (request, response) => {
+    const url = new URL(request.url ?? "/", "http://localhost");
+    const match = url.pathname.match(/^\/v1\/pay\/approvals\/([^/]+)$/);
+    const id = match?.[1];
+    const state = id ? states.get(id) : undefined;
+    if (!state) {
+      response.writeHead(404, { "content-type": "application/json" });
+      response.end(JSON.stringify({ error: "payment_approval_not_found" }));
+      return;
+    }
+    state.peekQueries.push(url.search);
+    if (url.searchParams.get("wait_for_submission") === "1") {
+      const deadline = Date.now() + Math.min(Number(url.searchParams.get("wait_ms") ?? 15_000), 2_000);
+      while (state.status === "pending" && state.jws === null && Date.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
+    }
+    response.writeHead(200, { "content-type": "application/json" });
+    response.end(
+      JSON.stringify({
+        id,
+        status: state.status,
+        merchant: "whitejade.xyz",
+        checkout_origin: "https://whitejade.xyz",
+        amount_cents: 1200,
+        currency: "USD",
+        nonce: "nonce_1",
+        card_ref: "card_1",
+        operator_pubkey: "pubkey_1",
+        account_binding: "acct_bind_1",
+        jws: state.jws,
+        sealed_card: state.sealed_card,
+        expires_at: expiresAt,
+      }),
+    );
+  });
+  await new Promise<void>((resolve) => apiServer.listen(0, "127.0.0.1", resolve));
+  cleanup.push(async () => await new Promise<void>((resolve) => apiServer.close(() => resolve())));
+  const address = apiServer.address();
+  if (address === null || typeof address === "string") throw new Error("no API address");
+
+  const apiClient = new ApiClient({
+    apiBaseUrl: `http://127.0.0.1:${address.port}`,
+    registryBaseUrl: "http://unused.test",
+    agentSessionToken: "agent_token",
+    accountId: "acct_1",
+  });
+  const notification = vi.fn(async (_message: unknown) => {});
+  const notifier = new ApprovalDecidedNotifier({ notification } as unknown as Server);
+  cleanup.push(async () => {
+    notifier.close();
+  });
+
+  const makeReplPending = (approvalId: string) => ({
+    ok: true,
+    value: { approved: false, status: "approval_pending", approvalId, expiresAt },
+    receipts: [
+      {
+        version: 1,
+        callId: `call_${approvalId}`,
+        method: "vault.grant",
+        status: "ok",
+        code: "approval_pending",
+        approvalId,
+        approvalKind: "payment",
+        approvalExpiresAt: expiresAt,
+        principal: { agentId: "test", clientId: "c1" },
+        startedAt: Date.now(),
+        finishedAt: Date.now(),
+      },
+    ],
+    output: "",
+    outputTruncated: false,
+    closed: false,
+  });
+
+  notifier.watch("repl", makeReplPending("pay_http_approved"), apiClient);
+  notifier.watch("repl", makeReplPending("pay_http_denied"), apiClient);
+
+  // Wait until both non-consuming wait-peek requests are in flight.
+  await vi.waitFor(() => {
+    expect(states.get("pay_http_approved")!.peekQueries.length).toBeGreaterThanOrEqual(1);
+    expect(states.get("pay_http_denied")!.peekQueries.length).toBeGreaterThanOrEqual(1);
+  });
+  expect(states.get("pay_http_approved")!.peekQueries[0]).toContain("wait_for_submission=1");
+  expect(states.get("pay_http_approved")!.peekQueries[0]).toContain("peek_submission=1");
+  expect(notification).not.toHaveBeenCalled();
+
+  // Human approves the payment vouch: server keeps status === "pending" with jws + sealed_card.
+  const approvedState = states.get("pay_http_approved")!;
+  approvedState.jws = "eyJhbGciOiJFUzI1NiJ9.eyJjb250ZXh0IjoicHVyY2hhc2UifQ.sig";
+  approvedState.sealed_card = "sealed_card_payload";
+
+  await vi.waitFor(() => expect(notification).toHaveBeenCalledTimes(1), { timeout: 3_000 });
+  expect(notification.mock.calls[0]?.[0]).toMatchObject({
+    method: "notifications/approval_decided",
+    params: { approval_id: "pay_http_approved", status: "approved" },
+  });
+  // Status was never mutated/consumed by the peek watcher.
+  expect(approvedState.status).toBe("pending");
+
+  // Human denies the second payment vouch.
+  states.get("pay_http_denied")!.status = "denied";
+  await vi.waitFor(() => expect(notification).toHaveBeenCalledTimes(2), { timeout: 3_000 });
+  expect(notification.mock.calls[1]?.[0]).toMatchObject({
+    method: "notifications/approval_decided",
+    params: { approval_id: "pay_http_denied", status: "denied" },
+  });
+}, 10_000);

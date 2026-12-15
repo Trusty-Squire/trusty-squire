@@ -91,13 +91,7 @@ async function readDecision(
   const requestSignal = AbortSignal.any([signal, AbortSignal.timeout(holdMs + 5_000)]);
   const record =
     approval.kind === "payment"
-      ? await api.getPaymentApproval(
-          approval.id,
-          "wait-decision-peek",
-          holdMs,
-          holdMs + 5_000,
-          signal,
-        )
+      ? await api.getPaymentApproval(approval.id, "wait-peek", holdMs, holdMs + 5_000, signal)
       : approval.kind === "credential_fetch"
         ? await api.getCredentialFetchApprovalStatus(approval.id, requestSignal, holdMs)
         : approval.kind === "credential_mutation"
@@ -105,6 +99,21 @@ async function readDecision(
           : await api.getCardMutationApproval(approval.id, requestSignal, holdMs);
   if (record.status === "approved" || record.status === "consumed") return "approved";
   if (record.status === "denied") return "denied";
+  if (
+    approval.kind === "payment" &&
+    record.status === "pending" &&
+    "jws" in record &&
+    "sealed_card" in record &&
+    typeof record.jws === "string" &&
+    record.jws.length > 0 &&
+    typeof record.sealed_card === "string" &&
+    record.sealed_card.length > 0
+  ) {
+    // Human payment approvals submit a Vouchflow-verified relay candidate
+    // (jws + sealed_card) while status remains "pending" until the broker
+    // resumes vault.grant and confirms it. Peeking never consumes the candidate.
+    return "approved";
+  }
   if (record.status === "pending") return "pending";
   return "terminal";
 }

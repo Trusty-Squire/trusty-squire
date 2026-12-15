@@ -78,7 +78,11 @@ import {
   type VaultOtpResolution,
   type VaultProviderId,
 } from "../vault/types.js";
-import { containsForbiddenCardToken, opaqueDriverTargetSchema } from "./protocol.js";
+import {
+  containsForbiddenCardToken,
+  frameTargetSchema,
+  opaqueDriverTargetSchema,
+} from "./protocol.js";
 import type { HeightenedAuthNotificationInput } from "../../api-client.js";
 import { extractGoogleHumanChallenge } from "../google-auth-state.js";
 import { detectTier1CaptchaWidgets } from "../driver/squirewright/captcha-tier1.js";
@@ -595,6 +599,33 @@ const vaultEnrollTotpSchema = z
     { message: "Specify sourceId, service, reference, name, or origin" },
   );
 
+const vaultPayTargetSchema = z.discriminatedUnion("kind", [
+  z
+    .object({
+      kind: z.literal("selector"),
+      selector: z.string().min(1),
+    })
+    .strict(),
+  z
+    .object({
+      kind: z.literal("frame"),
+      frame: frameTargetSchema,
+      selector: z.string().min(1),
+    })
+    .strict(),
+  z
+    .object({
+      kind: z.literal("ref"),
+      ref: z.string().min(1),
+      frame: frameTargetSchema.optional(),
+      framePath: z.string().min(1).optional(),
+      frameDocGen: z.number().int().nonnegative().optional(),
+    })
+    .strict(),
+]);
+
+type VaultPayTargetInput = z.infer<typeof vaultPayTargetSchema>;
+
 const vaultPaySchema = z
   .object({
     contextId: z.string().min(1),
@@ -606,21 +637,31 @@ const vaultPaySchema = z
     topOrigin: z.string().min(1),
     recipientFrameOrigin: z.string().min(1),
     frameId: z.string().min(1).optional(),
-    framePath: z.string().min(1),
-    frameDocGen: z.number().int().nonnegative(),
+    framePath: z.string().min(1).optional(),
+    frameDocGen: z.number().int().nonnegative().optional(),
     amountCents: z.number().int().nonnegative().optional(),
     currency: z.string().min(3).max(8).optional(),
     merchant: z.string().min(1).optional(),
     fields: z
       .object({
-        panTarget: opaqueDriverTargetSchema,
-        cvvTarget: opaqueDriverTargetSchema,
-        expMonthTarget: opaqueDriverTargetSchema.optional(),
-        expYearTarget: opaqueDriverTargetSchema.optional(),
-        holderTarget: opaqueDriverTargetSchema.optional(),
-        submitTarget: opaqueDriverTargetSchema,
+        panTarget: vaultPayTargetSchema,
+        cvvTarget: vaultPayTargetSchema,
+        expiryTarget: vaultPayTargetSchema.optional(),
+        expMonthTarget: vaultPayTargetSchema.optional(),
+        expYearTarget: vaultPayTargetSchema.optional(),
+        holderTarget: vaultPayTargetSchema.optional(),
+        submitTarget: vaultPayTargetSchema,
       })
-      .strict(),
+      .strict()
+      .refine(
+        (f) =>
+          f.expiryTarget === undefined ||
+          (f.expMonthTarget === undefined && f.expYearTarget === undefined),
+        {
+          message:
+            "Provide either expiryTarget (combined MM/YY) or expMonthTarget/expYearTarget (separate fields), not both",
+        },
+      ),
   })
   .strict();
 
@@ -1348,6 +1389,38 @@ async function validateAndUnwrapTarget(
     return { kind: "frame", frame: stored.frame, selector: stored.selector };
   }
   return { kind: "selector", selector: stored.selector };
+}
+
+interface ValidatedPaymentTarget {
+  readonly target: OpaqueDriverTarget;
+  readonly recipient: PinnedRecipientSpec;
+}
+
+function assertFrameUrlMatchesOrigin(
+  label: string,
+  frameUrl: string,
+  expectedOrigin: string,
+): void {
+  let urlOrigin = "";
+  try {
+    urlOrigin = new URL(frameUrl).origin;
+  } catch {
+    urlOrigin = "";
+  }
+  if (urlOrigin !== expectedOrigin) {
+    throw new BrokerRefusal(
+      "target_binding_mismatch",
+      `Field target ${label} frameUrl origin (${urlOrigin}) does not match pinned recipient (${expectedOrigin})`,
+    );
+  }
+}
+
+function formatCombinedExpiry(expMonth: string, expYear: string): string {
+  const monthDigits = expMonth.trim().replace(/\D/g, "");
+  const yearDigits = expYear.trim().replace(/\D/g, "");
+  const mm = monthDigits.padStart(2, "0").slice(-2);
+  const yy = yearDigits.length >= 2 ? yearDigits.slice(-2) : yearDigits.padStart(2, "0");
+  return `${mm}/${yy}`;
 }
 
 function pinTargetToLiveFrame(
@@ -5099,75 +5172,410 @@ export class ReplBrokerBridge {
           receiptPageId = handle.pageId;
           receiptDocGen = handle.docGen;
 
-          const recipient = this.buildRecipientSpec({
-            topOrigin: parsed.topOrigin,
-            recipientFrameOrigin: parsed.recipientFrameOrigin,
-            frameId: parsed.frameId,
-            framePath: parsed.framePath,
-            frameDocGen: parsed.frameDocGen,
-            pageDocGen: handle.docGen,
-          });
+          const pinnedFramesByPath = new Map<string, PinnedRecipientSpec>();
+          const getOrRegisterPaymentFrame = (specInput: {
+            framePath: string;
+            frameOrigin: string;
+            frameDocGen: DocumentGeneration;
+            isMainFrame: boolean;
+            frameId?: string;
+          }): PinnedRecipientSpec => {
+            const existing = pinnedFramesByPath.get(specInput.framePath);
+            if (existing !== undefined) {
+              if (
+                existing.recipientFrameOrigin !== specInput.frameOrigin ||
+                existing.frameDocGen !== specInput.frameDocGen ||
+                existing.isMainFrame !== specInput.isMainFrame
+              ) {
+                throw new BrokerRefusal(
+                  "target_binding_mismatch",
+                  `Conflicting frame pinning for ${specInput.framePath} (${specInput.frameOrigin}, docGen=${String(specInput.frameDocGen)})`,
+                );
+              }
+              if (
+                existing.frameId !== undefined &&
+                specInput.frameId !== undefined &&
+                existing.frameId !== specInput.frameId
+              ) {
+                throw new BrokerRefusal(
+                  "target_binding_mismatch",
+                  `Conflicting frameId pinning for ${specInput.framePath} (${specInput.frameId} vs ${existing.frameId})`,
+                );
+              }
+              if (existing.frameId === undefined && specInput.frameId !== undefined) {
+                existing.frameId = specInput.frameId;
+              }
+              return existing;
+            }
+            const created: PinnedRecipientSpec = {
+              topOrigin: parsed.topOrigin,
+              recipientFrameOrigin: specInput.frameOrigin,
+              framePath: specInput.framePath,
+              frameDocGen: specInput.frameDocGen,
+              isMainFrame: specInput.isMainFrame,
+              ...(specInput.frameId !== undefined ? { frameId: specInput.frameId } : {}),
+            };
+            pinnedFramesByPath.set(specInput.framePath, created);
+            return created;
+          };
 
-          // Pin the original live frameId BEFORE checking approval & filling any field!
-          const { liveFrame: pinnedInitialFrame } = await this.resolveLiveRecipientFrame(
-            handle,
-            recipient,
-          );
-          this.assertNotFenced(callSignal);
+          if (parsed.framePath !== undefined) {
+            const topSpec = this.buildRecipientSpec({
+              topOrigin: parsed.topOrigin,
+              recipientFrameOrigin: parsed.recipientFrameOrigin,
+              frameId: parsed.frameId,
+              framePath: parsed.framePath,
+              frameDocGen: parsed.frameDocGen,
+              pageDocGen: handle.docGen,
+            });
+            pinnedFramesByPath.set(topSpec.framePath, topSpec);
+          }
 
-          // Validate EVERY field and submit target (including opaque refs!) against the pinned recipient.
-          const panTarget = await validateAndUnwrapTarget(
-            this.driver,
-            handle,
-            "panTarget",
-            normalizeTarget(parsed.fields.panTarget),
-            recipient,
-          );
-          const cvvTarget = await validateAndUnwrapTarget(
-            this.driver,
-            handle,
-            "cvvTarget",
-            normalizeTarget(parsed.fields.cvvTarget),
-            recipient,
-          );
+          const validatePaymentTarget = async (
+            label: string,
+            rawTarget: VaultPayTargetInput,
+            role: "card" | "submit",
+          ): Promise<ValidatedPaymentTarget> => {
+            const assertMainFrameAllowed = (): PinnedRecipientSpec => {
+              if (role === "card") {
+                if (
+                  parsed.recipientFrameOrigin !== parsed.topOrigin ||
+                  (parsed.framePath !== undefined && parsed.framePath !== "main")
+                ) {
+                  throw new BrokerRefusal(
+                    "target_binding_mismatch",
+                    `Field target ${label} must target pinned child frame ${parsed.framePath ?? parsed.recipientFrameOrigin} (${parsed.recipientFrameOrigin}), not main document`,
+                  );
+                }
+                if (parsed.frameDocGen !== undefined && parsed.frameDocGen !== handle.docGen) {
+                  throw new BrokerRefusal(
+                    "target_binding_mismatch",
+                    `Main-frame frameDocGen (${parsed.frameDocGen}) does not match live page docGen (${handle.docGen})`,
+                  );
+                }
+              }
+              return getOrRegisterPaymentFrame({
+                framePath: "main",
+                frameOrigin: parsed.topOrigin,
+                frameDocGen: handle.docGen,
+                isMainFrame: true,
+                ...(role === "card" && parsed.frameId !== undefined
+                  ? { frameId: parsed.frameId }
+                  : {}),
+              });
+            };
+
+            const assertChildFrameAllowed = (frame: {
+              framePath: string;
+              frameOrigin: string;
+              frameUrl: string;
+              frameDocGen?: number | DocumentGeneration | undefined;
+              frameId?: string | undefined;
+            }): PinnedRecipientSpec => {
+              if (role === "card" && parsed.framePath === "main") {
+                throw new BrokerRefusal(
+                  "target_binding_mismatch",
+                  `Field target ${label} does not match pinned main-frame recipient (${parsed.recipientFrameOrigin})`,
+                );
+              }
+              if (frame.frameOrigin !== parsed.recipientFrameOrigin) {
+                throw new BrokerRefusal(
+                  "target_binding_mismatch",
+                  `Field target ${label} frameOrigin (${frame.frameOrigin}) does not match pinned recipient (${parsed.recipientFrameOrigin})`,
+                );
+              }
+              assertFrameUrlMatchesOrigin(label, frame.frameUrl, parsed.recipientFrameOrigin);
+              if (frame.frameDocGen === undefined) {
+                throw new BrokerRefusal(
+                  "target_binding_mismatch",
+                  `Field target ${label} requires an explicit pinned frameDocGen`,
+                );
+              }
+              if (
+                parsed.framePath !== undefined &&
+                frame.framePath === parsed.framePath &&
+                parsed.frameDocGen !== undefined &&
+                frame.frameDocGen !== parsed.frameDocGen
+              ) {
+                throw new BrokerRefusal(
+                  "target_binding_mismatch",
+                  `Field target ${label} frameDocGen (${String(frame.frameDocGen)}) must match pinned recipient frameDocGen (${String(parsed.frameDocGen)})`,
+                );
+              }
+              if (
+                parsed.framePath === undefined &&
+                parsed.frameDocGen !== undefined &&
+                frame.frameDocGen !== parsed.frameDocGen
+              ) {
+                throw new BrokerRefusal(
+                  "target_binding_mismatch",
+                  `Field target ${label} frameDocGen (${String(frame.frameDocGen)}) must match pinned recipient frameDocGen (${String(parsed.frameDocGen)})`,
+                );
+              }
+              if (parsed.frameId !== undefined) {
+                if (parsed.framePath !== undefined && frame.framePath !== parsed.framePath) {
+                  throw new BrokerRefusal(
+                    "target_binding_mismatch",
+                    `Field target ${label} framePath (${frame.framePath}) does not match explicitly pinned frameId (${parsed.frameId}) on ${parsed.framePath}`,
+                  );
+                }
+                if (frame.frameId !== undefined && frame.frameId !== parsed.frameId) {
+                  throw new BrokerRefusal(
+                    "target_binding_mismatch",
+                    `Field target ${label} frameId (${frame.frameId}) does not match pinned recipient frameId (${parsed.frameId})`,
+                  );
+                }
+              }
+              const effectiveFrameId =
+                (role === "card" ? parsed.frameId : undefined) ?? frame.frameId;
+              return getOrRegisterPaymentFrame({
+                framePath: frame.framePath,
+                frameOrigin: parsed.recipientFrameOrigin,
+                frameDocGen: asDocumentGeneration(frame.frameDocGen),
+                isMainFrame: false,
+                ...(effectiveFrameId !== undefined ? { frameId: effectiveFrameId } : {}),
+              });
+            };
+
+            if (rawTarget.kind === "selector") {
+              const spec = assertMainFrameAllowed();
+              return { target: { kind: "selector", selector: rawTarget.selector }, recipient: spec };
+            }
+
+            if (rawTarget.kind === "frame") {
+              if (rawTarget.frame.framePath === "main") {
+                if (rawTarget.frame.frameOrigin !== parsed.topOrigin) {
+                  throw new BrokerRefusal(
+                    "target_binding_mismatch",
+                    `Field target ${label} frameOrigin (${rawTarget.frame.frameOrigin}) does not match topOrigin (${parsed.topOrigin})`,
+                  );
+                }
+                assertFrameUrlMatchesOrigin(label, rawTarget.frame.frameUrl, parsed.topOrigin);
+                if (
+                  rawTarget.frame.frameDocGen !== undefined &&
+                  rawTarget.frame.frameDocGen !== handle.docGen
+                ) {
+                  throw new BrokerRefusal(
+                    "target_binding_mismatch",
+                    `Field target ${label} frameDocGen (${String(rawTarget.frame.frameDocGen)}) does not match live page docGen (${String(handle.docGen)})`,
+                  );
+                }
+                const spec = assertMainFrameAllowed();
+                return { target: normalizeTarget(rawTarget), recipient: spec };
+              }
+              const spec = assertChildFrameAllowed(rawTarget.frame);
+              return { target: normalizeTarget(rawTarget), recipient: spec };
+            }
+
+            // Opaque ref: validate caller assertions AND the stored frame behind the ref.
+            if (this.driver.resolveTargetRefInfo === undefined) {
+              throw new BrokerRefusal(
+                "target_binding_mismatch",
+                `Driver does not support verifying opaque ref target ${label} for secret writes`,
+              );
+            }
+            if (rawTarget.frame !== undefined) {
+              if (
+                rawTarget.framePath !== undefined &&
+                rawTarget.frame.framePath !== rawTarget.framePath
+              ) {
+                throw new BrokerRefusal(
+                  "target_binding_mismatch",
+                  `Field target ${label} has conflicting framePath (${rawTarget.framePath}) and frame.framePath (${rawTarget.frame.framePath})`,
+                );
+              }
+              if (
+                rawTarget.frameDocGen !== undefined &&
+                rawTarget.frame.frameDocGen !== undefined &&
+                rawTarget.frame.frameDocGen !== rawTarget.frameDocGen
+              ) {
+                throw new BrokerRefusal(
+                  "target_binding_mismatch",
+                  `Field target ${label} has conflicting frameDocGen (${rawTarget.frameDocGen}) and frame.frameDocGen (${rawTarget.frame.frameDocGen})`,
+                );
+              }
+            }
+            const callerFramePath = rawTarget.frame?.framePath ?? rawTarget.framePath;
+            const callerFrameDocGen = rawTarget.frame?.frameDocGen ?? rawTarget.frameDocGen;
+            const callerFrameOrigin = rawTarget.frame?.frameOrigin;
+            const callerFrameUrl = rawTarget.frame?.frameUrl;
+            const callerFrameId = rawTarget.frame?.frameId;
+
+            const ref = asOpaqueTargetRef(rawTarget.ref);
+            const stored = await this.driver.resolveTargetRefInfo(handle, ref);
+            if (stored === null) {
+              throw new BrokerRefusal(
+                "target_stale",
+                `Opaque ref target ${label} is unknown or stale`,
+              );
+            }
+            if (stored.stale === true) {
+              throw new BrokerRefusal(
+                "target_stale",
+                `Opaque ref target ${label} is stale: DOM node was replaced or detached`,
+              );
+            }
+
+            const storedFrame = stored.frame;
+            if (storedFrame === undefined || storedFrame.framePath === "main") {
+              if (callerFramePath !== undefined && callerFramePath !== "main") {
+                throw new BrokerRefusal(
+                  "target_binding_mismatch",
+                  `Field target ${label} framePath (${callerFramePath}) does not match observed main-frame ref`,
+                );
+              }
+              if (callerFrameOrigin !== undefined && callerFrameOrigin !== parsed.topOrigin) {
+                throw new BrokerRefusal(
+                  "target_binding_mismatch",
+                  `Field target ${label} frameOrigin (${callerFrameOrigin}) does not match topOrigin (${parsed.topOrigin})`,
+                );
+              }
+              if (callerFrameUrl !== undefined) {
+                assertFrameUrlMatchesOrigin(label, callerFrameUrl, parsed.topOrigin);
+              }
+              if (callerFrameDocGen !== undefined && callerFrameDocGen !== handle.docGen) {
+                throw new BrokerRefusal(
+                  "target_binding_mismatch",
+                  `Field target ${label} frameDocGen (${callerFrameDocGen}) does not match live page docGen (${handle.docGen})`,
+                );
+              }
+              if (storedFrame !== undefined) {
+                if (storedFrame.frameOrigin !== parsed.topOrigin) {
+                  throw new BrokerRefusal(
+                    "target_binding_mismatch",
+                    `Field target ${label} frameOrigin (${storedFrame.frameOrigin}) does not match topOrigin (${parsed.topOrigin})`,
+                  );
+                }
+                assertFrameUrlMatchesOrigin(label, storedFrame.frameUrl, parsed.topOrigin);
+                if (
+                  storedFrame.frameDocGen !== undefined &&
+                  storedFrame.frameDocGen !== handle.docGen
+                ) {
+                  throw new BrokerRefusal(
+                    "target_binding_mismatch",
+                    `Field target ${label} frameDocGen (${String(storedFrame.frameDocGen)}) does not match live page docGen (${String(handle.docGen)})`,
+                  );
+                }
+              }
+              const spec = assertMainFrameAllowed();
+              const unwrapped: OpaqueDriverTarget =
+                stored.preserveRef === true
+                  ? { kind: "ref", ref }
+                  : { kind: "selector", selector: stored.selector };
+              return { target: unwrapped, recipient: spec };
+            }
+
+            if (callerFramePath !== undefined && callerFramePath !== storedFrame.framePath) {
+              throw new BrokerRefusal(
+                "target_binding_mismatch",
+                `Field target ${label} framePath (${callerFramePath}) does not match observed ref framePath (${storedFrame.framePath})`,
+              );
+            }
+            if (callerFrameOrigin !== undefined && callerFrameOrigin !== storedFrame.frameOrigin) {
+              throw new BrokerRefusal(
+                "target_binding_mismatch",
+                `Field target ${label} frameOrigin (${callerFrameOrigin}) does not match observed ref frameOrigin (${storedFrame.frameOrigin})`,
+              );
+            }
+            if (callerFrameUrl !== undefined) {
+              assertFrameUrlMatchesOrigin(label, callerFrameUrl, parsed.recipientFrameOrigin);
+            }
+            if (
+              callerFrameId !== undefined &&
+              storedFrame.frameId !== undefined &&
+              callerFrameId !== storedFrame.frameId
+            ) {
+              throw new BrokerRefusal(
+                "target_binding_mismatch",
+                `Field target ${label} frameId (${callerFrameId}) does not match observed ref frameId (${storedFrame.frameId})`,
+              );
+            }
+            if (
+              storedFrame.frameDocGen !== undefined &&
+              callerFrameDocGen !== undefined &&
+              storedFrame.frameDocGen !== callerFrameDocGen
+            ) {
+              throw new BrokerRefusal(
+                "target_binding_mismatch",
+                `Field target ${label} frameDocGen (${callerFrameDocGen}) does not match observed ref frameDocGen (${String(storedFrame.frameDocGen)})`,
+              );
+            }
+            const resolvedDocGen =
+              storedFrame.frameDocGen ??
+              callerFrameDocGen ??
+              (parsed.framePath !== undefined && storedFrame.framePath === parsed.framePath
+                ? parsed.frameDocGen
+                : undefined);
+            const spec = assertChildFrameAllowed({
+              framePath: storedFrame.framePath,
+              frameOrigin: storedFrame.frameOrigin,
+              frameUrl: storedFrame.frameUrl,
+              frameDocGen: resolvedDocGen,
+              frameId: storedFrame.frameId ?? callerFrameId,
+            });
+            const unwrapped: OpaqueDriverTarget =
+              stored.preserveRef === true
+                ? { kind: "ref", ref, frame: storedFrame }
+                : { kind: "frame", frame: storedFrame, selector: stored.selector };
+            return { target: unwrapped, recipient: spec };
+          };
+
+          // Validate EVERY field and submit target (including opaque refs across sibling PCI iframes).
+          const panTarget = await validatePaymentTarget("panTarget", parsed.fields.panTarget, "card");
+          const cvvTarget = await validatePaymentTarget("cvvTarget", parsed.fields.cvvTarget, "card");
+          const expiryTarget =
+            parsed.fields.expiryTarget !== undefined
+              ? await validatePaymentTarget("expiryTarget", parsed.fields.expiryTarget, "card")
+              : undefined;
           const expMonthTarget =
             parsed.fields.expMonthTarget !== undefined
-              ? await validateAndUnwrapTarget(
-                  this.driver,
-                  handle,
-                  "expMonthTarget",
-                  normalizeTarget(parsed.fields.expMonthTarget),
-                  recipient,
-                )
+              ? await validatePaymentTarget("expMonthTarget", parsed.fields.expMonthTarget, "card")
               : undefined;
           const expYearTarget =
             parsed.fields.expYearTarget !== undefined
-              ? await validateAndUnwrapTarget(
-                  this.driver,
-                  handle,
-                  "expYearTarget",
-                  normalizeTarget(parsed.fields.expYearTarget),
-                  recipient,
-                )
+              ? await validatePaymentTarget("expYearTarget", parsed.fields.expYearTarget, "card")
               : undefined;
           const holderTarget =
             parsed.fields.holderTarget !== undefined
-              ? await validateAndUnwrapTarget(
-                  this.driver,
-                  handle,
-                  "holderTarget",
-                  normalizeTarget(parsed.fields.holderTarget),
-                  recipient,
-                )
+              ? await validatePaymentTarget("holderTarget", parsed.fields.holderTarget, "card")
               : undefined;
-          const submitTarget = await validateAndUnwrapTarget(
-            this.driver,
-            handle,
+          const submitTarget = await validatePaymentTarget(
             "submitTarget",
-            normalizeTarget(parsed.fields.submitTarget),
-            recipient,
+            parsed.fields.submitTarget,
+            "submit",
           );
           this.assertNotFenced(callSignal);
+
+          // Pin and verify every involved live frame (all sibling PCI iframes + submit frame)
+          // BEFORE checking approval & filling any field!
+          for (const frameSpec of pinnedFramesByPath.values()) {
+            await this.resolveLiveRecipientFrame(handle, frameSpec);
+            this.assertNotFenced(callSignal);
+          }
+
+          const cardTargets: ValidatedPaymentTarget[] = [
+            panTarget,
+            cvvTarget,
+            ...(expiryTarget !== undefined ? [expiryTarget] : []),
+            ...(expMonthTarget !== undefined ? [expMonthTarget] : []),
+            ...(expYearTarget !== undefined ? [expYearTarget] : []),
+            ...(holderTarget !== undefined ? [holderTarget] : []),
+          ];
+          const cardFrameIds = new Set<string>();
+          const cardFrameDocGens = new Set<DocumentGeneration>();
+          let anyMainCardField = false;
+          for (const ct of cardTargets) {
+            cardFrameDocGens.add(ct.recipient.frameDocGen);
+            if (ct.recipient.isMainFrame) {
+              anyMainCardField = true;
+            } else if (ct.recipient.frameId !== undefined) {
+              cardFrameIds.add(ct.recipient.frameId);
+            }
+          }
+          const singleCardFrameId =
+            !anyMainCardField && cardFrameIds.size === 1 ? [...cardFrameIds][0] : undefined;
+          const singleCardFrameDocGen =
+            cardFrameDocGens.size === 1 ? [...cardFrameDocGens][0] : undefined;
 
           const approvalBinding = {
             principal: this.principal,
@@ -5176,9 +5584,9 @@ export class ReplBrokerBridge {
             pageId: handle.pageId,
             docGen: handle.docGen,
             topOrigin: pageInfo.origin,
-            recipientFrameOrigin: recipient.recipientFrameOrigin,
-            ...(pinnedInitialFrame !== null ? { frameId: pinnedInitialFrame.frameId } : {}),
-            frameDocGen: recipient.frameDocGen,
+            recipientFrameOrigin: parsed.recipientFrameOrigin,
+            ...(singleCardFrameId !== undefined ? { frameId: singleCardFrameId } : {}),
+            ...(singleCardFrameDocGen !== undefined ? { frameDocGen: singleCardFrameDocGen } : {}),
           };
 
           const preCheck = this.journal.verifyPendingApproval({
@@ -5222,8 +5630,10 @@ export class ReplBrokerBridge {
                 receiptReconciliationRequired = inCeremonyCheck.reason === "outcome_unknown";
                 throw new BrokerRefusal(inCeremonyCheck.reason, inCeremonyCheck.message);
               }
-              await this.resolveLiveRecipientFrame(handle, recipient);
-              this.assertNotFenced(callSignal);
+              for (const frameSpec of pinnedFramesByPath.values()) {
+                await this.resolveLiveRecipientFrame(handle, frameSpec);
+                this.assertNotFenced(callSignal);
+              }
               const card = await this.vault.resolveCardSecret(parsed.cardId, parsed.approvalId);
               this.assertNotFenced(callSignal);
               if (card === null) {
@@ -5235,23 +5645,49 @@ export class ReplBrokerBridge {
               this.authority.ceremonyGate.registerCardMask({ pan: card.pan, cvv: card.cvv });
 
               const fillPinned = async (
-                target: OpaqueDriverTarget,
+                validated: ValidatedPaymentTarget,
                 value: string,
                 sealed: boolean,
               ): Promise<void> => {
-                const { liveFrame } = await this.resolveLiveRecipientFrame(handle, recipient);
+                const { liveFrame } = await this.resolveLiveRecipientFrame(
+                  handle,
+                  validated.recipient,
+                );
                 this.assertNotFenced(callSignal);
-                const pinned = pinTargetToLiveFrame(target, liveFrame, recipient);
+                const pinned = pinTargetToLiveFrame(
+                  validated.target,
+                  liveFrame,
+                  validated.recipient,
+                );
                 await this.driver.type(pinned, value, sealed, handle);
               };
 
               await fillPinned(panTarget, card.pan, true);
               await fillPinned(cvvTarget, card.cvv, true);
-              if (expMonthTarget !== undefined && card.expMonth !== undefined) {
-                await fillPinned(expMonthTarget, card.expMonth, false);
-              }
-              if (expYearTarget !== undefined && card.expYear !== undefined) {
-                await fillPinned(expYearTarget, card.expYear, false);
+              if (expiryTarget !== undefined) {
+                if (
+                  card.expMonth === undefined ||
+                  card.expMonth.trim().length === 0 ||
+                  card.expYear === undefined ||
+                  card.expYear.trim().length === 0
+                ) {
+                  throw new BrokerRefusal(
+                    "card_not_available",
+                    `Card ${parsed.cardId} is missing expiry month/year required for expiryTarget`,
+                  );
+                }
+                await fillPinned(
+                  expiryTarget,
+                  formatCombinedExpiry(card.expMonth, card.expYear),
+                  false,
+                );
+              } else {
+                if (expMonthTarget !== undefined && card.expMonth !== undefined) {
+                  await fillPinned(expMonthTarget, card.expMonth, false);
+                }
+                if (expYearTarget !== undefined && card.expYear !== undefined) {
+                  await fillPinned(expYearTarget, card.expYear, false);
+                }
               }
               if (holderTarget !== undefined && card.holder !== undefined) {
                 await fillPinned(holderTarget, card.holder, false);
@@ -5259,10 +5695,14 @@ export class ReplBrokerBridge {
 
               const { liveFrame: submitFrame } = await this.resolveLiveRecipientFrame(
                 handle,
-                recipient,
+                submitTarget.recipient,
               );
               this.assertNotFenced(callSignal);
-              const pinnedSubmit = pinTargetToLiveFrame(submitTarget, submitFrame, recipient);
+              const pinnedSubmit = pinTargetToLiveFrame(
+                submitTarget.target,
+                submitFrame,
+                submitTarget.recipient,
+              );
 
               const consumed = this.journal!.consumeApprovalAndRecordIntent({
                 approvalId: parsed.approvalId,
@@ -5379,7 +5819,7 @@ export class ReplBrokerBridge {
 
               const settled = this.journal!.markSettled(parsed.approvalId, "succeeded", {
                 submitIntentId: parsed.submitIntentId,
-                recipientFrameOrigin: recipient.recipientFrameOrigin,
+                recipientFrameOrigin: parsed.recipientFrameOrigin,
               });
               if (settled?.status === "outcome_unknown") {
                 receiptReconciliationRequired = true;
@@ -5393,7 +5833,7 @@ export class ReplBrokerBridge {
                 submitted: true,
                 approvalId: parsed.approvalId,
                 submitIntentId: parsed.submitIntentId,
-                recipientFrameOrigin: recipient.recipientFrameOrigin,
+                recipientFrameOrigin: parsed.recipientFrameOrigin,
                 dispatchCount: receiptDispatchCount ?? 1,
               };
             },

@@ -439,9 +439,12 @@ function fitReceiptsToBudget(
   });
   receiptsBytes = Buffer.byteLength(JSON.stringify(receipts), "utf8");
   while (receipts.length > 0 && receiptsBytes > cap) {
-    // Drop oldest non-critical receipt first so outcome_unknown / aborted receipts survive longest.
+    // Drop oldest non-critical receipt first so outcome_unknown / aborted / approval_pending receipts survive longest.
     const dropIdx = receipts.findIndex(
-      (r) => r.status !== "outcome_unknown" && r.status !== "aborted",
+      (r) =>
+        r.status !== "outcome_unknown" &&
+        r.status !== "aborted" &&
+        r.code !== "approval_pending",
     );
     receipts.splice(dropIdx >= 0 ? dropIdx : 0, 1);
     receiptsBytes = Buffer.byteLength(JSON.stringify(receipts), "utf8");

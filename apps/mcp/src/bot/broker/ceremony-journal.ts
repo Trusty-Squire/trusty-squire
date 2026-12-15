@@ -244,11 +244,11 @@ function bindingsEqual(row: ApprovalRow, binding: CeremonyBinding): boolean {
   ) {
     return false;
   }
-  if (row.frame_id !== null || binding.frameId !== undefined) {
-    if (row.frame_id !== (binding.frameId ?? null)) return false;
+  if (row.frame_id !== null && row.frame_id !== (binding.frameId ?? null)) {
+    return false;
   }
-  if (row.frame_doc_gen !== null || binding.frameDocGen !== undefined) {
-    return row.frame_doc_gen === (binding.frameDocGen ?? null);
+  if (row.frame_doc_gen !== null && row.frame_doc_gen !== (binding.frameDocGen ?? null)) {
+    return false;
   }
   return true;
 }
