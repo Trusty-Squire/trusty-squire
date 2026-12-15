@@ -1,5 +1,9 @@
 # Changelog — @trusty-squire/mcp
 
+## 1.4.1-rc.14 (2026-12-14)
+
+- Support split-iframe PCI card field pinning and combined expiry fields in `vault.pay`, and fix `vault.grant` payment-approval wakeup notifications (#1334).
+
 ## 1.4.1-rc.13 (2026-12-14)
 
 - Make built-in website login 2FA zero-touch without Vouchflow prompts, add additive-only agent TOTP enrollment (`vault.enrollTotp`) across the REPL/SDK/broker, and update `SKILL.md` instructions (#1332).
