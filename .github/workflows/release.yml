@@ -188,6 +188,10 @@ jobs:
       # has pre-existing replay-skill test flakiness that doesn't affect the
       # MCP we're publishing here. Workspace-wide tests still run in ci.yml
       # for signal — they just don't block publishes.
+      #
+      # Isolation: `test:fast` runs under `--filter '@trusty-squire/mcp...'`
+      # without `apps/api` or `@trusty-squire/vault` built, so MCP fast tests
+      # must remain self-contained inside `@trusty-squire/mcp`'s dependency tree.
       - name: Test (MCP fast required tier)
         if: steps.fast_path.outputs.already_released != 'true'
         # Skip the pnpm-pack smoke test — it exhausts inodes on GH runners,
