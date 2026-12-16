@@ -213,12 +213,9 @@ waitForFormReady` now polls for "Just a moment..." / "Verifying
 
 ## Active Sprint/Task
 
-**Self-improving loop:** the host agent drives each provision step and its
-retries/escalation via `operate_*` (there is no in-package state machine
-anymore — the old `provision-state.ts`/`provision-policy.ts` classifier died
-with the autonomous bot). The skill-promotion pipeline (virgin success →
-registry skill) is the "Skill-Promotion Pipeline" section of `AGENTS.md`; the
-mechanical promote/demote rule lives in `apps/registry/src/skill-store.ts`.
+**Self-improving loop (historical):** the host agent drove each provision step
+and its retries/escalation via `operate_*` (since replaced by `repl`), and the
+former `apps/registry` playbook/skill registry has been retired.
 
 **0.7.0 closed loop shipped (rc.9).** Skill Promoter end-to-end:
 host-driven provision success → captured signup → synthesizer-produced
@@ -514,56 +511,13 @@ subsystem were retired in 1.0.1 — no aliases are minted, so nothing
 arrives server-side. The historic SES + S3 + SNS pipeline was retired
 earlier; Mailgun + postfix + fly-email routes never shipped.
 
-### Skill registry (0.7.0)
+### Playbook / skill registry (retired)
 
-Lives at `apps/registry/`. Separate Fly app:
-`trusty-squire-registry`. Holds skills, capture sidecars, replay
-outcomes, extract failures. The mcp package is its only public
-client (host-driven provisions report outcomes; skill CLI publishes +
-manages skills).
-
-**Why separate from the rest of the API:** different deployment
-lifecycle (mcp ships via npm, registry via Fly), different trust
-boundary (Ed25519 signing keys + DB creds belong on the server,
-never on user laptops), different state ownership (skills are
-institutional memory shared across users; storing them in the mcp
-package would defeat the whole 0.7.0 thesis).
-
-**Production env vars on `trusty-squire-registry`:**
-
-- `ADAPTER_SIGNING_PRIVATE_KEY` (PKCS8 DER, base64url) — for
-  manifest signing.
-- `SKILL_VERIFY_PUBLIC_KEY` (SPKI DER, base64url) — verifies
-  POST /skills bodies. Generate as a keypair with the mcp
-  client's `SKILL_SIGNING_PRIVATE_KEY`. **Unset = length-only
-  fallback + warn log — acceptable for staging, sloppy for prod.**
-- `TRUSTY_SQUIRE_DEMOTION_WEBHOOK_URL` (optional) — fired
-  fire-and-forget on auto-demotion (3 consecutive failures).
-
-**Client env on user machines:**
-
-- `TRUSTY_SQUIRE_REGISTRY_URL` — base URL. **Auto-wired by `connect`
-  as of rc.10**; defaults to `https://registry.trustysquire.ai`.
-  The URL is not user-configurable; disable registry participation in
-  interactive `settings`.
-- `SKILL_SIGNING_PRIVATE_KEY` — required for `mcp skill promote`
-  (operator-explicit signing). Auto-promote (rc.13+) falls back to
-  an ephemeral Ed25519 keypair when this is unset, so the closed
-  loop runs without operator-level signing infra. The explicit CLI
-  still exits CONFIG (3) without a key — that's the intended loud
-  failure mode for the operator-publish path.
-- `TRUSTY_SQUIRE_AUTO_PROMOTE` — auto-promotion on successful bot
-  signups. **Default-on as of rc.14.** Opt out with `"false"` /
-  `"0"` / `"off"`. After a bot run succeeds, the bot package fires
-  fire-and-forget against the local capture: synthesizes a skill,
-  signs it (real key if configured, otherwise an ephemeral one),
-  posts to the registry. Failures land in the signup's step trail
-  with the `[auto-promote]` prefix and never fail the parent signup.
-- `TRUSTY_SQUIRE_ONBOARDING_CAPTURE` — capture directory. Default-on
-  as of rc.11 — `~/.trusty-squire/corpus/onboarding/` when unset.
-  Auto-promote reads this via `resolveCaptureDir()` so the default
-  path is honored without any env work. Set to `off` / `0` / `false`
-  to suppress capture entirely.
+The playbook/skill registry (`apps/registry`) and the `playbooks` MCP tool were
+retired. Coding agents drive websites directly through `repl` without lookup,
+publish, or outcome-reporting hops. `apps/api`'s `/v1/mcp/install/preferences`
+still keeps wire compatibility for the legacy `registry_enabled` boolean so
+already-deployed `<= 1.4.1-rc.14` brokers continue to read Gmail OTP consent.
 
 ### Operator session model (`provision-session.ts` is a facade)
 
@@ -729,21 +683,9 @@ extension state on launch and won't reload mid-session.
 
 ### Housekeeper — extracted to its own repo
 
-The registry verify pass (codex-driven promote/demote) was **moved out of this
-monorepo into its own closed-source operator repo:
-`Trusty-Squire/trusty-squire-housekeeper`** (the `@trusty-squire/housekeeper` /
-`ts-housekeeper` package). It depends on the published
-`@trusty-squire/skill-schema`, runs from a source checkout (never npm-published),
-and carries its own README + `docs/` + systemd units.
-
-Monorepo-side relationship: it talks to the registry's `/admin/verifier/queue`,
-`/skills/by-id/:id`, and `/admin/skills/:id/verifier-outcome` endpoints
-(`apps/registry`), which own the **mechanical rule** — one success promotes
-pending-review → active, the 3rd consecutive _rot_ failure demotes
-(`VERIFIER_PROMOTION_THRESHOLD = 1` / `VERIFIER_FAILURE_THRESHOLD = 3` in
-`apps/registry/src/skill-store.ts`). So changing the promote/demote behavior is a
-**registry** change here; changing how skills are verified is a change in the
-housekeeper repo.
+The registry verify pass was moved out of this monorepo into its own
+closed-source operator repo (`Trusty-Squire/trusty-squire-housekeeper`). The
+in-repo `apps/registry` service it used to talk to has been retired.
 
 ### Server env knobs (`trusty-squire-api`)
 

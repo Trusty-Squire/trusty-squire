@@ -293,7 +293,6 @@ describe("Milestone 6a: Option C rpcV1 primitives & @trusty-squire/mcp/client SD
 
   it("enforces destination custody, create-only + dropped-ack reconciliation, storableCredentials filter, and ambient-clipboard isolation", async () => {
     const broker = new OperatorBroker({
-      registryBaseUrl: "https://registry.trustysquire.test",
     });
     cleanups.push(() => broker.shutdown());
 
@@ -663,7 +662,7 @@ describe("Milestone 6a: Option C rpcV1 primitives & @trusty-squire/mcp/client SD
   });
 
   it("fills Gmail OTPs and opens verification links without returning either secret", async () => {
-    const broker = new OperatorBroker({ registryBaseUrl: "https://registry.trustysquire.test" });
+    const broker = new OperatorBroker({});
     cleanups.push(() => broker.shutdown());
     const topOrigin = "https://signup.service.example.com";
     const mock = makeMinimalMockDriver(topOrigin);
@@ -722,7 +721,6 @@ describe("Milestone 6a: Option C rpcV1 primitives & @trusty-squire/mcp/client SD
 
   it("supports split-box vault.otp targets[] atomically (zero Vouchflow) and typed unavailable/expired/ambiguous outcomes", async () => {
     const broker = new OperatorBroker({
-      registryBaseUrl: "https://registry.trustysquire.test",
     });
     cleanups.push(() => broker.shutdown());
 
@@ -1225,7 +1223,6 @@ describe("Milestone 6a: Option C rpcV1 primitives & @trusty-squire/mcp/client SD
   it("reports wire caller_sink storage only after confirmation, binds plain vault.capture strictly, rolls back partial split-box OTP, and limits/disarms preRevealFence cleanly", async () => {
     const broker = new OperatorBroker({
       enableThirdPartyVaults: true,
-      registryBaseUrl: "https://registry.trustysquire.test",
     });
     cleanups.push(() => broker.shutdown());
 
@@ -2009,7 +2006,6 @@ describe("Milestone 6a: Option C rpcV1 primitives & @trusty-squire/mcp/client SD
     const resJournal = new CeremonyJournal(journalPath);
     cleanups.push(async () => resJournal.close());
     const sharedBroker = new OperatorBroker({
-      registryBaseUrl: "https://registry.trustysquire.test",
       ceremonyJournal: resJournal,
     });
     cleanups.push(() => sharedBroker.shutdown());
@@ -3073,7 +3069,7 @@ describe("Milestone 6a: Option C rpcV1 primitives & @trusty-squire/mcp/client SD
   });
 
   it("returns page scope metadata on page.observe and hides the full URL and title when restricted", async () => {
-    const broker = new OperatorBroker({ registryBaseUrl: "https://registry.trustysquire.test" });
+    const broker = new OperatorBroker({});
     cleanups.push(() => broker.shutdown());
     const mock = makeMinimalMockDriver("https://service.example");
     Object.assign(mock.pageInfo, {
@@ -3155,7 +3151,7 @@ describe("Milestone 6a: Option C rpcV1 primitives & @trusty-squire/mcp/client SD
   });
 
   it("withholds the full URL and title when a reveal fence is armed while the observe metadata refresh is pending", async () => {
-    const broker = new OperatorBroker({ registryBaseUrl: "https://registry.trustysquire.test" });
+    const broker = new OperatorBroker({});
     cleanups.push(() => broker.shutdown());
     const mock = makeMinimalMockDriver("https://service.example");
     Object.assign(mock.pageInfo, {
@@ -3214,7 +3210,7 @@ describe("Milestone 6a: Option C rpcV1 primitives & @trusty-squire/mcp/client SD
   });
 
   it("captures labeled keys with authShape, keys the name lock and replay fingerprint on them, and validates both", async () => {
-    const broker = new OperatorBroker({ registryBaseUrl: "https://registry.trustysquire.test" });
+    const broker = new OperatorBroker({});
     cleanups.push(() => broker.shutdown());
     const mock = makeMinimalMockDriver("https://ipinfo.io");
     const page = mock.pageInfo.handle;
@@ -3359,7 +3355,7 @@ describe("Milestone 6a: Option C rpcV1 primitives & @trusty-squire/mcp/client SD
   });
 
   it("forwards label and authShape from the client SDK to the local caller sink", async () => {
-    const broker = new OperatorBroker({ registryBaseUrl: "https://registry.trustysquire.test" });
+    const broker = new OperatorBroker({});
     cleanups.push(() => broker.shutdown());
     const mock = makeMinimalMockDriver("https://ipinfo.io");
     const page = mock.pageInfo.handle;
@@ -3418,7 +3414,7 @@ describe("Milestone 6a: Option C rpcV1 primitives & @trusty-squire/mcp/client SD
   });
 
   it("maps target_occluded click failures to refusal code target_occluded instead of broker_execution_failed", async () => {
-    const broker = new OperatorBroker({ registryBaseUrl: "https://registry.trustysquire.test" });
+    const broker = new OperatorBroker({});
     cleanups.push(() => broker.shutdown());
     const mock = makeMinimalMockDriver("https://www.orcarouter.ai");
     mock.driver.click = async () => {
@@ -3443,7 +3439,7 @@ describe("Milestone 6a: Option C rpcV1 primitives & @trusty-squire/mcp/client SD
   });
 
   it("enrolls TOTP via SDK vaultEnrollTotp, scrubs raw secret on errors/receipts, and immediately fills via vaultOtp with zero Vouchflow", async () => {
-    const broker = new OperatorBroker({ registryBaseUrl: "https://registry.trustysquire.test" });
+    const broker = new OperatorBroker({});
     cleanups.push(() => broker.shutdown());
 
     const mock = makeMinimalMockDriver("https://github.com");
@@ -3731,7 +3727,6 @@ describe("Milestone 6a: Option C rpcV1 primitives & @trusty-squire/mcp/client SD
     // 3. Real ApiClient + real Squire VaultProvider + real VaultProviderRouter + real OperatorBroker
     const apiClient = new ApiClient({
       apiBaseUrl: ready.apiBaseUrl,
-      registryBaseUrl: "https://registry.trustysquire.test",
       agentSessionToken: ready.agentToken,
     });
     const ceremonyGate = new CeremonyGate();
@@ -3742,7 +3737,7 @@ describe("Milestone 6a: Option C rpcV1 primitives & @trusty-squire/mcp/client SD
       ceremonyGate,
     });
 
-    const broker = new OperatorBroker({ registryBaseUrl: "https://registry.trustysquire.test" });
+    const broker = new OperatorBroker({});
     cleanups.push(() => broker.shutdown());
 
     // Local verification page driver wired to the local HTTP verification server

@@ -49,7 +49,6 @@ export interface PendingPreferenceEdit {
 }
 
 export interface PendingLocalPreferences {
-  registry_enabled?: PendingPreferenceEdit;
   consent_operator_inbox_otp?: PendingPreferenceEdit;
 }
 
@@ -61,7 +60,6 @@ export interface SessionData {
   account_id?: string;
   // Install-time preferences. Inbox reads default on when this older optional
   // field is missing; explicit false remains the opt-out.
-  consent_skillify_telemetry?: boolean;
   consent_operator_inbox_otp?: boolean;
   // Server-side preference revision last observed or synced for this account.
   preferences_revision?: number;
@@ -107,18 +105,42 @@ export class AccountSessionMissingError extends Error {
   }
 }
 
-function withoutLegacyProxy(data: SessionData): SessionData {
-  const stored = data as SessionData & { proxy_url?: unknown };
-  if (!Object.prototype.hasOwnProperty.call(stored, "proxy_url")) return data;
+function withoutLegacyFields(data: SessionData): SessionData {
+  const stored = data as SessionData & {
+    proxy_url?: unknown;
+    consent_skillify_telemetry?: unknown;
+    pending_preferences?: PendingLocalPreferences & { registry_enabled?: unknown };
+  };
+  const hasProxy = Object.prototype.hasOwnProperty.call(stored, "proxy_url");
+  const hasTelemetry = Object.prototype.hasOwnProperty.call(stored, "consent_skillify_telemetry");
+  const pending = stored.pending_preferences;
+  const hasPendingRegistry =
+    pending !== undefined &&
+    pending !== null &&
+    typeof pending === "object" &&
+    Object.prototype.hasOwnProperty.call(pending, "registry_enabled");
+  if (!hasProxy && !hasTelemetry && !hasPendingRegistry) return data;
   const clean = { ...stored };
   delete clean.proxy_url;
+  delete clean.consent_skillify_telemetry;
+  if (hasPendingRegistry && pending !== undefined) {
+    const cleanPending = { ...pending };
+    delete cleanPending.registry_enabled;
+    if (cleanPending.consent_operator_inbox_otp !== undefined) {
+      clean.pending_preferences = {
+        consent_operator_inbox_otp: cleanPending.consent_operator_inbox_otp,
+      };
+    } else {
+      delete clean.pending_preferences;
+    }
+  }
   return clean;
 }
 
 /** A stored entry, or null when the file is absent or not an object. */
 function parseEntry(raw: unknown): SessionData | null {
   if (raw === null || typeof raw !== "object") return null;
-  return withoutLegacyProxy(raw as SessionData);
+  return withoutLegacyFields(raw as SessionData);
 }
 
 /** Account ids are ULIDs; refuse anything that could escape the directory. */
@@ -265,7 +287,7 @@ export class SessionStore {
     if (!isSafeAccountKey(key)) {
       throw new Error(`Invalid session account ID: ${key}`);
     }
-    const entry = withoutLegacyProxy(data);
+    const entry = withoutLegacyFields(data);
     await this.writeAtomic(this.accountFile(key), entry);
     // A claim that finally names an account supersedes the transient pre-claim
     // entry rather than leaving it behind forever.

@@ -596,7 +596,6 @@ describe("Milestone 0 trust-contract harness", () => {
     const walPath = join(dir, "composed.wal.sqlite");
 
     const operator = new OperatorBroker({
-      registryBaseUrl: "https://registry.invalid",
       ceremonyJournalPath: walPath,
       replVaultProviderFactory: () => createSyntheticVault(),
     });
@@ -743,7 +742,6 @@ describe("Milestone 0 trust-contract harness", () => {
     // Verify default ApiClient-backed vault provider works over Unix socket RPC (`vault.list` + `vault.cards`).
     const defaultSockPath = join(dir, "default-broker.sock");
     const defaultOp = new OperatorBroker({
-      registryBaseUrl: "https://registry.invalid",
       ceremonyJournalPath: join(dir, "default.wal.sqlite"),
       apiFactory: () =>
         ({
@@ -808,7 +806,6 @@ describe("Milestone 0 trust-contract harness", () => {
     const walPath = join(dir, "broker-ceremony.wal.sqlite");
 
     const operator = new OperatorBroker({
-      registryBaseUrl: "https://registry.invalid",
       ceremonyJournalPath: walPath,
     });
     const listener = await listenBroker(sockPath, operator);
@@ -2542,7 +2539,6 @@ describe("Milestone 0 trust-contract harness", () => {
     harness.journal.close();
 
     const restartedOperator = new OperatorBroker({
-      registryBaseUrl: "https://registry.invalid",
       ceremonyJournalPath: dbPath,
     });
     openCleanups.push(async () => {

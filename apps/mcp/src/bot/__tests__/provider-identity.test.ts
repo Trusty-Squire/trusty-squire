@@ -468,7 +468,6 @@ describe("provider identity discovery and latest-signed-in defaults", () => {
     const openedDirs: Array<string | undefined> = [];
     const seenGmailOptions: GmailVerificationOptions[] = [];
     const broker = new OperatorBroker({
-      registryBaseUrl: "https://registry.test",
       defaultProfileDir: startupProfile,
       profilesRootDir: profilesRoot,
       squirewrightDriverFactory: async (ctx) => {
@@ -1024,7 +1023,6 @@ describe("provider identity discovery and latest-signed-in defaults", () => {
     // Note: omit `defaultProfileDir` and `profilesRootDir` so OperatorBroker reads
     // `TRUSTY_SQUIRE_PROFILE_DIR` + `TRUSTY_SQUIRE_PROFILES_DIR` just like normal broker startup!
     const broker = new OperatorBroker({
-      registryBaseUrl: "https://registry.test",
       squirewrightDriverFactory: async (ctx) => {
         openedProfileDirs.push(ctx.profileDir);
         return createStubDriver(ctx.profileDir);

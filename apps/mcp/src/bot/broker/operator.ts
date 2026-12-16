@@ -539,7 +539,6 @@ export class OperatorBroker implements BrokerTransportPort {
 
   constructor(
     private readonly config: {
-      registryBaseUrl: string;
       apiFactory?: (config: ApiClientConfig) => ApiClient;
       ceremonyJournalPath?: string;
       ceremonyJournal?: CeremonyJournal;
@@ -618,7 +617,7 @@ export class OperatorBroker implements BrokerTransportPort {
       callerCaptureSinks?: Record<string, CallerCaptureSink>;
       /** Optional bound (ms) for remote takeover revoke requests during teardown. */
       takeoverRevokeTimeoutMs?: number;
-    },
+    } = {},
   ) {
     this.enableThirdPartyVaults = config.enableThirdPartyVaults ?? thirdPartyVaultsEnabled();
     this.assertVaultEnabled(config.defaultVaultProvider ?? "squire");
@@ -971,7 +970,6 @@ export class OperatorBroker implements BrokerTransportPort {
       const build = this.config.apiFactory ?? ((config: ApiClientConfig) => new ApiClient(config));
       api = build({
         apiBaseUrl: account.apiBaseUrl,
-        registryBaseUrl: this.config.registryBaseUrl,
         agentSessionToken: account.agentSessionToken,
         accountId: account.accountId,
         agentIdentity: principal.agentId,

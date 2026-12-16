@@ -445,7 +445,6 @@ describe("Milestone 1: capability negotiation, repl MCP tool, CLI, and WAL downg
     synthShop.setSubmitBlocker(submitHold);
 
     const broker1 = new OperatorBroker({
-      registryBaseUrl: "https://registry.invalid",
       ceremonyJournalPath: walPath,
       replVaultProviderFactory: () => makeSyntheticVault(),
     });
@@ -532,7 +531,6 @@ describe("Milestone 1: capability negotiation, repl MCP tool, CLI, and WAL downg
     await broker1.shutdown();
 
     const broker2 = new OperatorBroker({
-      registryBaseUrl: "https://registry.invalid",
       ceremonyJournalPath: walPath,
       replVaultProviderFactory: () => makeSyntheticVault(),
     });
@@ -875,7 +873,6 @@ describe("Milestone 1: capability negotiation, repl MCP tool, CLI, and WAL downg
     const sockPath = join(dir, "broker.sock");
 
     const broker = new OperatorBroker({
-      registryBaseUrl: "https://registry.invalid",
       replVaultProviderFactory: () => ({
         // No `capture` defined -> must refuse with `vault_capture_not_configured` (never fake stored: true).
         list: async () => [],
@@ -1221,7 +1218,6 @@ describe("Milestone 1: capability negotiation, repl MCP tool, CLI, and WAL downg
     const sockPath = join(dir, "broker.sock");
 
     const broker = new OperatorBroker({
-      registryBaseUrl: "https://registry.invalid",
       replVaultProviderFactory: () => makeSyntheticVault(),
     });
     const listener = await listenBroker(sockPath, broker);
@@ -1306,7 +1302,6 @@ describe("Milestone 1: capability negotiation, repl MCP tool, CLI, and WAL downg
     const mockApi = makeProxyBackedMockApi();
 
     const broker = new OperatorBroker({
-      registryBaseUrl: "https://registry.invalid",
       apiFactory: () => mockApi,
       vaultFetchPolicy: new LocalVaultFetchPolicy({
         defaultPolicy: {
@@ -1557,7 +1552,6 @@ describe("Milestone 1: capability negotiation, repl MCP tool, CLI, and WAL downg
     // serialize atomically and allow at most ONE submit dispatch.
     let submitCount = 0;
     const broker = new OperatorBroker({
-      registryBaseUrl: "https://registry.invalid",
       ceremonyJournalPath: dbPath,
       replVaultProviderFactory: () => ({
         list: async () => [],
@@ -2107,7 +2101,7 @@ describe("Milestone 1: capability negotiation, repl MCP tool, CLI, and WAL downg
     }
 
     // Default shipped OperatorBroker (NO replVaultProviderFactory override!).
-    const broker = new OperatorBroker({ registryBaseUrl: "https://registry.invalid" });
+    const broker = new OperatorBroker({});
     const listener = await listenBroker(sockPath, broker);
     cleanups.push(async () => {
       await listener.close();

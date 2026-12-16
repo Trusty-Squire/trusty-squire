@@ -525,7 +525,6 @@ async function runSeam(cfg: {
 
   const api = new ApiClient({
     apiBaseUrl: "https://api.test",
-    registryBaseUrl: "https://registry.test",
     agentSessionToken: "synthetic-session-token",
     fetch: fetchMock,
   });

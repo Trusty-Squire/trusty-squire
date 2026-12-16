@@ -11,8 +11,6 @@ name: CI
 #
 # Skipped (TODO: fix and re-enable):
 #   - typecheck @trusty-squire/api          (prisma model name drift)
-#   - typecheck @trusty-squire/registry (prisma + fastify plugin opts)
-#   - test     @trusty-squire/registry  (4 failing — same prisma drift)
 #   - lint                                  (31 errors, mostly apps/web
 #                                           floating promises + unused vars)
 
@@ -38,7 +36,6 @@ jobs:
       api: ${{ steps.scope.outputs.api }}
       build_any: ${{ steps.scope.outputs.build_any }}
       mcp: ${{ steps.scope.outputs.mcp }}
-      registry: ${{ steps.scope.outputs.registry }}
       schema: ${{ steps.scope.outputs.schema }}
       sdk: ${{ steps.scope.outputs.sdk }}
       shell_tests: ${{ steps.scope.outputs.shell_tests }}
@@ -67,7 +64,6 @@ jobs:
 
           api=false
           mcp=false
-          registry=false
           schema=false
           sdk=false
           shell_tests=false
@@ -78,7 +74,6 @@ jobs:
           mark_all() {
             api=true
             mcp=true
-            registry=true
             schema=true
             sdk=true
             shell_tests=true
@@ -98,9 +93,6 @@ jobs:
                 ;;
               corpus/shopping/*)
                 mcp=true
-                ;;
-              apps/registry/*)
-                registry=true
                 ;;
               apps/web/*)
                 mcp=true
@@ -142,7 +134,6 @@ jobs:
           if [[ "$schema" == "true" ]]; then
             api=true
             mcp=true
-            registry=true
           fi
           if [[ "$vault" == "true" ]]; then
             api=true
@@ -166,7 +157,7 @@ jobs:
           fi
 
           test_any=false
-          if [[ "$api" == "true" || "$mcp" == "true" || "$registry" == "true" \
+          if [[ "$api" == "true" || "$mcp" == "true" \
             || "$schema" == "true" || "$shell_tests" == "true" || "$shield" == "true" \
             || "$vault" == "true" || "$web" == "true" || "$sdk" == "true" ]]; then
             test_any=true
@@ -176,7 +167,6 @@ jobs:
             echo "api=$api"
             echo "build_any=$build_any"
             echo "mcp=$mcp"
-            echo "registry=$registry"
             echo "schema=$schema"
             echo "sdk=$sdk"
             echo "shell_tests=$shell_tests"
@@ -211,8 +201,8 @@ jobs:
       - name: Build workspace dep dists
         run: pnpm -r --filter "./packages/**" --if-present build
       # Per-package typecheck on the green set. Workspace-wide pnpm -r
-      # typecheck includes apps/api + apps/registry which have
-      # pre-existing type errors tracked separately.
+      # typecheck includes apps/api which has pre-existing type errors tracked
+      # separately.
       - name: Typecheck (green packages)
         env:
           RUN_MCP: ${{ needs.secret-scan.outputs.mcp }}
@@ -359,12 +349,6 @@ jobs:
           node-version: 20.11.0
           cache: pnpm
       - run: pnpm install --frozen-lockfile
-      # Registry's Prisma client must be generated before its tests. NOT vault
-      # (apps/api owns an isolated client; vault's src/tests don't import one)
-      # and NOT api (its tests use the in-memory store fallback).
-      - name: Prisma generate (registry)
-        if: needs.secret-scan.outputs.registry == 'true'
-        run: pnpm --filter '@trusty-squire/registry' prisma:generate
       - name: Build workspace dep dists
         run: pnpm -r --filter "./packages/**" --if-present build
       # Per-package test over every package whose suite passes locally. MCP's
@@ -380,13 +364,10 @@ jobs:
       # Only genuinely slow non-behavioral files (corpus evals, packaging
       # smoke, replay harness) defer to the post-merge/nightly workflow in
       # mcp-slow-tests.yml.
-      # (registry + vault were historically excluded; the registry "prisma
-      # drift" failures are resolved — both are green and now run here.)
       - name: Test (green packages)
         env:
           RUN_API: ${{ needs.secret-scan.outputs.api }}
           RUN_MCP: ${{ needs.secret-scan.outputs.mcp }}
-          RUN_REGISTRY: ${{ needs.secret-scan.outputs.registry }}
           RUN_SCHEMA: ${{ needs.secret-scan.outputs.schema }}
           RUN_SDK: ${{ needs.secret-scan.outputs.sdk }}
           RUN_SHIELD: ${{ needs.secret-scan.outputs.shield }}
@@ -403,9 +384,6 @@ jobs:
           fi
           if [[ "$RUN_SCHEMA" == "true" ]]; then
             PKGS+=("@trusty-squire/skill-schema")
-          fi
-          if [[ "$RUN_REGISTRY" == "true" ]]; then
-            PKGS+=("@trusty-squire/registry")
           fi
           if [[ "$RUN_VAULT" == "true" ]]; then
             PKGS+=("@trusty-squire/vault")

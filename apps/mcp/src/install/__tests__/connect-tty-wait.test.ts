@@ -409,7 +409,6 @@ describe("connect CLI trimmed output + TTY wait gating", () => {
         apiBase: "https://api.example.test",
         skipBrowser: false,
         forceRelogin: false,
-        noRegistry: false,
         noInteractive: false,
         ...flags,
       });
@@ -453,7 +452,6 @@ describe("connect CLI trimmed output + TTY wait gating", () => {
         skipBrowser: false,
         forceRelogin: true,
         forceReloginProvider: "google",
-        noRegistry: false,
         noInteractive: true,
       });
     } finally {
@@ -500,7 +498,6 @@ describe("connect CLI trimmed output + TTY wait gating", () => {
         apiBase: "https://api.example.test",
         skipBrowser: false,
         forceRelogin: false,
-        noRegistry: false,
         noInteractive: false,
       });
     } finally {
@@ -552,7 +549,6 @@ describe("connect CLI trimmed output + TTY wait gating", () => {
         apiBase: "https://api.example.test",
         skipBrowser: false,
         forceRelogin: false,
-        noRegistry: false,
         noInteractive: false,
       });
     } finally {
@@ -609,7 +605,6 @@ describe("connect CLI trimmed output + TTY wait gating", () => {
           apiBase: "https://api.example.test",
           skipBrowser: false,
           forceRelogin: false,
-          noRegistry: false,
           noInteractive: false,
         }),
       ).rejects.toThrow("exit:1");
@@ -651,7 +646,6 @@ describe("connect CLI trimmed output + TTY wait gating", () => {
           apiBase: "https://api.example.test",
           skipBrowser: false,
           forceRelogin: false,
-          noRegistry: false,
           noInteractive: false,
         }),
       ).rejects.toThrow("exit:1");

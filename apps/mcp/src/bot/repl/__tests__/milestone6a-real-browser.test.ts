@@ -108,7 +108,6 @@ describe.runIf(CHROME_BINARY !== null)(
       cleanups.push(() => server.close());
 
       const broker = new OperatorBroker({
-        registryBaseUrl: "https://registry.trustysquire.test",
         squirewrightHeadless: true,
       });
       cleanups.push(() => broker.shutdown());
@@ -248,7 +247,6 @@ describe.runIf(CHROME_BINARY !== null)(
 
       let gatewayPort = 0;
       const broker = new OperatorBroker({
-        registryBaseUrl: "https://registry.trustysquire.test",
         squirewrightHeadless: true,
         squirewrightCaptchaOptions: {
           classifyFrameUrl: (url) => ({
@@ -537,7 +535,6 @@ describe.runIf(CHROME_BINARY !== null)(
 
       let otpVouchflowCalls = 0;
       const broker = new OperatorBroker({
-        registryBaseUrl: "https://registry.trustysquire.test",
         squirewrightHeadless: true,
         // Notice: driverBackend intentionally omitted to prove Squirewright is the DEFAULT!
         replVaultProviderFactory: () => ({
@@ -985,7 +982,6 @@ describe.runIf(CHROME_BINARY !== null)(
       cleanups.push(() => server.close());
 
       const broker = new OperatorBroker({
-        registryBaseUrl: "https://registry.trustysquire.test",
         squirewrightHeadless: true,
       });
       cleanups.push(() => broker.shutdown());
@@ -1280,7 +1276,6 @@ describe.runIf(CHROME_BINARY !== null)(
       cleanups.push(() => server.close());
 
       const broker = new OperatorBroker({
-        registryBaseUrl: "https://registry.trustysquire.test",
         squirewrightHeadless: true,
         replVaultProviderFactory: () => ({
           list: async () => [],
@@ -1504,7 +1499,6 @@ describe.runIf(CHROME_BINARY !== null)(
       cleanups.push(() => mockApiServer.close());
 
       const defaultBroker = new OperatorBroker({
-        registryBaseUrl: "https://registry.trustysquire.test",
         squirewrightHeadless: true,
       });
       cleanups.push(() => defaultBroker.shutdown());
@@ -1709,7 +1703,6 @@ describe.runIf(CHROME_BINARY !== null)(
       });
       cleanups.push(() => server.close());
       const broker = new OperatorBroker({
-        registryBaseUrl: "https://registry.trustysquire.test",
         squirewrightHeadless: true,
       });
       cleanups.push(() => broker.shutdown());

@@ -429,7 +429,7 @@ it("sends each approved or denied decision once on the originating stdio relay o
     boundAccountId: () => "acct",
   });
   const listener = await listenSharedMcp(
-    new OperatorBroker({ registryBaseUrl: "http://unused.test" }),
+    new OperatorBroker({}),
     join(root, ".trusty-squire", "mcp.sock"),
     guard,
   );
@@ -696,7 +696,6 @@ it("delivers notifications/approval_decided to the originating MCP connection fo
   });
 
   const operator = new OperatorBroker({
-    registryBaseUrl: "http://unused.test",
     ceremonyJournalPath: join(root, "journal.sqlite"),
     squirewrightDriverFactory: createMockDriver,
   });

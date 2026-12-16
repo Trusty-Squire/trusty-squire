@@ -35,19 +35,16 @@ describe("applyInstallPreferences (fresh interactive consent must win)", () => {
     api_base_url: "https://x",
     saved_at: "t",
     consent_operator_inbox_otp: true, // the user just answered YES in the CLI
-    consent_skillify_telemetry: true,
   };
-  const stalePrefs = { registry_enabled: false, consent_operator_inbox_otp: false };
+  const stalePrefs = { consent_operator_inbox_otp: false };
 
   it("interactive (applyServerPrefs=false): keeps the local consent, ignores stale server prefs", () => {
     const out = applyInstallPreferences(base, stalePrefs, false);
     expect(out.consent_operator_inbox_otp).toBe(true);
-    expect(out.consent_skillify_telemetry).toBe(true);
   });
   it("non-interactive (applyServerPrefs=true): inherits the server prefs", () => {
     const out = applyInstallPreferences(base, stalePrefs, true);
     expect(out.consent_operator_inbox_otp).toBe(false);
-    expect(out.consent_skillify_telemetry).toBe(false);
   });
   it("undefined server prefs → baseSession unchanged either way", () => {
     expect(applyInstallPreferences(base, undefined, true).consent_operator_inbox_otp).toBe(true);
@@ -84,14 +81,12 @@ describe("parseArgs --skip-browser", () => {
 });
 
 describe("parseArgs registry", () => {
-  it("defaults registry participation on", () => {
-    expect(parseArgs(["connect"]).noRegistry).toBe(false);
-  });
-
-  it("rejects removed registry flags and points to settings", async () => {
-    expect(await expectDeprecatedExit(["connect", "--no-registry"])).toContain("settings");
-    await expectDeprecatedExit(["connect", "--registry"]);
-    await expectDeprecatedExit(["connect", "--registry-url=https://staging.registry.test"]);
+  it("rejects removed registry flags and notes registry retirement", async () => {
+    expect(await expectDeprecatedExit(["connect", "--no-registry"])).toContain("retired");
+    expect(await expectDeprecatedExit(["connect", "--registry"])).toContain("retired");
+    expect(
+      await expectDeprecatedExit(["connect", "--registry-url=https://staging.registry.test"]),
+    ).toContain("retired");
   });
 });
 

@@ -30,7 +30,6 @@ describe("live Google challenge detection -> notifyHeightenedAuth", () => {
     vi.stubGlobal("fetch", fetchMock);
     const apiClient = new ApiClient({
       apiBaseUrl: "https://api.test",
-      registryBaseUrl: "https://registry.test",
       agentSessionToken: "mcp_session_test_tok",
     });
     try {

@@ -1,4 +1,3 @@
-import { registryBaseUrl } from "../../api-client.js";
 import { resolveBrokerSocket } from "./discovery.js";
 import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
@@ -463,7 +462,6 @@ export async function runBrokerDaemon(): Promise<void> {
       process.env.TRUSTY_SQUIRE_VAULT_FETCH_POLICY_PATH?.trim() ||
       brokerVaultFetchPolicyPath(profilePathIdentity(CHROME_PROFILE_DIR));
     const operator = new OperatorBroker({
-      registryBaseUrl: registryBaseUrl(),
       defaultProfileDir: CHROME_PROFILE_DIR,
       ceremonyJournalPath,
       vaultFetchPolicyPath,

@@ -21,7 +21,6 @@ import { deleteCredentialTool, editCredentialTool } from "./credential-mutations
 import { editPaymentCardTool } from "./card-mutations.js";
 import { fetchCredentialTool } from "./fetch-credential.js";
 import { replTool } from "./repl.js";
-import { playbooksTool } from "./playbooks.js";
 
 export interface Tool<TArgs extends Record<string, unknown> = Record<string, unknown>> {
   name: string;
@@ -62,7 +61,7 @@ export function assertApi(api: ApiClient | null): asserts api is ApiClient {
   }
 }
 
-// Build the agent-facing tool registry: lean v2.0 surface (`repl` + playbooks +
+// Build the agent-facing tool registry: lean v2.0 surface (`repl` +
 // vault/credential tools).
 export function buildToolRegistry(_env: NodeJS.ProcessEnv = process.env): Tool[] {
   return [
@@ -86,7 +85,6 @@ export function buildToolRegistry(_env: NodeJS.ProcessEnv = process.env): Tool[]
     // Saved-card edit: same passkey ceremony, browser-side decrypt/re-encrypt.
     editPaymentCardTool,
     // Unprivileged browser & vault REPL over Squirewright + versioned broker RPC.
-    playbooksTool,
     replTool,
   ] as Tool[];
 }

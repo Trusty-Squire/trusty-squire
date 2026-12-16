@@ -1196,7 +1196,7 @@ setInterval(() => {}, 1000);
       ).toThrow(/Ephemeral idle TTL/);
     }
 
-    const broker = new OperatorBroker({ registryBaseUrl: "https://registry.m2.test" });
+    const broker = new OperatorBroker({});
     const principal = { agentId: "agent_ttl", clientId: "client_ttl" };
     try {
       for (const badTtl of [0, -10, 2_147_483_648, Number.MAX_SAFE_INTEGER]) {
@@ -2391,7 +2391,7 @@ setInterval(() => {}, 1000);
 
   it("cleans up sessionless vault bridges without leaking CeremonyGate silencers", async () => {
     // Repeated one-shot sessionless vault RPCs must NOT leak producer silencers on CeremonyGate.
-    const broker = new OperatorBroker({ registryBaseUrl: "https://registry.m2.test" });
+    const broker = new OperatorBroker({});
     const principal = { agentId: "agent_sl", clientId: "client_sl" };
     const silencersSet = (
       broker.authority.ceremonyGate as unknown as { silencers: Set<unknown> }

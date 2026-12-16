@@ -1489,7 +1489,6 @@ describe.runIf(CHROME_BINARY !== null)(
 
       const launchedDrivers: SquirewrightDriver[] = [];
       const broker = new OperatorBroker({
-        registryBaseUrl: "https://registry.invalid",
         driverBackend: "squirewright",
         shareTunnelFactory: async (port) => ({
           url: `http://127.0.0.1:${port}`,
@@ -2129,7 +2128,6 @@ describe.runIf(CHROME_BINARY !== null)(
 
       const defaultProfileDir = join(dir, "default-profile");
       const proxyBroker = new OperatorBroker({
-        registryBaseUrl: "https://registry.invalid",
         driverBackend: "squirewright",
         squirewrightHeadless: true,
         profilesRootDir: profilesRoot,
@@ -2552,7 +2550,6 @@ describe.runIf(CHROME_BINARY !== null)(
 
       const remoteSock = join(dir, "remote-broker.sock");
       const remoteBroker = new OperatorBroker({
-        registryBaseUrl: "https://registry.invalid",
         driverBackend: "squirewright",
         cdpEndpoint: wsUrl,
       });
@@ -2661,7 +2658,6 @@ describe.runIf(CHROME_BINARY !== null)(
 
       const sock = join(root, "daemon-broker.sock");
       const broker = new OperatorBroker({
-        registryBaseUrl: "https://registry.invalid",
         driverBackend: "squirewright",
         defaultProfileDir,
         squirewrightHeadless: true,

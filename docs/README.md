@@ -13,7 +13,6 @@ launch reader.
   `fetch_credential` boundaries.
 - [operator-acceptance-runbook.md](operator-acceptance-runbook.md) defines the
   deterministic and live evidence required to qualify an operator build.
-- [DEPLOY-registry.md](DEPLOY-registry.md) covers deploying the skill registry.
 - [PROMPT-opencode-support.md](PROMPT-opencode-support.md) records the implementation brief for
   first-class OpenCode MCP support.
 - [DESIGN-replay-eval-harness.md](DESIGN-replay-eval-harness.md) owns the replay-engine evaluation

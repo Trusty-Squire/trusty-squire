@@ -423,7 +423,6 @@ function startBroker(slots: ReadonlyArray<FixtureAccount | null>) {
   };
 
   const broker = new OperatorBroker({
-    registryBaseUrl: "https://registry.test",
     squirewrightDriverFactory: async () => createStubDriver(),
   });
   const principal = { agentId: "test-agent", clientId: "client-1" };
