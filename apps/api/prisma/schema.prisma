@@ -332,6 +332,7 @@ model VaultAuditEvent {
   @@index([account_id, emitted_at])
   @@index([type, emitted_at])
   @@index([account_id, type, emitted_at])
+  @@index([emitted_at])
 }
 
 // One atomic daily counter per successful proxy attribution. Failed calls and

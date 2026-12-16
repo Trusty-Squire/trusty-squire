@@ -15,7 +15,6 @@ const SNAPSHOT: MetricsSnapshot = {
   egress_grants_total: 9,
   egress_grants_active: 5,
   captcha_events_total: 8,
-  vault_audit_events_total: 256,
   vault_audit_events_last_hour: 17,
   db_up: 1,
 };
@@ -46,9 +45,6 @@ describe("renderPrometheus", () => {
         "# HELP squire_captcha_events_total Total captcha encounters recorded.",
         "# TYPE squire_captcha_events_total gauge",
         "squire_captcha_events_total 8",
-        "# HELP squire_vault_audit_events_total Total vault audit-trail events recorded.",
-        "# TYPE squire_vault_audit_events_total gauge",
-        "squire_vault_audit_events_total 256",
         "# HELP squire_vault_audit_events_last_hour Vault audit-trail events recorded in the trailing hour.",
         "# TYPE squire_vault_audit_events_last_hour gauge",
         "squire_vault_audit_events_last_hour 17",
@@ -77,12 +73,11 @@ describe("renderPrometheus", () => {
 // record their `where` args so we can assert the residential + active filters.
 function stubPrisma(): {
   prisma: ApiPrismaClient;
-  calls: { residentialWhere: unknown; activeWhere: unknown; auditRecentWhere: unknown };
+  calls: { residentialWhere: unknown; activeWhere: unknown };
 } {
-  const calls: { residentialWhere: unknown; activeWhere: unknown; auditRecentWhere: unknown } = {
+  const calls: { residentialWhere: unknown; activeWhere: unknown } = {
     residentialWhere: "UNSET",
     activeWhere: "UNSET",
-    auditRecentWhere: "UNSET",
   };
   const machineTokenCount = vi.fn((args?: { where?: Record<string, unknown> }): Promise<number> => {
     // First (no where) = grand total; the asn_class one is the residential filter.
@@ -99,13 +94,6 @@ function stubPrisma(): {
     }
     return Promise.resolve(9);
   });
-  const vaultAuditCount = vi.fn((args?: { where?: Record<string, unknown> }): Promise<number> => {
-    if (args?.where !== undefined) {
-      calls.auditRecentWhere = args.where;
-      return Promise.resolve(17);
-    }
-    return Promise.resolve(256);
-  });
   // Only the methods collectMetrics touches need to be real; the rest of the
   // ApiPrismaClient surface is unused here. The cast is the standard
   // narrow-stub pattern (commented) — building the full client is infeasible.
@@ -115,13 +103,13 @@ function stubPrisma(): {
     credential: { count: vi.fn(() => Promise.resolve(31)) },
     egressGrant: { count: egressCount },
     captchaEvent: { count: vi.fn(() => Promise.resolve(8)) },
-    vaultAuditEvent: { count: vaultAuditCount },
+    vaultAuditEvent: { count: vi.fn(() => Promise.resolve(17)) },
   } as unknown as ApiPrismaClient;
   return { prisma, calls };
 }
 
 describe("collectMetrics", () => {
-  it("maps every count, applies residential + active filters, db_up=1", async () => {
+  it("maps filtered counts and queries only the trailing hour of audit events", async () => {
     const { prisma, calls } = stubPrisma();
     const now = new Date("2026-07-29T15:00:00.000Z");
     const snap = await collectMetrics(
@@ -135,8 +123,9 @@ describe("collectMetrics", () => {
       revoked_at: null,
       OR: [{ expires_at: null }, { expires_at: { gt: now } }],
     });
-    expect(calls.auditRecentWhere).toEqual({
-      emitted_at: { gte: new Date("2026-07-29T14:00:00.000Z") },
+    expect(prisma.vaultAuditEvent.count).toHaveBeenCalledTimes(1);
+    expect(prisma.vaultAuditEvent.count).toHaveBeenCalledWith({
+      where: { emitted_at: { gte: new Date("2026-07-29T14:00:00.000Z") } },
     });
   });
 
@@ -153,6 +142,39 @@ describe("collectMetrics", () => {
 });
 
 describe("makeCachedCollector", () => {
+  it("shares one slow collection across concurrent scrapes even after the TTL elapses", async () => {
+    let clock = 1000;
+    let finishCollection!: (snapshot: MetricsSnapshot) => void;
+    const pending = new Promise<MetricsSnapshot>((resolve) => {
+      finishCollection = resolve;
+    });
+    const collect = vi.fn(() => pending);
+    const cached = makeCachedCollector(collect, 15000, () => clock);
+
+    const first = cached();
+    const second = cached();
+    clock += 50000;
+    const third = cached();
+
+    finishCollection(SNAPSHOT);
+    await expect(Promise.all([first, second, third])).resolves.toEqual([
+      SNAPSHOT,
+      SNAPSHOT,
+      SNAPSHOT,
+    ]);
+    expect(collect).toHaveBeenCalledTimes(1);
+  });
+
+  it("can collect again on a later scrape after a failure", async () => {
+    const collect = vi.fn(() => Promise.resolve(SNAPSHOT));
+    collect.mockRejectedValueOnce(new Error("db wedged"));
+    const cached = makeCachedCollector(collect, 15000, () => 1000);
+
+    await expect(cached()).rejects.toThrow("db wedged");
+    await expect(cached()).resolves.toEqual(SNAPSHOT);
+    expect(collect).toHaveBeenCalledTimes(2);
+  });
+
   it("serves the cached snapshot within ttl, recomputes after it advances", async () => {
     let clock = 1000;
     const collect = vi.fn(() => Promise.resolve({ ...SNAPSHOT }));
