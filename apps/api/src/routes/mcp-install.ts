@@ -48,7 +48,7 @@ export const HANDOFF_CAPABILITY_HEADER = "x-handoff-capability";
 export const CURRENT_TOS_VERSION = "2026-12";
 
 const MAX_APP_NAME_LENGTH = 40;
-const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;
+const CONTROL_CHAR_RE = /\p{Cc}/u;
 const MAX_APP_DOMAIN_LENGTH = 253;
 const APP_DOMAIN_RE =
   /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/;
@@ -232,8 +232,18 @@ function verifyHandoffCapability(presented: string, expectedHash: string): boole
 
 const initiateBody = z
   .object({
-    target: z.string().min(1).max(60).optional(),
-    agent_identity: z.string().min(1).max(60).optional(),
+    target: z
+      .string()
+      .min(1)
+      .max(60)
+      .refine((v) => !CONTROL_CHAR_RE.test(v), "target must not contain control characters")
+      .optional(),
+    agent_identity: z
+      .string()
+      .min(1)
+      .max(60)
+      .refine((v) => !CONTROL_CHAR_RE.test(v), "agent_identity must not contain control characters")
+      .optional(),
     // The machine token issued seconds earlier via /v1/install — the
     // claim step binds it to the account so quota and rate-limits
     // accrue against that account.

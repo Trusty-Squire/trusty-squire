@@ -19,9 +19,11 @@ import { SquireMark } from "../../components/SquireMark";
 import styles from "../../daylight.module.css";
 import {
   CoBrandCompactLockup,
-  readInstallBrand,
+  armInstallDoneBrand,
+  clearInstallFlowBrands,
+  readInstallChannelsBrandPayload,
   resolveInstallBrand,
-  writeInstallBrand,
+  writeInstallChannelsBrand,
   type InstallBrandPayload,
   type ResolvedInstallBrand,
 } from "../branding";
@@ -111,6 +113,7 @@ export default function InstallChannelsPage() {
 
   const [page, setPage] = useState<PageState>("loading");
   const [email, setEmail] = useState<string | null>(null);
+  const [brandPayload, setBrandPayload] = useState<InstallBrandPayload | null>(null);
   const [brand, setBrand] = useState<ResolvedInstallBrand | null>(null);
   const [errorMsg, setErrorMsg] = useState("");
 
@@ -156,7 +159,11 @@ export default function InstallChannelsPage() {
       return;
     }
     setEmail(whoami.email ?? null);
-    setBrand((prev) => prev ?? readInstallBrand());
+    const storedPayload = readInstallChannelsBrandPayload();
+    if (storedPayload !== null) {
+      setBrandPayload((prev) => prev ?? storedPayload);
+      setBrand((prev) => prev ?? resolveInstallBrand(storedPayload));
+    }
     setTgConnected(tg.connected);
     setDeviceEnrolled(devices.length > 0);
     setPage("ready");
@@ -278,12 +285,18 @@ export default function InstallChannelsPage() {
           if (outcome.kind === "ready") {
             entry.settled = true;
             if (outcome.brandingPayload !== null) {
-              writeInstallBrand(outcome.brandingPayload);
+              writeInstallChannelsBrand(outcome.brandingPayload);
+              setBrandPayload(outcome.brandingPayload);
               setBrand(resolveInstallBrand(outcome.brandingPayload));
             } else {
-              setBrand((prev) => prev ?? readInstallBrand());
+              const storedPayload = readInstallChannelsBrandPayload();
+              if (storedPayload !== null) {
+                setBrandPayload((prev) => prev ?? storedPayload);
+                setBrand((prev) => prev ?? resolveInstallBrand(storedPayload));
+              }
             }
             if (outcome.deviceEnrolled) {
+              clearInstallFlowBrands();
               // Returning accounts with an enrolled approval device go straight
               // to /vault without flashing /install/channels.
               router.replace("/vault");
@@ -299,7 +312,7 @@ export default function InstallChannelsPage() {
             if (outcome.brandingPayload !== null) {
               const resolved = resolveInstallBrand(outcome.brandingPayload);
               if (resolved !== null) {
-                writeInstallBrand(outcome.brandingPayload);
+                setBrandPayload(outcome.brandingPayload);
                 setBrand(resolved);
               }
             }
@@ -760,10 +773,18 @@ export default function InstallChannelsPage() {
           You can update devices or Telegram anytime in <strong>Vault &rarr; Settings</strong>.
         </span>
         <div className={styles.channelsFooterActions}>
-          <Link className={styles.btn} href="/install/done">
+          <Link
+            className={styles.btn}
+            href="/install/done"
+            onClick={() => armInstallDoneBrand(brandPayload)}
+          >
             Skip for now
           </Link>
-          <Link className={`${styles.btn} ${styles.btnInk}`} href="/vault">
+          <Link
+            className={`${styles.btn} ${styles.btnInk}`}
+            href="/vault"
+            onClick={() => clearInstallFlowBrands()}
+          >
             Finish setup &rarr;
           </Link>
         </div>

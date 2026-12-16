@@ -18,8 +18,10 @@ import { SquireMark } from "../components/SquireMark";
 import styles from "../daylight.module.css";
 import {
   CoBrandHeroLockup,
+  clearInstallFlowBrands,
   resolveInstallBrand,
-  writeInstallBrand,
+  writeInstallChannelsBrand,
+  type InstallBrandPayload,
   type ResolvedInstallBrand,
 } from "./branding";
 import {
@@ -62,6 +64,7 @@ export default function InstallPage() {
   const token = useQueryParam("token");
   const [page, setPage] = useState<PageState>("loading");
   const [agent, setAgent] = useState<string | null>(null);
+  const [brandPayload, setBrandPayload] = useState<InstallBrandPayload | null>(null);
   const [brand, setBrand] = useState<ResolvedInstallBrand | null>(null);
   const [email, setEmail] = useState<string | null>(null);
   const [identities, setIdentities] = useState<Provider[]>([]);
@@ -106,8 +109,17 @@ export default function InstallPage() {
           return;
         }
         setAgent(state.agent_identity ?? null);
-        setBrand(resolveInstallBrand(state));
-        writeInstallBrand(state);
+        const payload: InstallBrandPayload = {
+          agent_identity: state.agent_identity ?? null,
+          app_name: state.app_name ?? null,
+          app_domain: state.app_domain ?? null,
+          app_icon: state.app_icon ?? null,
+        };
+        setBrandPayload(payload);
+        setBrand(resolveInstallBrand(payload));
+        // Clear any prior completed install's carried branding when entering an
+        // install flow; branding is carried forward only after Finish succeeds.
+        clearInstallFlowBrands();
         setEmail(whoami.email ?? null);
         setIdentities(whoami.identities);
         setInstallClaimed(isInstallConfirmed(state.status));
@@ -252,13 +264,14 @@ export default function InstallPage() {
           window.localStorage.removeItem(`ts-install-prefs:${token}`);
         } catch {}
         clearInstallCompletionProviders(token);
+        writeInstallChannelsBrand(brandPayload, token);
         router.push("/install/channels");
       },
       apiPost,
     );
     if (!recorded) setFinishError("Couldn't finish setup. Please try again.");
     setFinishing(false);
-  }, [router, token, finishing]);
+  }, [router, token, finishing, brandPayload]);
 
   if (canReadUrl && token === null) {
     return (
@@ -400,11 +413,7 @@ export default function InstallPage() {
             <WizardStep
               number={2}
               title="Add GitHub account"
-              hint={
-                brand !== null
-                  ? `Optional — recommended so ${brand.displayName} can sign up for dev tools like Vercel, Railway, and Supabase.`
-                  : "Optional — recommended so your agent can sign up for dev tools like Vercel, Railway, and Supabase."
-              }
+              hint="Optional — recommended so your agent can sign up for dev tools like Vercel, Railway, and Supabase."
               status={step2Done ? "done" : "pending"}
             >
               {!step2Done ? (

@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useSyncExternalStore } from "react";
+import { useEffect, useState } from "react";
 import { SquireMark } from "../components/SquireMark";
 import styles from "../daylight.module.css";
 
@@ -21,18 +21,28 @@ export interface ResolvedInstallBrand {
   monogram: string;
 }
 
-export const INSTALL_BRAND_STORAGE_KEY = "ts-install-brand";
+export const INSTALL_CHANNELS_BRAND_STORAGE_KEY = "ts-install-channels-brand";
+export const INSTALL_DONE_BRAND_STORAGE_KEY = "ts-install-done-brand";
 
-const KNOWN_PARTNER_NAMES: Record<KnownPartnerSlug, string> = {
-  grunt: "Grunt",
-  "claude-code": "Claude Code",
-  cursor: "Cursor",
-  codex: "Codex",
-  opencode: "OpenCode",
-};
+const CHANNELS_BRAND_TTL_MS = 10 * 60 * 1000;
+const DONE_BRAND_TTL_MS = 2 * 60 * 1000;
+
+interface StoredScopedBrand {
+  brand: InstallBrandPayload;
+  token?: string | null;
+  expiresAt: number;
+}
+
+const KNOWN_PARTNER_NAMES = new Map<KnownPartnerSlug, string>([
+  ["grunt", "Grunt"],
+  ["claude-code", "Claude Code"],
+  ["cursor", "Cursor"],
+  ["codex", "Codex"],
+  ["opencode", "OpenCode"],
+]);
 
 const MAX_APP_NAME_LENGTH = 40;
-const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;
+const CONTROL_CHAR_RE = /\p{Cc}/u;
 const SAFE_RASTER_DATA_URI_RE = /^data:image\/(png|webp);base64,[A-Za-z0-9+/]+={0,2}$/;
 const MAX_SAFE_ICON_URI_LENGTH = 44_000;
 const SAFE_PUBLIC_DOMAIN_RE =
@@ -61,7 +71,7 @@ export function sanitizeAppDomain(raw: string | null | undefined): string | null
 function matchKnownSlug(raw: string | null | undefined): KnownPartnerSlug | null {
   if (typeof raw !== "string") return null;
   const normalized = raw.trim().toLowerCase().replace(/\s+/g, "-");
-  if (normalized in KNOWN_PARTNER_NAMES) {
+  if (KNOWN_PARTNER_NAMES.has(normalized as KnownPartnerSlug)) {
     return normalized as KnownPartnerSlug;
   }
   return null;
@@ -70,7 +80,7 @@ function matchKnownSlug(raw: string | null | undefined): KnownPartnerSlug | null
 function formatAgentIdentity(raw: string): string {
   const trimmed = raw.trim();
   const known = matchKnownSlug(trimmed);
-  if (known !== null) return KNOWN_PARTNER_NAMES[known];
+  if (known !== null) return KNOWN_PARTNER_NAMES.get(known)!;
   if (/^[a-z0-9]+(?:[-_][a-z0-9]+)*$/.test(trimmed)) {
     return trimmed
       .split(/[-_]+/)
@@ -114,70 +124,146 @@ export function resolveInstallBrand(
   };
 }
 
-export function writeInstallBrand(payload: InstallBrandPayload | null | undefined): void {
-  if (typeof window === "undefined") return;
+function normalizeBrandForStorage(
+  payload: InstallBrandPayload | null | undefined,
+): InstallBrandPayload | null {
+  const resolved = resolveInstallBrand(payload);
+  if (resolved === null) return null;
+  return {
+    agent_identity:
+      typeof payload?.agent_identity === "string" && !CONTROL_CHAR_RE.test(payload.agent_identity)
+        ? payload.agent_identity.trim()
+        : null,
+    app_name: sanitizeAppName(payload?.app_name),
+    app_domain: resolved.appDomain,
+    app_icon: resolved.appIcon,
+  };
+}
+
+function readScopedBrandRecord(storageKey: string): InstallBrandPayload | null {
+  if (typeof window === "undefined") return null;
   try {
-    const resolved = resolveInstallBrand(payload);
-    if (resolved === null) {
-      window.sessionStorage.removeItem(INSTALL_BRAND_STORAGE_KEY);
-      return;
+    const raw = window.sessionStorage.getItem(storageKey);
+    if (raw === null || raw.length === 0) return null;
+    const parsed = JSON.parse(raw) as Partial<StoredScopedBrand>;
+    if (
+      typeof parsed.expiresAt !== "number" ||
+      !Number.isFinite(parsed.expiresAt) ||
+      Date.now() > parsed.expiresAt
+    ) {
+      window.sessionStorage.removeItem(storageKey);
+      return null;
     }
-    const stored: InstallBrandPayload = {
-      agent_identity: payload?.agent_identity ?? null,
-      app_name: payload?.app_name ?? null,
-      app_domain: resolved.appDomain,
-      app_icon: resolved.appIcon,
-    };
-    window.sessionStorage.setItem(INSTALL_BRAND_STORAGE_KEY, JSON.stringify(stored));
+    return parsed.brand ?? null;
   } catch {
-    // Best-effort session persistence.
+    return null;
   }
 }
 
-export function clearInstallBrand(): void {
+export function clearInstallFlowBrands(): void {
   if (typeof window === "undefined") return;
   try {
-    window.sessionStorage.removeItem(INSTALL_BRAND_STORAGE_KEY);
+    window.sessionStorage.removeItem(INSTALL_CHANNELS_BRAND_STORAGE_KEY);
+    window.sessionStorage.removeItem(INSTALL_DONE_BRAND_STORAGE_KEY);
   } catch {
     // Best-effort cleanup.
   }
 }
 
-export function readInstallBrand(): ResolvedInstallBrand | null {
-  if (typeof window === "undefined") return null;
+/**
+ * Persist branding for Step 2 (/install/channels) ONLY after a completed Finish
+ * or authenticated handoff exchange. Never call on a pending consent view.
+ */
+export function writeInstallChannelsBrand(
+  payload: InstallBrandPayload | null | undefined,
+  token: string | null = null,
+): void {
+  if (typeof window === "undefined") return;
   try {
-    const raw = window.sessionStorage.getItem(INSTALL_BRAND_STORAGE_KEY);
-    if (raw === null || raw.length === 0) return null;
-    const parsed = JSON.parse(raw) as InstallBrandPayload;
-    return resolveInstallBrand(parsed);
+    const normalized = normalizeBrandForStorage(payload);
+    if (normalized === null) {
+      window.sessionStorage.removeItem(INSTALL_CHANNELS_BRAND_STORAGE_KEY);
+      return;
+    }
+    const record: StoredScopedBrand = {
+      brand: normalized,
+      token,
+      expiresAt: Date.now() + CHANNELS_BRAND_TTL_MS,
+    };
+    window.sessionStorage.setItem(INSTALL_CHANNELS_BRAND_STORAGE_KEY, JSON.stringify(record));
   } catch {
-    return null;
+    // Best-effort session persistence.
   }
 }
 
-const subscribeNoop = () => () => {};
+export function readInstallChannelsBrandPayload(): InstallBrandPayload | null {
+  return readScopedBrandRecord(INSTALL_CHANNELS_BRAND_STORAGE_KEY);
+}
 
-function readInstallBrandRaw(): string | null {
-  if (typeof window === "undefined") return null;
+/**
+ * Arm one-time branding for /install/done when transitioning from a completed
+ * /install/channels screen. Consumed once on /install/done mount so direct
+ * visits or abandoned installs always render the generic Trusty Squire copy.
+ */
+export function armInstallDoneBrand(payload: InstallBrandPayload | null | undefined): void {
+  if (typeof window === "undefined") return;
   try {
-    return window.sessionStorage.getItem(INSTALL_BRAND_STORAGE_KEY);
+    window.sessionStorage.removeItem(INSTALL_CHANNELS_BRAND_STORAGE_KEY);
+    const normalized = normalizeBrandForStorage(payload);
+    if (normalized === null) {
+      window.sessionStorage.removeItem(INSTALL_DONE_BRAND_STORAGE_KEY);
+      return;
+    }
+    const record: StoredScopedBrand = {
+      brand: normalized,
+      expiresAt: Date.now() + DONE_BRAND_TTL_MS,
+    };
+    window.sessionStorage.setItem(INSTALL_DONE_BRAND_STORAGE_KEY, JSON.stringify(record));
   } catch {
-    return null;
+    // Best-effort session persistence.
   }
 }
 
-export function useStoredInstallBrand(): ResolvedInstallBrand | null {
-  const raw = useSyncExternalStore(subscribeNoop, readInstallBrandRaw, () => null);
-  if (raw === null || raw.length === 0) return null;
+export function clearArmedInstallDoneBrand(): void {
+  if (typeof window === "undefined") return;
   try {
-    return resolveInstallBrand(JSON.parse(raw) as InstallBrandPayload);
+    window.sessionStorage.removeItem(INSTALL_DONE_BRAND_STORAGE_KEY);
   } catch {
-    return null;
+    // Best-effort cleanup.
   }
+}
+
+export function readArmedInstallDoneBrand(): ResolvedInstallBrand | null {
+  return resolveInstallBrand(readScopedBrandRecord(INSTALL_DONE_BRAND_STORAGE_KEY));
+}
+
+/**
+ * Reads the one-time armed brand for /install/done and clears it after the
+ * active mount commits (StrictMode-safe), so direct visits or reloads fall back
+ * cleanly to generic Trusty Squire copy.
+ */
+export function useConsumedInstallDoneBrand(): ResolvedInstallBrand | null {
+  const [brand, setBrand] = useState<ResolvedInstallBrand | null>(null);
+
+  useEffect(() => {
+    const armed = readArmedInstallDoneBrand();
+    if (armed === null) return;
+    let cancelled = false;
+    void Promise.resolve().then(() => {
+      if (cancelled) return;
+      setBrand(armed);
+      clearArmedInstallDoneBrand();
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  return brand;
 }
 
 function PartnerMarkSvg({ slug, compact }: { slug: KnownPartnerSlug; compact: boolean }) {
-  const size = compact ? 14 : 24;
+  const size = compact ? 15 : 24;
   switch (slug) {
     case "grunt":
       return (
@@ -192,70 +278,88 @@ function PartnerMarkSvg({ slug, compact }: { slug: KnownPartnerSlug; compact: bo
         </svg>
       );
     case "claude-code":
+      // Claude 12-ray starburst spark mark.
       return (
-        <svg viewBox="0 0 32 32" width={size} height={size} fill="none" aria-hidden="true">
-          <path
-            d="M16 6v20M6 16h20M9 9l14 14M23 9L9 23"
-            stroke="currentColor"
-            strokeWidth={compact ? 2.6 : 2.2}
-            strokeLinecap="round"
-          />
-          <circle cx="16" cy="16" r="3" fill="currentColor" />
+        <svg viewBox="0 0 32 32" width={size} height={size} fill="currentColor" aria-hidden="true">
+          <g transform="translate(16 16)">
+            <rect x="-1.25" y="-11.5" width="2.5" height="9.2" rx="1.25" />
+            <rect x="-1.25" y="-11.5" width="2.5" height="9.2" rx="1.25" transform="rotate(30)" />
+            <rect x="-1.25" y="-11.5" width="2.5" height="9.2" rx="1.25" transform="rotate(60)" />
+            <rect x="-1.25" y="-11.5" width="2.5" height="9.2" rx="1.25" transform="rotate(90)" />
+            <rect x="-1.25" y="-11.5" width="2.5" height="9.2" rx="1.25" transform="rotate(120)" />
+            <rect x="-1.25" y="-11.5" width="2.5" height="9.2" rx="1.25" transform="rotate(150)" />
+            <rect x="-1.25" y="-11.5" width="2.5" height="9.2" rx="1.25" transform="rotate(180)" />
+            <rect x="-1.25" y="-11.5" width="2.5" height="9.2" rx="1.25" transform="rotate(210)" />
+            <rect x="-1.25" y="-11.5" width="2.5" height="9.2" rx="1.25" transform="rotate(240)" />
+            <rect x="-1.25" y="-11.5" width="2.5" height="9.2" rx="1.25" transform="rotate(270)" />
+            <rect x="-1.25" y="-11.5" width="2.5" height="9.2" rx="1.25" transform="rotate(300)" />
+            <rect x="-1.25" y="-11.5" width="2.5" height="9.2" rx="1.25" transform="rotate(330)" />
+            <circle cx="0" cy="0" r="2.6" />
+          </g>
         </svg>
       );
     case "cursor":
+      // Cursor faceted 3D isometric cube mark.
       return (
         <svg viewBox="0 0 32 32" width={size} height={size} fill="none" aria-hidden="true">
+          <path d="M16 4.5 26 10.25 16 16 6 10.25 16 4.5Z" fill="currentColor" fillOpacity={0.95} />
+          <path d="M16 16 26 10.25v11.5L16 27.5V16Z" fill="currentColor" fillOpacity={0.62} />
+          <path d="M16 16 6 10.25v11.5L16 27.5V16Z" fill="currentColor" fillOpacity={0.32} />
           <path
-            d="M16 5.5 26 11.2v9.6L16 26.5 6 20.8v-9.6L16 5.5Z"
+            d="M16 4.5 26 10.25v11.5L16 27.5 6 21.75v-11.5L16 4.5Z"
             stroke="currentColor"
-            strokeWidth={compact ? 2.4 : 2}
+            strokeWidth={compact ? 1.4 : 1.1}
             strokeLinejoin="round"
           />
-          <path
-            d="M16 5.5 26 11.2 16 16.5 6 11.2 16 5.5Z"
-            fill="currentColor"
-            fillOpacity={0.28}
-          />
-          <path
-            d="M16 16.5v10M16 16.5l10-5.3"
-            stroke="currentColor"
-            strokeWidth={compact ? 2.2 : 1.9}
-            strokeLinecap="round"
-          />
+          <path d="M16 16 25.5 10.5 16 27.5 16 16Z" fill="currentColor" fillOpacity={0.22} />
         </svg>
       );
     case "codex":
+      // OpenAI / Codex 6-petal interlocking blossom mark.
       return (
         <svg viewBox="0 0 32 32" width={size} height={size} fill="none" aria-hidden="true">
-          <path
-            d="m9.5 11 5.5 5-5.5 5M16.5 21h6"
+          <g
+            transform="translate(16 16)"
             stroke="currentColor"
-            strokeWidth={compact ? 2.8 : 2.5}
+            strokeWidth={compact ? 2.1 : 1.85}
             strokeLinecap="round"
             strokeLinejoin="round"
-          />
+          >
+            <path d="M-2.8-9.5a4.6 4.6 0 0 1 7.6 1.5l1.6 3.5-6.1 3.5-4.3-2.5v-4a2.3 2.3 0 0 1 1.2-2Z" />
+            <path
+              d="M-2.8-9.5a4.6 4.6 0 0 1 7.6 1.5l1.6 3.5-6.1 3.5-4.3-2.5v-4a2.3 2.3 0 0 1 1.2-2Z"
+              transform="rotate(60)"
+            />
+            <path
+              d="M-2.8-9.5a4.6 4.6 0 0 1 7.6 1.5l1.6 3.5-6.1 3.5-4.3-2.5v-4a2.3 2.3 0 0 1 1.2-2Z"
+              transform="rotate(120)"
+            />
+            <path
+              d="M-2.8-9.5a4.6 4.6 0 0 1 7.6 1.5l1.6 3.5-6.1 3.5-4.3-2.5v-4a2.3 2.3 0 0 1 1.2-2Z"
+              transform="rotate(180)"
+            />
+            <path
+              d="M-2.8-9.5a4.6 4.6 0 0 1 7.6 1.5l1.6 3.5-6.1 3.5-4.3-2.5v-4a2.3 2.3 0 0 1 1.2-2Z"
+              transform="rotate(240)"
+            />
+            <path
+              d="M-2.8-9.5a4.6 4.6 0 0 1 7.6 1.5l1.6 3.5-6.1 3.5-4.3-2.5v-4a2.3 2.3 0 0 1 1.2-2Z"
+              transform="rotate(300)"
+            />
+          </g>
         </svg>
       );
     case "opencode":
+      // OpenCode nested geometric square "O" mark.
       return (
         <svg viewBox="0 0 32 32" width={size} height={size} fill="none" aria-hidden="true">
-          <rect
-            x="6.5"
-            y="8"
-            width="19"
-            height="16"
-            rx="3.5"
-            stroke="currentColor"
-            strokeWidth={compact ? 2.4 : 2.2}
-          />
           <path
-            d="m12 13.5-2.5 2.5 2.5 2.5M20 13.5l2.5 2.5-2.5 2.5M17.2 12.5l-2.4 7"
-            stroke="currentColor"
-            strokeWidth={compact ? 2.2 : 2}
-            strokeLinecap="round"
-            strokeLinejoin="round"
+            fillRule="evenodd"
+            clipRule="evenodd"
+            d="M6.5 6.5h19v19h-19v-19Zm4.2 4.2v10.6h10.6V10.7H10.7Z"
+            fill="currentColor"
           />
+          <rect x="13" y="13" width="6" height="6" fill="currentColor" fillOpacity={0.55} />
         </svg>
       );
   }
@@ -399,7 +503,7 @@ export function CoBrandHeroLockup({
         </span>
       </div>
       <div className={styles.pairNames}>
-        <span>{brand.displayName}</span>
+        <span className={styles.coBrandNameText}>{brand.displayName}</span>
         <span className={styles.pairNamesSep} aria-hidden="true">
           &times;
         </span>
@@ -417,7 +521,7 @@ export function CoBrandCompactLockup({ brand }: { brand: ResolvedInstallBrand })
     >
       <span className={styles.compactBrand}>
         <PartnerEmblem brand={brand} compact />
-        <span>{brand.displayName}</span>
+        <span className={styles.coBrandNameText}>{brand.displayName}</span>
       </span>
       <span className={styles.pairNamesSep} aria-hidden="true">
         &times;

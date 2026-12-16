@@ -41,7 +41,11 @@ import InstallPage from "../page";
 import InstallDonePage from "../done/page";
 import InstallChannelsPage from "../channels/page";
 import { encodeQrCode } from "../../components/qr-encoder";
-import { INSTALL_BRAND_STORAGE_KEY, resolveInstallBrand } from "../branding";
+import {
+  INSTALL_CHANNELS_BRAND_STORAGE_KEY,
+  INSTALL_DONE_BRAND_STORAGE_KEY,
+  resolveInstallBrand,
+} from "../branding";
 
 beforeEach(() => {
   vi.clearAllMocks();
@@ -512,9 +516,17 @@ describe("daylight onboarding pages (/login, /install, /install/channels, /insta
     expect(screen.getByText("With Trusty Squire, Grunt may:")).toBeTruthy();
     expect(screen.getByText(/Trusty Squire\u2019s/)).toBeTruthy();
     expect(screen.getByText(/Protected by Trusty Squire/)).toBeTruthy();
-    expect(window.sessionStorage.getItem(INSTALL_BRAND_STORAGE_KEY)).toContain("Grunt");
+    // Pending consent view must NOT persist branding for /install/channels or /install/done.
+    expect(window.sessionStorage.getItem(INSTALL_CHANNELS_BRAND_STORAGE_KEY)).toBeNull();
+    expect(window.sessionStorage.getItem(INSTALL_DONE_BRAND_STORAGE_KEY)).toBeNull();
 
-    // Post-OAuth return (status: claimed) keeps co-branding intact without reverting to generic copy.
+    // Abandoning the pending Grunt page and visiting /install/done directly renders generic copy.
+    cleanup();
+    render(<InstallDonePage />);
+    expect(screen.getByRole("heading", { name: "Connected" })).toBeTruthy();
+    expect(screen.queryByRole("heading", { name: "Grunt is connected" })).toBeNull();
+
+    // Post-OAuth return (status: claimed) keeps co-branding intact without altering the GitHub step hint.
     cleanup();
     vi.clearAllMocks();
     window.history.replaceState({}, "", "/install?token=tok_grunt_claimed");
@@ -545,8 +557,13 @@ describe("daylight onboarding pages (/login, /install, /install/channels, /insta
         }),
       ).toBeTruthy(),
     );
+    expect(
+      screen.getByText(
+        "Optional — recommended so your agent can sign up for dev tools like Vercel, Railway, and Supabase.",
+      ),
+    ).toBeTruthy();
 
-    // /install/channels receives branding from handoff exchange and updates sessionStorage.
+    // /install/channels receives branding from handoff exchange and arms /install/done only on Skip for now.
     cleanup();
     vi.clearAllMocks();
     window.sessionStorage.clear();
@@ -583,17 +600,30 @@ describe("daylight onboarding pages (/login, /install, /install/channels, /insta
     );
     expect(screen.getByLabelText("Grunt and Trusty Squire")).toBeTruthy();
     expect(screen.getByText(/is already connected\. Pair a biometric approval device/)).toBeTruthy();
+    expect(window.sessionStorage.getItem(INSTALL_DONE_BRAND_STORAGE_KEY)).toBeNull();
 
-    // /install/done reads cached branding from sessionStorage without polluting URLs.
+    // Clicking "Skip for now" arms one-time branding for /install/done.
+    fireEvent.click(screen.getByRole("link", { name: "Skip for now" }));
+    expect(window.sessionStorage.getItem(INSTALL_DONE_BRAND_STORAGE_KEY)).toContain("Grunt");
+
+    // /install/done consumes the armed brand once; a subsequent direct visit gets generic copy.
     cleanup();
     render(<InstallDonePage />);
-    expect(screen.getByRole("heading", { name: "Grunt is connected" })).toBeTruthy();
+    await waitFor(() =>
+      expect(screen.getByRole("heading", { name: "Grunt is connected" })).toBeTruthy(),
+    );
     expect(screen.getByLabelText("Grunt connected to Trusty Squire")).toBeTruthy();
     expect(screen.getByText(/Head back to/)).toBeTruthy();
     expect(screen.getByText(/open your Trusty Squire vault/)).toBeTruthy();
+    expect(window.sessionStorage.getItem(INSTALL_DONE_BRAND_STORAGE_KEY)).toBeNull();
+
+    cleanup();
+    render(<InstallDonePage />);
+    expect(screen.getByRole("heading", { name: "Connected" })).toBeTruthy();
+    expect(screen.queryByRole("heading", { name: "Grunt is connected" })).toBeNull();
   });
 
-  it("enforces web-side app_icon raster allowlist, falls back from /api/favicon error to monogram, and formats known harness slugs", async () => {
+  it("enforces web-side app_icon raster allowlist, rejects C1 control chars, resists Object.prototype identities, and falls back from /api/favicon error to monogram", async () => {
     expect(resolveInstallBrand({ agent_identity: "claude-code" })?.displayName).toBe("Claude Code");
     expect(resolveInstallBrand({ agent_identity: "cursor" })?.displayName).toBe("Cursor");
     expect(resolveInstallBrand({ agent_identity: "codex" })?.displayName).toBe("Codex");
@@ -603,6 +633,49 @@ describe("daylight onboarding pages (/login, /install, /install/channels, /insta
         ?.displayName,
     ).toBe("Custom Studio");
     expect(resolveInstallBrand({})).toBeNull();
+    // C1 Unicode control characters (e.g. U+0085 NEL, U+009F) must be rejected client-side too.
+    expect(resolveInstallBrand({ app_name: "Acme\u0085Tools" })).toBeNull();
+    expect(resolveInstallBrand({ agent_identity: "Acme\u009fTools" })).toBeNull();
+    // Object.prototype keys like "constructor" must never match built-in apps.
+    const protoBrand = resolveInstallBrand({ agent_identity: "constructor" });
+    expect(protoBrand).toEqual({
+      displayName: "Constructor",
+      knownSlug: null,
+      appDomain: null,
+      appIcon: null,
+      monogram: "C",
+    });
+    expect(resolveInstallBrand({ agent_identity: "toString" })?.knownSlug).toBeNull();
+    expect(resolveInstallBrand({ agent_identity: "__proto__" })?.knownSlug).toBeNull();
+
+    // Render agent_identity: "constructor" on /install and verify ordinary monogram + headline.
+    window.history.replaceState({}, "", "/install?token=tok_constructor");
+    api.apiGet.mockImplementation((path: string) => {
+      if (path === "/v1/mcp/install/tok_constructor/state") {
+        return Promise.resolve({
+          status: "pending",
+          agent_identity: "constructor",
+        });
+      }
+      if (path === "/v1/auth/whoami") {
+        return Promise.resolve({ signed_in: false, identities: [] });
+      }
+      return Promise.reject(new Error(`unexpected GET ${path}`));
+    });
+    const ctorView = render(<InstallPage />);
+    await waitFor(() =>
+      expect(
+        screen.getByRole("heading", {
+          name: "Constructor uses Trusty Squire to connect your account",
+        }),
+      ).toBeTruthy(),
+    );
+    expect(ctorView.container.querySelector('[data-partner-source="monogram"]')?.textContent).toBe(
+      "C",
+    );
+    expect(ctorView.container.textContent).not.toContain("native code");
+    cleanup();
+    vi.clearAllMocks();
 
     // Unsafe SVG app_icon is rejected client-side; falls through to /api/favicon and onError -> monogram.
     window.history.replaceState({}, "", "/install?token=tok_acme");

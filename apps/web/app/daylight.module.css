@@ -431,6 +431,7 @@
 .installCard {
   width: 100%;
   max-width: 460px;
+  min-width: 0;
   background: var(--c-surface);
   border: 1px solid var(--c-border);
   border-radius: 14px;
@@ -454,8 +455,12 @@
   color: var(--c-ink);
   text-align: center;
   text-wrap: balance;
-  max-width: none;
+  max-width: 100%;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  word-break: break-word;
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: center;
   gap: 9px;
@@ -468,6 +473,9 @@
   text-align: center;
   line-height: 1.55;
   text-wrap: pretty;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 .installSub strong {
@@ -611,11 +619,21 @@
   font-weight: 600;
   letter-spacing: -0.01em;
   color: var(--c-ink);
+  max-width: 100%;
+  min-width: 0;
+  text-align: center;
 }
 
 .pairNamesSep {
   color: var(--c-border-strong);
   font-weight: 500;
+}
+
+.coBrandNameText {
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 .compactLockup {
@@ -625,6 +643,8 @@
   justify-content: center;
   gap: 10px;
   margin-bottom: 18px;
+  max-width: 100%;
+  min-width: 0;
 }
 
 .compactBrand {
@@ -635,6 +655,9 @@
   font-weight: 700;
   letter-spacing: -0.02em;
   color: var(--c-ink);
+  max-width: 100%;
+  min-width: 0;
+  text-align: center;
 }
 
 .custodyFoot {
@@ -1363,6 +1386,8 @@
   font-weight: 600;
   color: var(--c-ink);
   margin-bottom: 8px;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 .consentList {

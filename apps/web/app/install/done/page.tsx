@@ -12,10 +12,10 @@
 import Link from "next/link";
 import { SquireMark } from "../../components/SquireMark";
 import styles from "../../daylight.module.css";
-import { CoBrandHeroLockup, useStoredInstallBrand } from "../branding";
+import { CoBrandHeroLockup, useConsumedInstallDoneBrand } from "../branding";
 
 export default function InstallDonePage() {
-  const brand = useStoredInstallBrand();
+  const brand = useConsumedInstallDoneBrand();
 
   return (
     <main className={`${styles.daylight} ${styles.installWrap}`}>
