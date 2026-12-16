@@ -70,6 +70,8 @@ interface CeremonyRecord {
 interface TakeoverRecord {
   readonly id: string;
   readonly accountId: string;
+  readonly machineToken: string;
+  readonly sessionId: string;
   upstreamTicketUrl: string;
   expiresAt: string;
   csrfToken: string | null;
@@ -305,6 +307,88 @@ function authenticateSessionHeaders(
   return { ok: true, accountId };
 }
 
+function authenticateBrokerForTakeover(
+  req: IncomingMessage,
+  state: ShareRelayHarnessState,
+):
+  | { ok: true; accountId: string; machineToken: string }
+  | { ok: false; status: 401 | 403; error: string } {
+  const rawAuth = firstHeaderValue(req.headers.authorization);
+  const rawMachineHeader = firstHeaderValue(req.headers["x-machine-token"]);
+
+  let agentAccountId: string | null = null;
+  let machineToken: string | null = rawMachineHeader;
+
+  if (rawAuth !== null) {
+    if (!rawAuth.startsWith("Bearer ")) {
+      return { ok: false, status: 403, error: "invalid_broker_token" };
+    }
+    const bearer = rawAuth.slice("Bearer ".length).trim();
+    if (bearer.startsWith("mcp_session_")) {
+      const agentRecord = state.agentTokens.get(bearer);
+      if (agentRecord === undefined) {
+        return { ok: false, status: 403, error: "invalid_broker_token" };
+      }
+      agentAccountId = agentRecord.accountId;
+    } else if (bearer.startsWith("tsm_")) {
+      if (machineToken !== null && machineToken !== bearer) {
+        return { ok: false, status: 403, error: "invalid_broker_token" };
+      }
+      machineToken = bearer;
+    } else {
+      return { ok: false, status: 403, error: "invalid_broker_token" };
+    }
+  }
+
+  if (machineToken === null || !machineToken.startsWith("tsm_")) {
+    return {
+      ok: false,
+      status: agentAccountId !== null ? 403 : 401,
+      error: "broker_auth_required",
+    };
+  }
+
+  const machineRecord = state.machineTokens.get(machineToken);
+  if (machineRecord === undefined) {
+    return { ok: false, status: 403, error: "invalid_broker_token" };
+  }
+  if (agentAccountId !== null && agentAccountId !== machineRecord.accountId) {
+    return { ok: false, status: 403, error: "broker_account_mismatch" };
+  }
+  return { ok: true, accountId: machineRecord.accountId, machineToken };
+}
+
+function extractBrokerSessionId(
+  req: IncomingMessage,
+  body: Record<string, unknown> | null,
+): string | null {
+  const fromBody =
+    body !== null && typeof body.session_id === "string" ? body.session_id.trim() : "";
+  const fromHeader = firstHeaderValue(req.headers["x-broker-session-id"]) ?? "";
+  const chosen = fromBody.length > 0 ? fromBody : fromHeader;
+  if (chosen.length === 0 || chosen.length > 128) return null;
+  return chosen;
+}
+
+function validateTakeoverUpstreamTicketUrl(raw: unknown): string | null {
+  if (typeof raw !== "string" || raw.length === 0 || raw.length > 512) return null;
+  let parsed: URL;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    return null;
+  }
+  if (parsed.username !== "" || parsed.password !== "") return null;
+  if (parsed.search !== "" || parsed.hash !== "") return null;
+  if (!SHARE_PAGE_RE.test(parsed.pathname)) return null;
+  const host = parsed.hostname.toLowerCase();
+  const isLoopback = host === "127.0.0.1" || host === "localhost" || host === "[::1]";
+  if (parsed.protocol === "https:" || (parsed.protocol === "http:" && isLoopback)) {
+    return parsed.toString();
+  }
+  return null;
+}
+
 function authenticateBrokerUpgrade(
   req: IncomingMessage,
   state: ShareRelayHarnessState,
@@ -519,24 +603,84 @@ async function startShareRelayHarness(opts: {
       }
 
       // 4. Takeover notification registration: POST /v1/notify/heightened-auth
+      // Mirrors apps/api's broker-only takeover auth: requires a paired
+      // `X-Machine-Token: tsm_...` (rejecting agent-session-only callers with
+      // 403 `broker_auth_required`) and a non-empty broker `session_id`.
       if (method === "POST" && pathname === "/v1/notify/heightened-auth") {
-        const auth = authenticateSessionHeaders(req, state);
+        let parsedBody: unknown;
+        try {
+          parsedBody = JSON.parse((await readRequestBody(req)) || "{}");
+        } catch {
+          parsedBody = null;
+        }
+        const body =
+          parsedBody !== null && typeof parsedBody === "object" && !Array.isArray(parsedBody)
+            ? (parsedBody as Record<string, unknown>)
+            : null;
+        const auth = authenticateBrokerForTakeover(req, state);
         if (!auth.ok) {
           res.writeHead(auth.status, { "content-type": "application/json" });
-          res.end(JSON.stringify({ error: "unauthorized" }));
+          res.end(JSON.stringify({ error: auth.error }));
           return;
         }
-        const body = JSON.parse((await readRequestBody(req)) || "{}") as {
-          attempt_id?: string;
-          upstream_ticket_url?: string;
-          expires_at?: string;
-        };
+        if (body === null) {
+          res.writeHead(400, { "content-type": "application/json" });
+          res.end(JSON.stringify({ error: "invalid_body" }));
+          return;
+        }
+        const service =
+          typeof body.service === "string" &&
+          body.service.length > 0 &&
+          body.service.length <= 120
+            ? body.service
+            : null;
+        if (service === null) {
+          res.writeHead(400, { "content-type": "application/json" });
+          res.end(JSON.stringify({ error: "missing_service" }));
+          return;
+        }
+        const profileId =
+          typeof body.profile_id === "string" &&
+          body.profile_id.trim().length > 0 &&
+          body.profile_id.length <= 128
+            ? body.profile_id.trim()
+            : null;
+        const sessionId =
+          typeof body.session_id === "string" &&
+          body.session_id.trim().length > 0 &&
+          body.session_id.length <= 128
+            ? body.session_id.trim()
+            : null;
+        const headerSessionId = firstHeaderValue(req.headers["x-broker-session-id"]);
+        const upstreamTicketUrl = validateTakeoverUpstreamTicketUrl(body.upstream_ticket_url);
+        let realOriginValid = false;
+        if (typeof body.real_origin === "string" && body.real_origin.length > 0) {
+          try {
+            const parsedOrigin = new URL(body.real_origin);
+            realOriginValid =
+              (parsedOrigin.protocol === "https:" || parsedOrigin.protocol === "http:") &&
+              parsedOrigin.username === "" &&
+              parsedOrigin.password === "";
+          } catch {
+            realOriginValid = false;
+          }
+        }
+        if (
+          body.prompt_kind !== "human_takeover" ||
+          !realOriginValid ||
+          upstreamTicketUrl === null ||
+          profileId === null ||
+          sessionId === null ||
+          (headerSessionId !== null && headerSessionId !== sessionId)
+        ) {
+          res.writeHead(400, { "content-type": "application/json" });
+          res.end(JSON.stringify({ error: "invalid_takeover_payload" }));
+          return;
+        }
         const attemptId =
           typeof body.attempt_id === "string" && body.attempt_id.length > 0
             ? body.attempt_id
             : randomBytes(16).toString("base64url");
-        const upstreamTicketUrl =
-          typeof body.upstream_ticket_url === "string" ? body.upstream_ticket_url : "";
         const expiresAt =
           typeof body.expires_at === "string"
             ? body.expires_at
@@ -544,6 +688,8 @@ async function startShareRelayHarness(opts: {
         state.takeovers.set(attemptId, {
           id: attemptId,
           accountId: auth.accountId,
+          machineToken: auth.machineToken,
+          sessionId,
           upstreamTicketUrl,
           expiresAt,
           csrfToken: null,
@@ -565,26 +711,39 @@ async function startShareRelayHarness(opts: {
         return;
       }
 
-      // 5. Takeover upstream rotation / revoke
+      // 5. Takeover upstream rotation / revoke (bound to paired machine token + session_id)
       const upstreamMatch = TAKEOVER_UPSTREAM_RE.exec(pathname);
       if (method === "PATCH" && upstreamMatch !== null) {
-        const auth = authenticateSessionHeaders(req, state);
+        const auth = authenticateBrokerForTakeover(req, state);
         if (!auth.ok) {
-          res.writeHead(auth.status).end();
+          res.writeHead(auth.status, { "content-type": "application/json" });
+          res.end(JSON.stringify({ error: auth.error }));
           return;
         }
-        const body = JSON.parse((await readRequestBody(req)) || "{}") as {
-          upstream_ticket_url?: string;
-          expires_at?: string;
-        };
+        const body = JSON.parse((await readRequestBody(req)) || "{}") as Record<string, unknown>;
+        const sessionId = extractBrokerSessionId(req, body);
+        if (sessionId === null) {
+          res.writeHead(400, { "content-type": "application/json" });
+          res.end(JSON.stringify({ error: "missing_session_id" }));
+          return;
+        }
         const attempt = state.takeovers.get(decodeURIComponent(upstreamMatch[1]!));
-        if (attempt === undefined || attempt.accountId !== auth.accountId) {
+        if (
+          attempt === undefined ||
+          attempt.accountId !== auth.accountId ||
+          attempt.machineToken !== auth.machineToken ||
+          attempt.sessionId !== sessionId
+        ) {
           res.writeHead(404).end();
           return;
         }
-        if (typeof body.upstream_ticket_url === "string") {
-          attempt.upstreamTicketUrl = body.upstream_ticket_url;
+        const nextUrl = validateTakeoverUpstreamTicketUrl(body.upstream_ticket_url);
+        if (nextUrl === null) {
+          res.writeHead(400, { "content-type": "application/json" });
+          res.end(JSON.stringify({ error: "invalid_upstream_ticket_url" }));
+          return;
         }
+        attempt.upstreamTicketUrl = nextUrl;
         if (typeof body.expires_at === "string") {
           attempt.expiresAt = body.expires_at;
         }
@@ -595,15 +754,26 @@ async function startShareRelayHarness(opts: {
 
       const revokeMatch = TAKEOVER_REVOKE_RE.exec(pathname);
       if (method === "POST" && revokeMatch !== null) {
-        const auth = authenticateSessionHeaders(req, state);
+        const auth = authenticateBrokerForTakeover(req, state);
         if (!auth.ok) {
-          res.writeHead(auth.status).end();
+          res.writeHead(auth.status, { "content-type": "application/json" });
+          res.end(JSON.stringify({ error: auth.error }));
           return;
         }
-        await readRequestBody(req);
+        const body = JSON.parse((await readRequestBody(req)) || "{}") as Record<string, unknown>;
+        const sessionId = extractBrokerSessionId(req, body);
+        if (sessionId === null) {
+          res.writeHead(400, { "content-type": "application/json" });
+          res.end(JSON.stringify({ error: "missing_session_id" }));
+          return;
+        }
         const attempt = state.takeovers.get(decodeURIComponent(revokeMatch[1]!));
         const revoked =
-          attempt !== undefined && attempt.accountId === auth.accountId && !attempt.revoked;
+          attempt !== undefined &&
+          attempt.accountId === auth.accountId &&
+          attempt.machineToken === auth.machineToken &&
+          attempt.sessionId === sessionId &&
+          !attempt.revoked;
         if (revoked && attempt !== undefined) {
           attempt.revoked = true;
         }
@@ -1461,6 +1631,42 @@ describe("First-party live.trustysquire.ai WebSocket relay end-to-end (zero clou
       /^https:\/\/live\.trustysquire\.ai\/s\/c0ffee12345678\.[A-Za-z0-9_-]+\/$/,
     );
     expect(coordinated.share.url).not.toContain("trycloudflare.com");
+
+    // Verify the takeover registration fixture enforces paired machine-token
+    // auth and a broker session ID, matching production API validation.
+    const noMachineRes = await fetch(`${api.httpBase}/v1/notify/heightened-auth`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${agentToken}`,
+      },
+      body: JSON.stringify({
+        prompt_kind: "human_takeover",
+        service: "google",
+        profile_id: "default-profile",
+        session_id: "sess-takeover-1",
+        real_origin: "https://accounts.google.com",
+        upstream_ticket_url: coordinated.share.url,
+      }),
+    });
+    expect(noMachineRes.status).toBe(403);
+
+    const noSessionIdRes = await fetch(`${api.httpBase}/v1/notify/heightened-auth`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${agentToken}`,
+        "x-machine-token": machineToken,
+      },
+      body: JSON.stringify({
+        prompt_kind: "human_takeover",
+        service: "google",
+        profile_id: "default-profile",
+        real_origin: "https://accounts.google.com",
+        upstream_ticket_url: coordinated.share.url,
+      }),
+    });
+    expect(noSessionIdRes.status).toBe(400);
 
     // Owner opens /t/:attemptId confirmation page and submits CSRF-protected /t/:attemptId/open.
     const confirmRes = await fetch(`${api.httpBase}/t/${coordinated.attemptId}`, {
