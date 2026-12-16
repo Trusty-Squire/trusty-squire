@@ -311,6 +311,26 @@ describe("First-party live.trustysquire.ai WebSocket relay end-to-end (zero clou
     viewerWs.send(pointerInput);
     await vi.waitFor(() => expect(viewerEvents.receivedFromViewer).toContain(pointerInput));
 
+    // 5b. Beeline-proxy-style cached-cookie reload + WS reconnect with updated ?w=&h=&dpr= query params.
+    const reloadRes = await fetch(`${api.httpBase}/s/${ticket}/`, {
+      headers: { cookie: cookiePair },
+    });
+    expect(reloadRes.status).toBe(200);
+    const rotatedQuery = `/s/${ticket}/stream?frameInput=1&w=844&h=390&dpr=3`;
+    const viewerWs2 = new WebSocket(`${api.wsBase}${rotatedQuery}`, {
+      headers: {
+        origin: "https://live.trustysquire.ai",
+        cookie: cookiePair,
+      },
+    });
+    cleanups.push(() => viewerWs2.terminate());
+    const reconnectedFramePromise = nextMessage(viewerWs2);
+    await waitForOpen(viewerWs2);
+    expect(await reconnectedFramePromise).toBe(
+      JSON.stringify({ type: "frame", data: "ceremony-frame-1" }),
+    );
+    expect(viewerEvents.reqUrl).toBe(rotatedQuery);
+
     // 6. Publish handoff URL and verify single-use /s/<ticket>/handoff 302 redirect.
     const handoffTarget = "https://trustysquire.ai/install/channels?handoff=ceremony_tok_123";
     expect(activeShareHandle!.publishHandoff(handoffTarget)).toBe(true);

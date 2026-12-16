@@ -1057,10 +1057,13 @@ export async function registerShareRelayRoutes(
 
     if (!session.ticketConsumed) {
       session.ticketConsumed = true;
+      // Omit `Path` per RFC 6265 §5.1.4 (exact parity with `ShareGateway`) so the
+      // cookie binds to `/s/<ticket>/` directly AND works cleanly behind a
+      // path-rewriting reverse proxy such as Beeline's `squire-share-proxy`.
       const secureFlag = isSecureViewerRequest(req.raw, session.publicOrigin) ? "; Secure" : "";
       reply.header(
         "Set-Cookie",
-        `${SHARE_SESSION_COOKIE_NAME}=${session.cookieSecret}; Path=/s/${ticket}; HttpOnly; SameSite=Strict${secureFlag}`,
+        `${SHARE_SESSION_COOKIE_NAME}=${session.cookieSecret}; HttpOnly; SameSite=Strict${secureFlag}`,
       );
     }
 

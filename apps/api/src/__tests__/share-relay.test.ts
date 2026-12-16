@@ -373,10 +373,9 @@ describe("ShareRelay (first-party live.trustysquire.ai WebSocket relay)", () => 
     expect(firstGet.headers.get("x-content-type-options")).toBe("nosniff");
     expect(firstGet.headers.get("x-frame-options")).toBe("DENY");
     const setCookie = firstGet.headers.get("set-cookie");
-    expect(setCookie).toContain("HttpOnly");
-    expect(setCookie).toContain("SameSite=Strict");
-    expect(setCookie).toContain("Secure");
-    expect(setCookie).toContain(`Path=/s/${ready.ticket}`);
+    expect(setCookie).toMatch(
+      new RegExp(`^${SHARE_SESSION_COOKIE_NAME}=[A-Za-z0-9_-]+; HttpOnly; SameSite=Strict; Secure$`),
+    );
     const cookiePair = extractShareCookiePair(setCookie);
 
     // Replaying without the cookie returns 410 Gone.
@@ -472,12 +471,19 @@ describe("ShareRelay (first-party live.trustysquire.ai WebSocket relay)", () => 
       data: inputPayload,
     });
 
-    // Same-cookie viewer reconnect closes prior viewer with code 4000 (`replaced_by_reconnect`).
+    // Same-cookie proxy/viewer reload + reconnect with updated ?w=&h=&dpr= query params
+    // succeeds without 410, closes prior viewer with 4000, and forwards the new query string.
+    const proxyReload = await fetch(`${httpBase}/s/${ready.ticket}/`, {
+      headers: { cookie: cookiePair },
+    });
+    expect(proxyReload.status).toBe(200);
+
     const viewer1Closed = new Promise<{ code: number; reason: string }>((resolve) => {
       viewer1.once("close", (code, reason) => resolve({ code, reason: reason.toString("utf8") }));
     });
+    const reconnectedStreamPath = `/s/${ready.ticket}/stream?frameInput=1&w=844&h=390&dpr=3`;
     const viewer2 = trackWs(
-      new WebSocket(`${wsBase}/s/${ready.ticket}/stream`, {
+      new WebSocket(`${wsBase}${reconnectedStreamPath}`, {
         headers: { origin: httpBase, cookie: cookiePair },
       }),
     );
@@ -486,12 +492,13 @@ describe("ShareRelay (first-party live.trustysquire.ai WebSocket relay)", () => 
 
     expect(await viewer1Closed).toEqual({ code: 4000, reason: "replaced_by_reconnect" });
     const msgAfterReconnect1 = await brokerQ.nextJson<{ relay: string; connId: string; code?: number }>();
-    const msgAfterReconnect2 = await brokerQ.nextJson<{ relay: string; connId: string }>();
+    const msgAfterReconnect2 = await brokerQ.nextJson<{ relay: string; connId: string; url: string }>();
     expect(msgAfterReconnect1.relay).toBe("viewer_close");
     expect(msgAfterReconnect1.connId).toBe(opened1.connId);
     expect(msgAfterReconnect1.code).toBe(4000);
     expect(msgAfterReconnect2.relay).toBe("viewer_open");
     expect(msgAfterReconnect2.connId).not.toBe(opened1.connId);
+    expect(msgAfterReconnect2.url).toBe(reconnectedStreamPath);
 
     // New viewer receives frames cleanly.
     brokerWs.send(
