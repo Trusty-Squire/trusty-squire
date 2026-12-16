@@ -563,7 +563,19 @@ describe("daylight onboarding pages (/login, /install, /install/channels, /insta
       ),
     ).toBeTruthy();
 
-    // /install/channels receives branding from handoff exchange and arms /install/done only on Skip for now.
+    // Finishing /install writes only non-sensitive branding to sessionStorage (never the raw setup token).
+    api.apiPost.mockResolvedValueOnce({
+      ok: true,
+      handoff_url: "https://trustysquire.ai/install/channels?handoff=hf_after_finish",
+    });
+    const finishUser = userEvent.setup();
+    await finishUser.click(screen.getByRole("button", { name: /Skip & continue/ }));
+    await waitFor(() => expect(router.push).toHaveBeenCalledWith("/install/channels"));
+    const storedChannels = window.sessionStorage.getItem(INSTALL_CHANNELS_BRAND_STORAGE_KEY);
+    expect(storedChannels).toContain("Grunt");
+    expect(storedChannels).not.toContain("tok_grunt_claimed");
+
+    // /install/channels receives branding from handoff exchange and arms /install/done only on same-tab Skip for now.
     cleanup();
     vi.clearAllMocks();
     window.sessionStorage.clear();
@@ -602,8 +614,16 @@ describe("daylight onboarding pages (/login, /install, /install/channels, /insta
     expect(screen.getByText(/is already connected\. Pair a biometric approval device/)).toBeTruthy();
     expect(window.sessionStorage.getItem(INSTALL_DONE_BRAND_STORAGE_KEY)).toBeNull();
 
-    // Clicking "Skip for now" arms one-time branding for /install/done.
-    fireEvent.click(screen.getByRole("link", { name: "Skip for now" }));
+    // Modified clicks (Ctrl-click / Cmd-click / middle-click) leave the original tab on /install/channels
+    // and must NOT arm /install/done branding for a later direct visit.
+    const skipLink = screen.getByRole("link", { name: "Skip for now" });
+    fireEvent.click(skipLink, { ctrlKey: true });
+    fireEvent.click(skipLink, { metaKey: true });
+    fireEvent.click(skipLink, { button: 1 });
+    expect(window.sessionStorage.getItem(INSTALL_DONE_BRAND_STORAGE_KEY)).toBeNull();
+
+    // Unmodified primary same-tab click on "Skip for now" arms one-time branding for /install/done.
+    fireEvent.click(skipLink);
     expect(window.sessionStorage.getItem(INSTALL_DONE_BRAND_STORAGE_KEY)).toContain("Grunt");
 
     // /install/done consumes the armed brand once; a subsequent direct visit gets generic copy.

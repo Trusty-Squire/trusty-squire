@@ -232,18 +232,8 @@ function verifyHandoffCapability(presented: string, expectedHash: string): boole
 
 const initiateBody = z
   .object({
-    target: z
-      .string()
-      .min(1)
-      .max(60)
-      .refine((v) => !CONTROL_CHAR_RE.test(v), "target must not contain control characters")
-      .optional(),
-    agent_identity: z
-      .string()
-      .min(1)
-      .max(60)
-      .refine((v) => !CONTROL_CHAR_RE.test(v), "agent_identity must not contain control characters")
-      .optional(),
+    target: z.string().min(1).max(60).optional(),
+    agent_identity: z.string().min(1).max(60).optional(),
     // The machine token issued seconds earlier via /v1/install — the
     // claim step binds it to the account so quota and rate-limits
     // accrue against that account.

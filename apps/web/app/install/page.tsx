@@ -264,7 +264,7 @@ export default function InstallPage() {
           window.localStorage.removeItem(`ts-install-prefs:${token}`);
         } catch {}
         clearInstallCompletionProviders(token);
-        writeInstallChannelsBrand(brandPayload, token);
+        writeInstallChannelsBrand(brandPayload);
         router.push("/install/channels");
       },
       apiPost,

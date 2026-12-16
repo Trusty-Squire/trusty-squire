@@ -29,7 +29,6 @@ const DONE_BRAND_TTL_MS = 2 * 60 * 1000;
 
 interface StoredScopedBrand {
   brand: InstallBrandPayload;
-  token?: string | null;
   expiresAt: number;
 }
 
@@ -171,12 +170,12 @@ export function clearInstallFlowBrands(): void {
 }
 
 /**
- * Persist branding for Step 2 (/install/channels) ONLY after a completed Finish
- * or authenticated handoff exchange. Never call on a pending consent view.
+ * Persist non-sensitive branding for Step 2 (/install/channels) ONLY after a
+ * completed Finish or authenticated handoff exchange. Never call on a pending
+ * consent view, and never store raw setup or session tokens.
  */
 export function writeInstallChannelsBrand(
   payload: InstallBrandPayload | null | undefined,
-  token: string | null = null,
 ): void {
   if (typeof window === "undefined") return;
   try {
@@ -187,7 +186,6 @@ export function writeInstallChannelsBrand(
     }
     const record: StoredScopedBrand = {
       brand: normalized,
-      token,
       expiresAt: Date.now() + CHANNELS_BRAND_TTL_MS,
     };
     window.sessionStorage.setItem(INSTALL_CHANNELS_BRAND_STORAGE_KEY, JSON.stringify(record));
@@ -350,16 +348,23 @@ function PartnerMarkSvg({ slug, compact }: { slug: KnownPartnerSlug; compact: bo
         </svg>
       );
     case "opencode":
-      // OpenCode nested geometric square "O" mark.
+      // Published OpenCode brand mark (https://opencode.ai/brand#logo):
+      // 4:5 vertical outline with inner shading joined to the bottom edge.
       return (
-        <svg viewBox="0 0 32 32" width={size} height={size} fill="none" aria-hidden="true">
+        <svg
+          viewBox="0 0 240 300"
+          width={compact ? 12 : 18}
+          height={compact ? 15 : 22.5}
+          fill="none"
+          aria-hidden="true"
+        >
+          <path d="M180 240H60V120H180V240Z" fill="currentColor" fillOpacity={0.45} />
           <path
             fillRule="evenodd"
             clipRule="evenodd"
-            d="M6.5 6.5h19v19h-19v-19Zm4.2 4.2v10.6h10.6V10.7H10.7Z"
+            d="M180 60H60V240H180V60ZM240 300H0V0H240V300Z"
             fill="currentColor"
           />
-          <rect x="13" y="13" width="6" height="6" fill="currentColor" fillOpacity={0.55} />
         </svg>
       );
   }

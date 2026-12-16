@@ -653,7 +653,6 @@ describe("single-tier install handshake", () => {
       { app_name: "Bad\u0000Name" },
       { app_name: "Acme\u0085Tools" },
       { app_name: "Acme\u009fTools" },
-      { agent_identity: "Acme\u0085Tools" },
       { app_domain: "localhost" },
       { app_domain: "localhost.com" },
       { app_domain: "127.0.0.1" },
@@ -690,6 +689,21 @@ describe("single-tier install handshake", () => {
       });
       expect(res.statusCode, `expected 400 for ${JSON.stringify(payload).slice(0, 80)}`).toBe(400);
       expect(res.json()).toMatchObject({ error: "invalid_request" });
+    }
+
+    // Legacy agent_identity/target callers containing C1 control chars stay accepted at /initiate
+    // (the web client filters control chars when resolving display branding).
+    for (const legacyPayload of [
+      { agent_identity: "Acme\u0085Tools" },
+      { target: "Acme\u0085Tools" },
+    ]) {
+      const legacyRes = await app.inject({
+        method: "POST",
+        url: "/v1/mcp/install/initiate",
+        headers: JSON_HEADERS,
+        payload: legacyPayload,
+      });
+      expect(legacyRes.statusCode).toBe(201);
     }
   });
 });

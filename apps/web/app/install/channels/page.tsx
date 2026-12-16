@@ -7,7 +7,7 @@
 // notification linking on one Daylight Ledger screen, with automatic Email
 // fallback always active.
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, type MouseEvent } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { ApiError, apiGet, apiPost } from "../../lib/api";
@@ -95,6 +95,17 @@ function parseExpiryMs(iso: string | undefined, fallbackTtlMs: number): number {
     if (Number.isFinite(parsed)) return parsed;
   }
   return Date.now() + fallbackTtlMs;
+}
+
+function isSameTabNavigationClick(event: MouseEvent<HTMLAnchorElement>): boolean {
+  return (
+    !event.defaultPrevented &&
+    event.button === 0 &&
+    !event.metaKey &&
+    !event.ctrlKey &&
+    !event.shiftKey &&
+    !event.altKey
+  );
 }
 
 function stripHandoffFromUrl(): void {
@@ -776,14 +787,22 @@ export default function InstallChannelsPage() {
           <Link
             className={styles.btn}
             href="/install/done"
-            onClick={() => armInstallDoneBrand(brandPayload)}
+            onClick={(event) => {
+              if (isSameTabNavigationClick(event)) {
+                armInstallDoneBrand(brandPayload);
+              }
+            }}
           >
             Skip for now
           </Link>
           <Link
             className={`${styles.btn} ${styles.btnInk}`}
             href="/vault"
-            onClick={() => clearInstallFlowBrands()}
+            onClick={(event) => {
+              if (isSameTabNavigationClick(event)) {
+                clearInstallFlowBrands();
+              }
+            }}
           >
             Finish setup &rarr;
           </Link>
