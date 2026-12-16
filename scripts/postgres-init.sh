@@ -9,8 +9,6 @@ set -e
 psql -v ON_ERROR_STOP=1 --username "$POSTGRES_USER" --dbname "$POSTGRES_DB" <<-EOSQL
   CREATE DATABASE trusty_squire_vault;
   CREATE DATABASE trusty_squire_inbox;
-  CREATE DATABASE trusty_squire_registry;
   GRANT ALL PRIVILEGES ON DATABASE trusty_squire_vault TO $POSTGRES_USER;
   GRANT ALL PRIVILEGES ON DATABASE trusty_squire_inbox TO $POSTGRES_USER;
-  GRANT ALL PRIVILEGES ON DATABASE trusty_squire_registry TO $POSTGRES_USER;
 EOSQL

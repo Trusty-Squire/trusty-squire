@@ -15,23 +15,20 @@ handles persistence and orchestration.
 
 **One provisioning path:**
 
-**Interactive operator driver** — the host agent plans each step with
-`operate_start`, `operate_observe`, the flat interaction verbs, and
-`operate_finish`; Trusty Squire supplies
-the scoped browser, DOM/screenshot observations, vault extraction, and registry
-hints.
-Account-bound, vault-backed. Provisioning is free during beta (no signup quota).
-Closed-loop with the skill registry: eligible successful runs publish a Skill that
-subsequent provisions replay in ~30s instead of the ~6min a from-scratch
-host-driven run takes.
+**Browser & vault REPL (`repl`)** — the host agent drives websites directly
+through the sandboxed `repl` tool (`browser`, `page`, and `vault` globals) and
+the vault MCP tools (`list_credentials`, `store_credential`, `use_credential`,
+etc.); Trusty Squire supplies the scoped browser, DOM/screenshot observations,
+and encrypted vault extraction/injection. Account-bound, vault-backed.
+Provisioning is free during beta (no signup quota). The former playbook/skill
+registry (`apps/registry`) and `playbooks` MCP tool are retired — agents go
+straight to `repl` with no lookup, publish, or outcome-reporting hops.
 
 The hand-authored manifest + mandate-engine path was sunset in 0.8, the
 old async signup tool was removed from the public MCP surface, and the
 **autonomous self-driving "universal bot" (`agent.ts`) was retired** — the
-host agent now does the planning over the operator-driver toolkit, so there
-is no in-process LLM planner or circuit breaker to maintain. The operator
-driver covers every service the team would have written a native adapter
-for, faster than the manifest work paid for itself.
+host agent now does the planning directly in `repl`, so there
+is no in-process LLM planner or circuit breaker to maintain.
 
 **Tech stack:** TypeScript monorepo, pnpm workspaces, Fastify API,
 Playwright (headless Chromium), Prisma + Postgres, MCP SDK,
@@ -44,26 +41,14 @@ project successfully executes the signup/provision the user actually
 asked for.** Every run, and most feature work, should move this up and
 nothing else down.
 
-- "The signup the user needs" is the unit — not an abstract registry
-  count. For a simple service that's one account+key. For a **composite
-  navigation case (e.g. provisioning GCP) it is a nested chain of
-  multiple provisions** that all have to land for the task to count as
-  done; the objective is the probability the _whole_ chain completes,
+- "The signup the user needs" is the unit — for a simple service that's one
+  account+key; for a **composite navigation case (e.g. provisioning GCP) it is
+  a nested chain of multiple provisions** that all have to land for the task to
+  count as done. The objective is the probability the _whole_ chain completes,
   not any single hop.
-- The skill registry and the auto-promote loop are **means, not the
-  end** — a published skill matters only because replaying it raises the
-  success probability (and cuts a ~6min from-scratch run to a ~30s
-  replay) on the next request for that service. Grow the registry when
-  it lifts that probability; don't optimize skill count for its own sake.
-
-**How it's driven + monitored:** every host-driven provision capture
-feeds **auto-promote on real provisions** (`provision_*` captures), which
-attempts to publish an eligible skill on a virgin success. The daily **verify pass**
-(`ts-housekeeper`, now its own repo
-`Trusty-Squire/trusty-squire-housekeeper`) keeps the registry honest —
-promote skills that still work, demote ones that don't — so replay stays
-a reliable contributor to the success probability rather than a source of
-silent failures.
+- Agents go straight to `repl` without playbook registry lookup or publish
+  turns (the former `apps/registry` service and auto-promote loop have been
+  retired).
 
 ## Current State
 
@@ -213,67 +198,23 @@ waitForFormReady` now polls for "Just a moment..." / "Verifying
 
 ## Active Sprint/Task
 
-**Self-improving loop (historical):** the host agent drove each provision step
-and its retries/escalation via `operate_*` (since replaced by `repl`), and the
-former `apps/registry` playbook/skill registry has been retired.
+**Direct `repl` workflow (playbook registry retired):** coding agents drive
+websites directly through `repl` (`browser`, `page`, `vault`) and the direct
+vault MCP tools. The historical 0.7.0 closed-loop skill-promoter /
+`apps/registry` pipeline (`playbooks` tool, signing keys, replay telemetry, and
+demotion webhooks) has been retired.
 
-**0.7.0 closed loop shipped (rc.9).** Skill Promoter end-to-end:
-host-driven provision success → captured signup → synthesizer-produced
-skill → registry → replay on subsequent provisions. Phases 1-8 +
-the polish audit complete. The closed loop is in production; a
-from-scratch host-driven operator run is the fallback when no skill
-exists or replay fails.
-
-**Multi-credential scaffolding landed (Phases B/C/D/G).** Schema + synthesizer +
-replay engine + shadow-test harness all in place. Single-cred
-byte-equivalence preserved (no existing skill's canonical bytes
-change). Phase E (planner prompt expansion) and Phase F (bundle
-sentinel HTTP auth) explicitly deferred — both gated behind
-LLM-mode shadow validation and a real multi-cred service on the
-roadmap.
-
-**Up next: stabilize-and-observe the closed loop in production.**
-Promote a captured Railway skill, exercise the replay path,
-verify the ~6min → ~30s improvement. Then surface telemetry
-around skill replay success rates so the auto-demotion threshold
-can be tuned against real data.
+**Historical notes:** the pre-v2 `operate_*` driver and multi-credential skill
+scaffolding (Phases B/C/D/G) are superseded by `repl` and the write-only vault.
 
 ## Next Steps (prioritized)
 
-1. **Field-test the closed loop on Railway.** Run a Railway signup
-   against rc.9; promote the capture; run a second Railway signup
-   and verify it goes through the skill in ~30s. Iterate on
-   rejection codes that surface from real captures.
-2. **Set `SKILL_VERIFY_PUBLIC_KEY` on `trusty-squire-registry`.**
-   Generate a matching `SKILL_SIGNING_PRIVATE_KEY` for whoever runs
-   `skill promote` (dev machine + future CI). Until this lands,
-   skill publishes are length-only-validated (route logs a warn
-   per publish).
-3. **LLM-mode shadow test baseline.** Run
-   `RUN_LLM_SHADOW=true pnpm test src/bot/__tests__/planner-shadow.test.ts`
-   against the current prompt + curated corpus. Establish the
-   "all 14 single-cred fixtures stay in single-cred vocabulary"
-   baseline. Costs ~$2. Explicit prerequisite for multi-cred Phase E.
-4. **Multi-cred Phase E + F when a real multi-cred service shows
-   up.** Twitter / Stripe / OpenAI. The schema + synthesizer +
-   replay engine are ready; only the planner prompt + per-service
-   auth code remain.
-5. **Surface skill-replay telemetry.** Today the registry tracks
-   replays_succeeded / replays_failed but nothing exposes them as
-   an operator dashboard. A simple `mcp skill list --health`
-   summary (sortable by failure rate) would surface skills that
-   need re-promotion before auto-demotion kicks in.
-6. **Demotion webhook listener.** The registry POSTs to
-   `TRUSTY_SQUIRE_DEMOTION_WEBHOOK_URL` on auto-demote but no
-   listener exists yet. Slack / GitHub-issue / pager wiring is
-   straightforward once the URL is configured.
-7. **Older deferred items.** Bot-run telemetry surfacing
+1. **Older deferred items.** Bot-run telemetry surfacing
    (`captcha_blocked` kind in MCP response), retention-cron stats
    on `/v1/install/status`, domain prewarm at agent level,
    PostHog SPA wait, billing surface, per-account quota
-   aggregation — all still queued but not blocking the
-   closed-loop work.
-8. **Egress Grants (roadmap, `docs/ARCHITECTURE.md` § Egress Grants).**
+   aggregation.
+2. **Egress Grants (roadmap, `docs/ARCHITECTURE.md` § Egress Grants).**
    `use_credential` generalized to a standing workload identity: the agent
    mints a scoped, revocable token so a _deployed app_ can call providers
    through the injecting proxy — raw key still never leaves Squire. Reuses
@@ -298,14 +239,11 @@ trusty-squire/
 ├── apps/
 │   ├── api/         Fastify API. Prisma schema in prisma/.
 │   ├── mcp/         The MCP server users install. Bundles the
-│   │                operator-driver toolkit at src/bot/ (scoped Playwright
-│   │                browser, observation/extraction/replay primitives,
-│   │                tiered captcha). Host-agent-driven; NOT a separate
-│   │                package, NOT an autonomous bot.
-│   ├── registry/    Skill registry — published Skill recipes + the
-│   │                housekeeper backplane (extract failures, bot-failure
-│   │                aggregation, compat-score). Sole publish surface
-│   │                since the native-provision sunset (0.8).
+│   │                browser broker + sandboxed `repl` runtime at src/bot/
+│   │                (Squirewright, vault routing, tiered captcha).
+│   │                Host-agent-driven; NOT a separate package, NOT an
+│   │                autonomous bot.
+│   ├── web/         Next.js web app & vault console (`trustysquire.ai`).
 │   └── tooling/     Internal scripts
 ├── packages/
 │   ├── sdk/         @trusty-squire/sdk — the one API client (the MCP's
@@ -470,10 +408,10 @@ bin symlink and would catch any regression of the above.
 - `trustysquire` — web UI / product site (`apps/web`), at
   trustysquire.ai. Fly auto-stop/auto-start (idle → machine stops, wakes
   on first request), so it shows "suspended" when idle but still serves.
-- `trusty-squire-registry` — adapter registry
 - `trusty-squire-db` — Postgres-flex cluster. One database:
   `trustysquire` (api schema). (The `trustysquire_inbox` db was dropped
-  with the inbound-mail retirement in 1.0.1.)
+  with the inbound-mail retirement in 1.0.1; `trusty-squire-registry` was
+  retired with `apps/registry`.)
 - The old `trusty-squire-mail` postfix server was deleted 2026-06-02. Its
   `mailserver/` config + the Gmail-forwarding doc were removed with it.
 
@@ -677,7 +615,7 @@ extension state on launch and won't reload mid-session.
 | `TWOCAPTCHA_API_KEY` | — | Optional Tier 3 captcha solver — the escalation for a checkbox-family challenge the Tier 1/Tier 2 substrate handling doesn't clear. ~$0.003/solve. Spent on BOTH captcha paths: the provision captcha gate, and the general operate drive, where `observeSession` runs a best-effort auto-solve for a rendered hCaptcha / reCAPTCHA v2 / v3 challenge or an unsolved Turnstile widget. Spend is bounded per session — one attempt in flight at a time, a 30s cooldown after a failed one, and a geometric backoff (30s base doubling to a 480s cap; resets on consumption) after a bought token expires unconsumed. A purchased token is written into the widget the page actually uses (including a `/gate/` iframe and its callback); see `AGENTS.md` §21. **Preferred path is the VAULT, not this env var:** `connect`/`settings` advanced setup prompts for the key and stores it encrypted as the `2captcha` credential; both paths spend it through the injecting proxy (`use_credential`, `${SECRET}` in the `key` query / `clientKey` body) so the raw key never lives in the bot process or the MCP config. `buildTwoCaptchaSolver` (`apps/mcp/src/bot/captcha-solve.ts`, shared by both paths) prefers the vaulted cred and falls back to this env var for back-compat. The 2Captcha solve is a back-channel token fetch (the v2 token is injected into the user's real browser session and isn't IP-bound), so routing it through the vault adds no target-side fingerprinting. |
 | `UNIVERSAL_BOT_PROXY_ALWAYS` | `false` | Force a supplied per-session proxy on regardless of detected ASN class — for networks that misclassify as `unknown`. It has no effect when `operate_start.proxy` is omitted. |
 | `TRUSTY_SQUIRE_MACHINE_TOKEN` | (from session) | Machine token for the operator inbox-OTP service |
-| `TRUSTY_SQUIRE_ACCOUNT_ID` | (from session) | The account this server serves. `connect` pins it into the host agent's MCP config env, so an already-running server keeps the account it was launched for after a different account is connected. Also the auto-promote attribution on provisions. Falls back to the most recently connected account in `session.json` when the config predates the field. |
+| `TRUSTY_SQUIRE_ACCOUNT_ID` | (from session) | The account this server serves. `connect` pins it into the host agent's MCP config env, so an already-running server keeps the account it was launched for after a different account is connected. Falls back to the most recently connected account in `session.json` when the config predates the field. |
 | `TRUSTY_SQUIRE_API_BASE` | `https://trusty-squire-api.fly.dev` | API base URL |
 | `TRUSTY_SQUIRE_OPERATOR_BROWSER_CPU_CEILING_PERCENT` | `200` | Linux marked-Chromium aggregate CPU ceiling. The process watchdog terminates after `TRUSTY_SQUIRE_OPERATOR_BROWSER_CPU_CONSECUTIVE_SAMPLES` (default `3`) consecutive over-budget samples. |
 
