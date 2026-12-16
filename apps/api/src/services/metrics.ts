@@ -18,7 +18,6 @@ export interface MetricsSnapshot {
   egress_grants_total: number;
   egress_grants_active: number;
   captcha_events_total: number;
-  vault_audit_events_total: number;
   vault_audit_events_last_hour: number;
   db_up: number; // 0 or 1
 }
@@ -31,7 +30,6 @@ const ZERO_SNAPSHOT: MetricsSnapshot = {
   egress_grants_total: 0,
   egress_grants_active: 0,
   captcha_events_total: 0,
-  vault_audit_events_total: 0,
   vault_audit_events_last_hour: 0,
   db_up: 0,
 };
@@ -58,7 +56,6 @@ export async function collectMetrics(
     egress_grants_total,
     egress_grants_active,
     captcha_events_total,
-    vault_audit_events_total,
     vault_audit_events_last_hour,
   ] = await Promise.all([
     prisma.account.count({ where: {} }),
@@ -70,7 +67,6 @@ export async function collectMetrics(
       where: { revoked_at: null, OR: [{ expires_at: null }, { expires_at: { gt: measuredAt } }] },
     }),
     prisma.captchaEvent.count(),
-    prisma.vaultAuditEvent.count(),
     prisma.vaultAuditEvent.count({ where: { emitted_at: { gte: auditHourCutoff } } }),
   ]);
 
@@ -82,7 +78,6 @@ export async function collectMetrics(
     egress_grants_total,
     egress_grants_active,
     captcha_events_total,
-    vault_audit_events_total,
     vault_audit_events_last_hour,
     db_up: 1,
   };
@@ -101,7 +96,6 @@ const GAUGES: ReadonlyArray<{ key: keyof MetricsSnapshot; help: string }> = [
   { key: "egress_grants_total", help: "Total egress grants ever minted." },
   { key: "egress_grants_active", help: "Egress grants that are neither revoked nor expired." },
   { key: "captcha_events_total", help: "Total captcha encounters recorded." },
-  { key: "vault_audit_events_total", help: "Total vault audit-trail events recorded." },
   {
     key: "vault_audit_events_last_hour",
     help: "Vault audit-trail events recorded in the trailing hour.",
@@ -135,20 +129,27 @@ export function renderPrometheus(m: MetricsSnapshot, version: string): string {
   return lines.join("\n") + "\n";
 }
 
-// Memoize the last snapshot for ttlMs so frequent scrapes (Prometheus
-// defaults to 15s) don't hit the DB on every request. `now` is injected
-// so the cache window is deterministically testable.
+// Share an in-flight collection across scrapes, then reuse successful snapshots
+// for ttlMs from the start of collection. `now` makes the cache window testable.
 export function makeCachedCollector(
   collect: () => Promise<MetricsSnapshot>,
   ttlMs: number,
   now: () => number,
 ): () => Promise<MetricsSnapshot> {
   let cached: { at: number; snapshot: MetricsSnapshot } | null = null;
+  let inFlight: Promise<MetricsSnapshot> | null = null;
   return async (): Promise<MetricsSnapshot> => {
+    if (inFlight !== null) return inFlight;
     const t = now();
     if (cached !== null && t - cached.at < ttlMs) return cached.snapshot;
-    const snapshot = await collect();
-    cached = { at: t, snapshot };
-    return snapshot;
+    inFlight = collect()
+      .then((snapshot) => {
+        cached = { at: t, snapshot };
+        return snapshot;
+      })
+      .finally(() => {
+        inFlight = null;
+      });
+    return inFlight;
   };
 }
