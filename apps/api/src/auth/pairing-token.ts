@@ -24,6 +24,21 @@ const PAIR_TTL_MS = 10 * 60 * 1000;
 
 export type PairingStatus = "pending" | "claimed" | "expired" | "delivered";
 
+export interface InstallBranding {
+  app_name: string | null;
+  app_domain: string | null;
+  app_icon: string | null;
+}
+
+export interface ConsumedHandoffToken {
+  account_id: string;
+  is_ceremony_finish: boolean;
+  agent_identity: string | null;
+  app_name: string | null;
+  app_domain: string | null;
+  app_icon: string | null;
+}
+
 export interface PairingTokenRecord {
   token: string;
   created_at: Date;
@@ -33,6 +48,10 @@ export interface PairingTokenRecord {
   // to pair with [Claude Code on this machine]" before the user signs.
   // Optional — the CLI may not always know which agent it's running as.
   agent_identity: string | null;
+  // Optional co-branding metadata provided by SDK apps at /initiate.
+  app_name?: string | null;
+  app_domain?: string | null;
+  app_icon?: string | null;
   // Set when the PWA claims the token. The CLI's status poll surfaces
   // it ONCE (status flips to `delivered` after the first delivery).
   agent_session_raw_token: string | null;
@@ -112,7 +131,7 @@ export interface PairingTokenStore {
   consumeHandoffToken?(
     handoffToken: string,
     now: Date,
-  ): Promise<{ account_id: string; is_ceremony_finish: boolean } | null>;
+  ): Promise<ConsumedHandoffToken | null>;
   // Register or refresh the broker's ShareGateway upstream ticket URL for this
   // ceremony. First registration stores `candidateShortCode`; subsequent updates
   // (e.g. tunnel recovery) preserve the existing `share_short_code` and replace
@@ -157,6 +176,7 @@ export function issuePairingToken(
   agentIdentity: string | null = null,
   machineToken: string | null = null,
   handoffCapabilityHash: string | null = null,
+  branding: Partial<InstallBranding> = {},
 ): PairingTokenRecord {
   return {
     token: Buffer.from(randomBytes(TOKEN_BYTES)).toString("base64url"),
@@ -164,6 +184,9 @@ export function issuePairingToken(
     expires_at: new Date(now.getTime() + PAIR_TTL_MS),
     status: "pending",
     agent_identity: agentIdentity,
+    app_name: branding.app_name ?? null,
+    app_domain: branding.app_domain ?? null,
+    app_icon: branding.app_icon ?? null,
     agent_session_raw_token: null,
     account_id: null,
     machine_token: machineToken,
@@ -300,7 +323,7 @@ export class InMemoryPairingTokenStore implements PairingTokenStore {
   async consumeHandoffToken(
     handoffToken: string,
     now: Date,
-  ): Promise<{ account_id: string; is_ceremony_finish: boolean } | null> {
+  ): Promise<ConsumedHandoffToken | null> {
     for (const r of this.rows.values()) {
       if (r.handoff_token !== handoffToken) continue;
       if (r.account_id === null) return null;
@@ -312,6 +335,10 @@ export class InMemoryPairingTokenStore implements PairingTokenStore {
       return {
         account_id: r.account_id,
         is_ceremony_finish: isCeremonyFinishHandoff(r),
+        agent_identity: r.agent_identity ?? null,
+        app_name: r.app_name ?? null,
+        app_domain: r.app_domain ?? null,
+        app_icon: r.app_icon ?? null,
       };
     }
     return null;

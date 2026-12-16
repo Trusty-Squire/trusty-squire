@@ -115,6 +115,9 @@ model PairingToken {
   expires_at                 DateTime
   status                     String // "pending" | "claimed" | "expired" | "delivered"
   agent_identity             String?
+  app_name                   String?
+  app_domain                 String?
+  app_icon                   String?
   agent_session_raw_token    String?
   account_id                 String?  @db.VarChar(26)
   // Tier 0 → Tier 1 upgrade hook. When the CLI declared its machine

@@ -392,6 +392,9 @@ export interface ApiPrismaClient {
       expires_at: Date;
       status: string;
       agent_identity: string | null;
+      app_name?: string | null;
+      app_domain?: string | null;
+      app_icon?: string | null;
       agent_session_raw_token: string | null;
       account_id: string | null;
       machine_token: string | null;
@@ -412,6 +415,9 @@ export interface ApiPrismaClient {
       expires_at: Date;
       status: string;
       agent_identity: string | null;
+      app_name?: string | null;
+      app_domain?: string | null;
+      app_icon?: string | null;
       agent_session_raw_token: string | null;
       account_id: string | null;
       machine_token: string | null;
@@ -432,6 +438,9 @@ export interface ApiPrismaClient {
       expires_at: Date;
       status: string;
       agent_identity: string | null;
+      app_name?: string | null;
+      app_domain?: string | null;
+      app_icon?: string | null;
       agent_session_raw_token: string | null;
       account_id: string | null;
       machine_token: string | null;

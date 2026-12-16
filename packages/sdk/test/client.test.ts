@@ -5,6 +5,7 @@ import {
   MissingTokenError,
   Squire,
   approvalFromWire,
+  installInitiate,
   isFinalStatus,
 } from "../src/index.js";
 import { APPROVAL_WIRE, jsonResponse, recordingFetch } from "./fixtures.js";
@@ -214,7 +215,45 @@ describe("Squire", () => {
       "https://api.test/v1/mcp/install/initiate",
       "https://api.test/v1/mcp/install/code1/status",
     ]);
+    expect(calls[0]?.body).toEqual({ agent_identity: "Beeline" });
     expect(claimed.agent_session_token).toBe("tok");
+  });
+
+  it("serializes optional co-branding fields on connect.start and preserves positional installInitiate compatibility", async () => {
+    const iconUri = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB";
+    const { fetch, calls } = recordingFetch(() =>
+      jsonResponse(201, { setup_code: "code2", confirm_url: "https://trustysquire.ai/install?token=code2", expires_at: "x" }),
+    );
+    const squire = new Squire({ baseUrl: "https://api.test", fetch });
+    await squire.connect.start({
+      agentName: "grunt",
+      appName: "Grunt",
+      appDomain: "grunt.dev",
+      appIcon: iconUri,
+    });
+    await installInitiate("https://api.test", "claude-code", "mach_12345678", fetch);
+    await installInitiate("https://api.test", "acme-agent", null, fetch, {
+      appName: "Acme Agent",
+      appDomain: "acme.ai",
+    });
+
+    expect(calls.map((call) => call.body)).toEqual([
+      {
+        agent_identity: "grunt",
+        app_name: "Grunt",
+        app_domain: "grunt.dev",
+        app_icon: iconUri,
+      },
+      {
+        agent_identity: "claude-code",
+        machine_token: "mach_12345678",
+      },
+      {
+        agent_identity: "acme-agent",
+        app_name: "Acme Agent",
+        app_domain: "acme.ai",
+      },
+    ]);
   });
 });
 

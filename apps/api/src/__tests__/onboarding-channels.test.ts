@@ -76,7 +76,11 @@ describe("web-first onboarding, handoff security, default-allow mutations, and e
     const init = await app.inject({
       method: "POST",
       url: "/v1/mcp/install/initiate",
-      payload: {},
+      payload: {
+        agent_identity: "grunt",
+        app_name: "Grunt",
+        app_domain: "grunt.dev",
+      },
     });
     const { setup_code } = init.json() as { setup_code: string };
 
@@ -135,6 +139,10 @@ describe("web-first onboarding, handoff security, default-allow mutations, and e
       email: "fresh@example.test",
       telegram_connected: false,
       vouchflow_enrolled: false,
+      agent_identity: "grunt",
+      app_name: "Grunt",
+      app_domain: "grunt.dev",
+      app_icon: null,
     });
     expect(exchange.headers["set-cookie"]).toBeDefined();
 
@@ -185,6 +193,10 @@ describe("web-first onboarding, handoff security, default-allow mutations, and e
       email: "paired@example.test",
       telegram_connected: false,
       vouchflow_enrolled: true,
+      agent_identity: null,
+      app_name: null,
+      app_domain: null,
+      app_icon: null,
     });
     const setCookie = exchange.headers["set-cookie"];
     expect(setCookie).toBeDefined();
@@ -249,6 +261,10 @@ describe("web-first onboarding, handoff security, default-allow mutations, and e
       ok: false,
       requires_login: true,
       email: "qr-paired@example.test",
+      agent_identity: null,
+      app_name: null,
+      app_domain: null,
+      app_icon: null,
     });
     expect(exchange.headers["set-cookie"]).toBeUndefined();
 
@@ -291,7 +307,11 @@ describe("web-first onboarding, handoff security, default-allow mutations, and e
     const now = new Date(nowMs);
     const exp = new Date(nowMs + 60_000);
 
-    const ceremonyRow = issuePairingToken(now, "claude-code", null, "sha256-cap-hash");
+    const ceremonyRow = issuePairingToken(now, "claude-code", null, "sha256-cap-hash", {
+      app_name: "Claude Code",
+      app_domain: "claude.ai",
+      app_icon: "data:image/png;base64,iVBORw0KGgo=",
+    });
     ceremonyRow.status = "delivered";
     ceremonyRow.account_id = account.id;
     ceremonyRow.finished_at = now;
@@ -310,10 +330,18 @@ describe("web-first onboarding, handoff security, default-allow mutations, and e
     expect(await prismaPairingStore.consumeHandoffToken("hf_prisma_ceremony_token", now)).toEqual({
       account_id: account.id,
       is_ceremony_finish: true,
+      agent_identity: "claude-code",
+      app_name: "Claude Code",
+      app_domain: "claude.ai",
+      app_icon: "data:image/png;base64,iVBORw0KGgo=",
     });
     expect(await prismaPairingStore.consumeHandoffToken("hf_prisma_qr_token", now)).toEqual({
       account_id: account.id,
       is_ceremony_finish: false,
+      agent_identity: null,
+      app_name: null,
+      app_domain: null,
+      app_icon: null,
     });
   });
 

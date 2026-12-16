@@ -1,6 +1,6 @@
 // @vitest-environment happy-dom
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { cleanup, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { renderToString } from "react-dom/server";
 
@@ -41,6 +41,11 @@ import InstallPage from "../page";
 import InstallDonePage from "../done/page";
 import InstallChannelsPage from "../channels/page";
 import { encodeQrCode } from "../../components/qr-encoder";
+import {
+  INSTALL_CHANNELS_BRAND_STORAGE_KEY,
+  INSTALL_DONE_BRAND_STORAGE_KEY,
+  resolveInstallBrand,
+} from "../branding";
 
 beforeEach(() => {
   vi.clearAllMocks();
@@ -478,6 +483,283 @@ describe("daylight onboarding pages (/login, /install, /install/channels, /insta
     expect(screen.getByRole("heading", { name: "Connected" })).toBeTruthy();
     const vaultLink = screen.getByRole("link", { name: "Open your vault" });
     expect(vaultLink.getAttribute("href")).toBe("/vault");
+  });
+
+  it("renders Plaid-style co-equal co-branding for Grunt across /install, post-OAuth claimed state, /install/channels, and /install/done", async () => {
+    window.history.replaceState({}, "", "/install?token=tok_grunt");
+    api.apiGet.mockImplementation((path: string) => {
+      if (path === "/v1/mcp/install/tok_grunt/state") {
+        return Promise.resolve({
+          status: "pending",
+          agent_identity: "grunt",
+          app_name: "Grunt",
+          app_domain: "grunt.dev",
+          app_icon: null,
+        });
+      }
+      if (path === "/v1/auth/whoami") {
+        return Promise.resolve({ signed_in: false, identities: [] });
+      }
+      return Promise.reject(new Error(`unexpected GET ${path}`));
+    });
+
+    const { container } = render(<InstallPage />);
+    await waitFor(() =>
+      expect(
+        screen.getByRole("heading", {
+          name: "Grunt uses Trusty Squire to connect your account",
+        }),
+      ).toBeTruthy(),
+    );
+    expect(screen.getByLabelText("Grunt and Trusty Squire")).toBeTruthy();
+    expect(container.querySelector('[data-partner-source="builtin"][data-partner-slug="grunt"]')).toBeTruthy();
+    expect(screen.getByText("With Trusty Squire, Grunt may:")).toBeTruthy();
+    expect(screen.getByText(/Trusty Squire\u2019s/)).toBeTruthy();
+    expect(screen.getByText(/Protected by Trusty Squire/)).toBeTruthy();
+    // Pending consent view must NOT persist branding for /install/channels or /install/done.
+    expect(window.sessionStorage.getItem(INSTALL_CHANNELS_BRAND_STORAGE_KEY)).toBeNull();
+    expect(window.sessionStorage.getItem(INSTALL_DONE_BRAND_STORAGE_KEY)).toBeNull();
+
+    // Abandoning the pending Grunt page and visiting /install/done directly renders generic copy.
+    cleanup();
+    render(<InstallDonePage />);
+    expect(screen.getByRole("heading", { name: "Connected" })).toBeTruthy();
+    expect(screen.queryByRole("heading", { name: "Grunt is connected" })).toBeNull();
+
+    // Post-OAuth return (status: claimed) keeps co-branding intact without altering the GitHub step hint.
+    cleanup();
+    vi.clearAllMocks();
+    window.history.replaceState({}, "", "/install?token=tok_grunt_claimed");
+    api.apiGet.mockImplementation((path: string) => {
+      if (path === "/v1/mcp/install/tok_grunt_claimed/state") {
+        return Promise.resolve({
+          status: "claimed",
+          agent_identity: "grunt",
+          app_name: "Grunt",
+          app_domain: "grunt.dev",
+          app_icon: null,
+        });
+      }
+      if (path === "/v1/auth/whoami") {
+        return Promise.resolve({
+          signed_in: true,
+          email: "alex@gmail.com",
+          identities: ["google"],
+        });
+      }
+      return Promise.reject(new Error(`unexpected GET ${path}`));
+    });
+    render(<InstallPage />);
+    await waitFor(() =>
+      expect(
+        screen.getByRole("heading", {
+          name: "Grunt uses Trusty Squire to connect your account",
+        }),
+      ).toBeTruthy(),
+    );
+    expect(
+      screen.getByText(
+        "Optional — recommended so your agent can sign up for dev tools like Vercel, Railway, and Supabase.",
+      ),
+    ).toBeTruthy();
+
+    // Finishing /install writes only non-sensitive branding to sessionStorage (never the raw setup token).
+    api.apiPost.mockResolvedValueOnce({
+      ok: true,
+      handoff_url: "https://trustysquire.ai/install/channels?handoff=hf_after_finish",
+    });
+    const finishUser = userEvent.setup();
+    await finishUser.click(screen.getByRole("button", { name: /Skip & continue/ }));
+    await waitFor(() => expect(router.push).toHaveBeenCalledWith("/install/channels"));
+    const storedChannels = window.sessionStorage.getItem(INSTALL_CHANNELS_BRAND_STORAGE_KEY);
+    expect(storedChannels).toContain("Grunt");
+    expect(storedChannels).not.toContain("tok_grunt_claimed");
+
+    // /install/channels receives branding from handoff exchange and arms /install/done only on same-tab Skip for now.
+    cleanup();
+    vi.clearAllMocks();
+    window.sessionStorage.clear();
+    window.history.replaceState({}, "", "/install/channels?handoff=hf_grunt_handoff_123456");
+    api.apiPost.mockImplementation((path: string) => {
+      if (path === "/v1/mcp/install/handoff/exchange") {
+        return Promise.resolve({
+          ok: true,
+          requires_login: false,
+          account_id: "acct_grunt",
+          email: "alex@gmail.com",
+          telegram_connected: false,
+          vouchflow_enrolled: false,
+          agent_identity: "grunt",
+          app_name: "Grunt",
+          app_domain: "grunt.dev",
+          app_icon: null,
+        });
+      }
+      if (path === "/v1/telegram/link") {
+        return Promise.resolve({ url: "https://t.me/trusty_squire_bot?start=grunt1" });
+      }
+      if (path === "/v1/mcp/install/handoff/phone") {
+        return Promise.resolve({
+          url: "https://trustysquire.ai/install/channels?handoff=hf_phone_grunt&mobile=1",
+          requires_login: false,
+        });
+      }
+      return Promise.reject(new Error(`unexpected POST ${path}`));
+    });
+    render(<InstallChannelsPage />);
+    await waitFor(() =>
+      expect(screen.getByRole("heading", { name: /Set up approvals & alerts/ })).toBeTruthy(),
+    );
+    expect(screen.getByLabelText("Grunt and Trusty Squire")).toBeTruthy();
+    expect(screen.getByText(/is already connected\. Pair a biometric approval device/)).toBeTruthy();
+    expect(window.sessionStorage.getItem(INSTALL_DONE_BRAND_STORAGE_KEY)).toBeNull();
+
+    // Modified clicks (Ctrl-click / Cmd-click / middle-click) leave the original tab on /install/channels
+    // and must NOT arm /install/done branding for a later direct visit.
+    const skipLink = screen.getByRole("link", { name: "Skip for now" });
+    fireEvent.click(skipLink, { ctrlKey: true });
+    fireEvent.click(skipLink, { metaKey: true });
+    fireEvent.click(skipLink, { button: 1 });
+    expect(window.sessionStorage.getItem(INSTALL_DONE_BRAND_STORAGE_KEY)).toBeNull();
+
+    // Unmodified primary same-tab click on "Skip for now" arms one-time branding for /install/done.
+    fireEvent.click(skipLink);
+    expect(window.sessionStorage.getItem(INSTALL_DONE_BRAND_STORAGE_KEY)).toContain("Grunt");
+
+    // /install/done consumes the armed brand once; a subsequent direct visit gets generic copy.
+    cleanup();
+    render(<InstallDonePage />);
+    await waitFor(() =>
+      expect(screen.getByRole("heading", { name: "Grunt is connected" })).toBeTruthy(),
+    );
+    expect(screen.getByLabelText("Grunt connected to Trusty Squire")).toBeTruthy();
+    expect(screen.getByText(/Head back to/)).toBeTruthy();
+    expect(screen.getByText(/open your Trusty Squire vault/)).toBeTruthy();
+    expect(window.sessionStorage.getItem(INSTALL_DONE_BRAND_STORAGE_KEY)).toBeNull();
+
+    cleanup();
+    render(<InstallDonePage />);
+    expect(screen.getByRole("heading", { name: "Connected" })).toBeTruthy();
+    expect(screen.queryByRole("heading", { name: "Grunt is connected" })).toBeNull();
+  });
+
+  it("enforces web-side app_icon raster allowlist, rejects C1 control chars, resists Object.prototype identities, and falls back from /api/favicon error to monogram", async () => {
+    expect(resolveInstallBrand({ agent_identity: "claude-code" })?.displayName).toBe("Claude Code");
+    expect(resolveInstallBrand({ agent_identity: "cursor" })?.displayName).toBe("Cursor");
+    expect(resolveInstallBrand({ agent_identity: "codex" })?.displayName).toBe("Codex");
+    expect(resolveInstallBrand({ agent_identity: "opencode" })?.displayName).toBe("OpenCode");
+    expect(
+      resolveInstallBrand({ agent_identity: "claude-code", app_name: "Custom Studio" })
+        ?.displayName,
+    ).toBe("Custom Studio");
+    expect(resolveInstallBrand({})).toBeNull();
+    // C1 Unicode control characters (e.g. U+0085 NEL, U+009F) must be rejected client-side too.
+    expect(resolveInstallBrand({ app_name: "Acme\u0085Tools" })).toBeNull();
+    expect(resolveInstallBrand({ agent_identity: "Acme\u009fTools" })).toBeNull();
+    // Object.prototype keys like "constructor" must never match built-in apps.
+    const protoBrand = resolveInstallBrand({ agent_identity: "constructor" });
+    expect(protoBrand).toEqual({
+      displayName: "Constructor",
+      knownSlug: null,
+      appDomain: null,
+      appIcon: null,
+      monogram: "C",
+    });
+    expect(resolveInstallBrand({ agent_identity: "toString" })?.knownSlug).toBeNull();
+    expect(resolveInstallBrand({ agent_identity: "__proto__" })?.knownSlug).toBeNull();
+
+    // Render agent_identity: "constructor" on /install and verify ordinary monogram + headline.
+    window.history.replaceState({}, "", "/install?token=tok_constructor");
+    api.apiGet.mockImplementation((path: string) => {
+      if (path === "/v1/mcp/install/tok_constructor/state") {
+        return Promise.resolve({
+          status: "pending",
+          agent_identity: "constructor",
+        });
+      }
+      if (path === "/v1/auth/whoami") {
+        return Promise.resolve({ signed_in: false, identities: [] });
+      }
+      return Promise.reject(new Error(`unexpected GET ${path}`));
+    });
+    const ctorView = render(<InstallPage />);
+    await waitFor(() =>
+      expect(
+        screen.getByRole("heading", {
+          name: "Constructor uses Trusty Squire to connect your account",
+        }),
+      ).toBeTruthy(),
+    );
+    expect(ctorView.container.querySelector('[data-partner-source="monogram"]')?.textContent).toBe(
+      "C",
+    );
+    expect(ctorView.container.textContent).not.toContain("native code");
+    cleanup();
+    vi.clearAllMocks();
+
+    // Unsafe SVG app_icon is rejected client-side; falls through to /api/favicon and onError -> monogram.
+    window.history.replaceState({}, "", "/install?token=tok_acme");
+    api.apiGet.mockImplementation((path: string) => {
+      if (path === "/v1/mcp/install/tok_acme/state") {
+        return Promise.resolve({
+          status: "pending",
+          agent_identity: "acme-agent",
+          app_name: "Acme Agent",
+          app_domain: "acme.ai",
+          app_icon: "data:image/svg+xml;base64,PHN2ZyBvbmxvYWQ9YWxlcnQoMSkvPg==",
+        });
+      }
+      if (path === "/v1/auth/whoami") {
+        return Promise.resolve({ signed_in: false, identities: [] });
+      }
+      return Promise.reject(new Error(`unexpected GET ${path}`));
+    });
+
+    const { container } = render(<InstallPage />);
+    await waitFor(() =>
+      expect(
+        screen.getByRole("heading", {
+          name: "Acme Agent uses Trusty Squire to connect your account",
+        }),
+      ).toBeTruthy(),
+    );
+    const faviconImg = container.querySelector('[data-partner-source="favicon"] img');
+    expect(faviconImg).toBeTruthy();
+    expect(faviconImg?.getAttribute("src")).toBe("/api/favicon?domain=acme.ai");
+
+    fireEvent.error(faviconImg!);
+    await waitFor(() => {
+      const mono = container.querySelector('[data-partner-source="monogram"]');
+      expect(mono?.textContent).toBe("A");
+    });
+
+    // Validated PNG app_icon takes top priority over built-in marks.
+    cleanup();
+    vi.clearAllMocks();
+    const validPng =
+      "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+    window.history.replaceState({}, "", "/install?token=tok_png");
+    api.apiGet.mockImplementation((path: string) => {
+      if (path === "/v1/mcp/install/tok_png/state") {
+        return Promise.resolve({
+          status: "pending",
+          agent_identity: "grunt",
+          app_name: "Grunt",
+          app_icon: validPng,
+        });
+      }
+      if (path === "/v1/auth/whoami") {
+        return Promise.resolve({ signed_in: false, identities: [] });
+      }
+      return Promise.reject(new Error(`unexpected GET ${path}`));
+    });
+    const pngView = render(<InstallPage />);
+    await waitFor(() =>
+      expect(pngView.container.querySelector('[data-partner-source="icon"] img')).toBeTruthy(),
+    );
+    expect(
+      pngView.container.querySelector('[data-partner-source="icon"] img')?.getAttribute("src"),
+    ).toBe(validPng);
   });
 
   it("encodes valid square QR matrices for Telegram and handoff URLs", () => {

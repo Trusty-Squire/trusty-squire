@@ -537,4 +537,173 @@ describe("single-tier install handshake", () => {
       account_id: "acct-bound",
     });
   });
+
+  it("persists validated app_name, app_domain, and PNG/WebP app_icon and exposes them on /state across pending, claimed, and delivered", async () => {
+    const pngBytes = Buffer.from([
+      0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d,
+    ]);
+    const pngUri = `data:image/png;base64,${pngBytes.toString("base64")}`;
+    const webpBytes = Buffer.from([
+      0x52, 0x49, 0x46, 0x46, 0x14, 0x00, 0x00, 0x00, 0x57, 0x45, 0x42, 0x50, 0x56, 0x50, 0x38,
+      0x20,
+    ]);
+    const webpUri = `data:image/webp;base64,${webpBytes.toString("base64")}`;
+
+    const initPng = await app.inject({
+      method: "POST",
+      url: "/v1/mcp/install/initiate",
+      headers: JSON_HEADERS,
+      payload: {
+        agent_identity: "grunt",
+        app_name: "  Grunt  ",
+        app_domain: "Grunt.Dev",
+        app_icon: pngUri,
+      },
+    });
+    expect(initPng.statusCode).toBe(201);
+    const { setup_code } = initPng.json() as { setup_code: string };
+
+    const pendingState = await app.inject({
+      method: "GET",
+      url: `/v1/mcp/install/${setup_code}/state`,
+    });
+    expect(pendingState.statusCode).toBe(200);
+    expect(pendingState.json()).toEqual({
+      status: "pending",
+      agent_identity: "grunt",
+      app_name: "Grunt",
+      app_domain: "grunt.dev",
+      app_icon: pngUri,
+    });
+
+    await deps.pairingTokenStore.claim(setup_code, "acct-brand", "agent_brand_tok", new Date());
+    const claimedState = await app.inject({
+      method: "GET",
+      url: `/v1/mcp/install/${setup_code}/state`,
+    });
+    expect(claimedState.statusCode).toBe(200);
+    expect(claimedState.json()).toEqual({
+      status: "claimed",
+      agent_identity: "grunt",
+      app_name: "Grunt",
+      app_domain: "grunt.dev",
+      app_icon: pngUri,
+    });
+
+    // Deliver the one-time token via /status, then verify /state keeps branding on delivered.
+    const statusRes = await app.inject({
+      method: "GET",
+      url: `/v1/mcp/install/${setup_code}/status`,
+    });
+    expect(statusRes.statusCode).toBe(200);
+    expect(statusRes.json().status).toBe("claimed");
+
+    const deliveredState = await app.inject({
+      method: "GET",
+      url: `/v1/mcp/install/${setup_code}/state`,
+    });
+    expect(deliveredState.statusCode).toBe(200);
+    expect(deliveredState.json()).toEqual({
+      status: "delivered",
+      agent_identity: "grunt",
+      app_name: "Grunt",
+      app_domain: "grunt.dev",
+      app_icon: pngUri,
+    });
+
+    // WebP icon is also accepted and returned intact.
+    const initWebp = await app.inject({
+      method: "POST",
+      url: "/v1/mcp/install/initiate",
+      headers: JSON_HEADERS,
+      payload: {
+        agent_identity: "acme-agent",
+        app_name: "Acme Agent",
+        app_icon: webpUri,
+      },
+    });
+    expect(initWebp.statusCode).toBe(201);
+    const webpCode = (initWebp.json() as { setup_code: string }).setup_code;
+    const webpState = await app.inject({
+      method: "GET",
+      url: `/v1/mcp/install/${webpCode}/state`,
+    });
+    expect(webpState.json()).toEqual({
+      status: "pending",
+      agent_identity: "acme-agent",
+      app_name: "Acme Agent",
+      app_domain: null,
+      app_icon: webpUri,
+    });
+  });
+
+  it("rejects malformed app_name, non-public app_domain, and unsafe or oversized app_icon with 400 invalid_request", async () => {
+    const oversizedPng = Buffer.alloc(32_769);
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(oversizedPng);
+    const validPng = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00]);
+    const validWebp = Buffer.from([
+      0x52, 0x49, 0x46, 0x46, 0x04, 0x00, 0x00, 0x00, 0x57, 0x45, 0x42, 0x50,
+    ]);
+
+    const invalidPayloads: Array<Record<string, unknown>> = [
+      { app_name: "" },
+      { app_name: "   " },
+      { app_name: "a".repeat(41) },
+      { app_name: "Bad\nName" },
+      { app_name: "Bad\u0000Name" },
+      { app_name: "Acme\u0085Tools" },
+      { app_name: "Acme\u009fTools" },
+      { app_domain: "localhost" },
+      { app_domain: "localhost.com" },
+      { app_domain: "127.0.0.1" },
+      { app_domain: "192.168.1.10" },
+      { app_domain: "[::1]" },
+      { app_domain: "https://grunt.dev" },
+      { app_domain: "grunt.dev/icon.png" },
+      { app_domain: "grunt.dev:443" },
+      { app_domain: "grunt.local" },
+      { app_domain: "service.internal" },
+      { app_domain: "grunt" },
+      { app_icon: "https://evil.example/pixel.png" },
+      {
+        app_icon: `data:image/svg+xml;base64,${Buffer.from("<svg onload=alert(1)/>").toString("base64")}`,
+      },
+      {
+        app_icon: `data:text/html;base64,${Buffer.from("<script>alert(1)</script>").toString("base64")}`,
+      },
+      { app_icon: `data:image/png;base64,${oversizedPng.toString("base64")}` },
+      // Spoofed magic bytes (HTML bytes labeled PNG, PNG bytes labeled WebP, WebP bytes labeled PNG)
+      {
+        app_icon: `data:image/png;base64,${Buffer.from("<svg></svg>").toString("base64")}`,
+      },
+      { app_icon: `data:image/webp;base64,${validPng.toString("base64")}` },
+      { app_icon: `data:image/png;base64,${validWebp.toString("base64")}` },
+    ];
+
+    for (const payload of invalidPayloads) {
+      const res = await app.inject({
+        method: "POST",
+        url: "/v1/mcp/install/initiate",
+        headers: JSON_HEADERS,
+        payload,
+      });
+      expect(res.statusCode, `expected 400 for ${JSON.stringify(payload).slice(0, 80)}`).toBe(400);
+      expect(res.json()).toMatchObject({ error: "invalid_request" });
+    }
+
+    // Legacy agent_identity/target callers containing C1 control chars stay accepted at /initiate
+    // (the web client filters control chars when resolving display branding).
+    for (const legacyPayload of [
+      { agent_identity: "Acme\u0085Tools" },
+      { target: "Acme\u0085Tools" },
+    ]) {
+      const legacyRes = await app.inject({
+        method: "POST",
+        url: "/v1/mcp/install/initiate",
+        headers: JSON_HEADERS,
+        payload: legacyPayload,
+      });
+      expect(legacyRes.statusCode).toBe(201);
+    }
+  });
 });

@@ -4,6 +4,15 @@
 
 import { ApiCallError } from "./errors.js";
 
+export interface InstallAppBranding {
+  /** Human-readable app name shown alongside Trusty Squire on /install (1–40 chars). */
+  appName?: string;
+  /** Public DNS hostname used to fetch a cached first-party favicon (e.g. "grunt.dev"). */
+  appDomain?: string;
+  /** Validated PNG or WebP base64 data URI (<= 32 KB) rendered in the partner medallion. */
+  appIcon?: string;
+}
+
 export interface InstallInitiateResponse {
   setup_code: string;
   /** Send the user here to sign in and confirm. */
@@ -17,6 +26,7 @@ export async function installInitiate(
   // The Squire MCP binds its machine token here; apps pass null.
   machineToken: string | null = null,
   fetchImpl: typeof fetch = (input, init) => globalThis.fetch(input, init),
+  branding?: InstallAppBranding,
 ): Promise<InstallInitiateResponse> {
   const res = await fetchImpl(`${apiBaseUrl}/v1/mcp/install/initiate`, {
     method: "POST",
@@ -24,6 +34,9 @@ export async function installInitiate(
     body: JSON.stringify({
       agent_identity: agentIdentity,
       ...(machineToken !== null ? { machine_token: machineToken } : {}),
+      ...(branding?.appName !== undefined ? { app_name: branding.appName } : {}),
+      ...(branding?.appDomain !== undefined ? { app_domain: branding.appDomain } : {}),
+      ...(branding?.appIcon !== undefined ? { app_icon: branding.appIcon } : {}),
     }),
   });
   if (!res.ok)
