@@ -7,7 +7,6 @@ import { detectInstalledAgents, AGENTS, type AgentTarget } from "./agents.js";
 
 export interface InteractiveConfig {
   target: AgentTarget;
-  registryEnabled: boolean;
   consentOperatorInboxOtp?: boolean;
   advancedConfigured: boolean;
 }
@@ -26,7 +25,6 @@ export function summarize(config: InteractiveConfig): void {
   const lines: string[] = [];
   const agentLabel = AGENTS[config.target].display_name;
   lines.push(`${chalk.dim("Agent:        ")}${chalk.bold(agentLabel)}`);
-  lines.push(`${chalk.dim("Registry:     ")}${config.registryEnabled ? "enabled" : "off"}`);
   if (config.consentOperatorInboxOtp === false) {
     lines.push(`${chalk.dim("Email OTP:    ")}off`);
   } else if (config.consentOperatorInboxOtp === true) {
@@ -39,13 +37,11 @@ export function summarize(config: InteractiveConfig): void {
 
 export async function runInteractiveSetup(opts: {
   initialTarget?: AgentTarget;
-  initialRegistryEnabled?: boolean;
 }): Promise<InteractiveConfig> {
   const detected = await detectInstalledAgents();
   const target = opts.initialTarget ?? detected[0]?.target ?? "claude-code";
   return {
     target,
-    registryEnabled: opts.initialRegistryEnabled ?? true,
     advancedConfigured: false,
   };
 }

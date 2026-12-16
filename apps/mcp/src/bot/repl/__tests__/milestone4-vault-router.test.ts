@@ -779,7 +779,6 @@ describe("Milestone 4 — Pluggable VaultProvider Router, Coalesced Unlocks & Un
   ] as const)("refuses %s before invoking even an injected adapter by default", async (provider, ref) => {
     const runner = vi.fn(async () => ({ exitCode: 0, stdout: "[]", stderr: "" }));
     const config = {
-      registryBaseUrl: "https://registry.invalid",
       vaultProviders: {
         "1password": createOnePasswordVaultProvider({ runner }),
         bitwarden: createBitwardenVaultProvider({ runner }),
@@ -939,7 +938,6 @@ describe("Milestone 4 — Pluggable VaultProvider Router, Coalesced Unlocks & Un
 
     const broker = new OperatorBroker({
       enableThirdPartyVaults: true,
-      registryBaseUrl: "https://registry.invalid",
       ceremonyGate: gate,
       ceremonyJournal: journal,
       vaultFetchPolicy: fetchPolicy,
@@ -1599,7 +1597,6 @@ describe("Milestone 4 — Pluggable VaultProvider Router, Coalesced Unlocks & Un
     });
     const noHostBroker = new OperatorBroker({
       enableThirdPartyVaults: true,
-      registryBaseUrl: "https://registry.invalid",
       vaultProviders: { "1password": noHostOp },
     });
     cleanups.push(() => noHostBroker.shutdown());
@@ -1682,7 +1679,6 @@ describe("Milestone 4 — Pluggable VaultProvider Router, Coalesced Unlocks & Un
     };
     const payBroker = new OperatorBroker({
       enableThirdPartyVaults: true,
-      registryBaseUrl: "https://registry.invalid",
       ceremonyJournal: payJournal,
       defaultVaultProvider: "1password",
       vaultProviders: {
@@ -1812,7 +1808,6 @@ describe("Milestone 4 — Pluggable VaultProvider Router, Coalesced Unlocks & Un
     });
     const handbackBroker = new OperatorBroker({
       enableThirdPartyVaults: true,
-      registryBaseUrl: "https://registry.invalid",
       vaultProviders: { "1password": lockedOp },
     });
     cleanups.push(() => handbackBroker.shutdown());
@@ -2078,7 +2073,6 @@ process.exit(1);
     // Default OperatorBroker with NO vaultProviders and NO vaultRevealApprover!
     const defaultBroker = new OperatorBroker({
       enableThirdPartyVaults: true,
-      registryBaseUrl: "https://registry.invalid",
       apiFactory: () => mockApi,
     });
     cleanups.push(() => defaultBroker.shutdown());
@@ -2708,7 +2702,6 @@ process.exit(1);
 
     const normalBroker = new OperatorBroker({
       enableThirdPartyVaults: true,
-      registryBaseUrl: "https://registry.invalid",
       vaultFetchPolicyPath: policyFile,
       apiFactory: () => mockApi,
     });
@@ -2790,7 +2783,6 @@ process.exit(1);
     const bwUpstreamHits: string[] = [];
     const bwBroker = new OperatorBroker({
       enableThirdPartyVaults: true,
-      registryBaseUrl: "https://registry.invalid",
       vaultFetchPolicyPath: policyFile,
       vaultFetchPolicy: new LocalVaultFetchPolicy({
         dnsLookup: async () => [{ address: "93.184.216.34", family: 4 }],
@@ -2905,7 +2897,6 @@ process.exit(1);
     const badPolicyFetchSpy = vi.fn();
     const badPolicyBroker = new OperatorBroker({
       enableThirdPartyVaults: true,
-      registryBaseUrl: "https://registry.invalid",
       vaultFetchPolicyPath: badProviderPolicyFile,
       apiFactory: () =>
         ({
@@ -2959,7 +2950,6 @@ process.exit(1);
     const hostOnlyHits: string[] = [];
     const defaultNoPolicyBroker = new OperatorBroker({
       enableThirdPartyVaults: true,
-      registryBaseUrl: "https://registry.invalid",
       vaultFetchPolicyPath: join(tempDir, "nonexistent-policy.json"),
       apiFactory: () =>
         ({

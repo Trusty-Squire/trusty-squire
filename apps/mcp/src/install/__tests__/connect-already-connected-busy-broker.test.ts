@@ -206,7 +206,6 @@ async function runConnect(): Promise<string> {
       apiBase: "https://api.example.test",
       skipBrowser: false,
       forceRelogin: false,
-      noRegistry: false,
       noInteractive: true,
     });
   } catch {
@@ -244,7 +243,6 @@ it("reports already connected while the broker owns the profile and its browser"
       apiBase: "https://api.example.test",
       skipBrowser: false,
       forceRelogin: false,
-      noRegistry: false,
       noInteractive: true,
     });
   } finally {
@@ -284,7 +282,6 @@ it("prints the same already-connected facts as JSON without changing the human l
       apiBase: "https://api.example.test",
       skipBrowser: false,
       forceRelogin: false,
-      noRegistry: false,
       noInteractive: true,
       json: true,
     });
@@ -354,7 +351,6 @@ it("strips stale Google from informational account.providers when Gmail feed ref
       apiBase: "https://api.example.test",
       skipBrowser: false,
       forceRelogin: false,
-      noRegistry: false,
       noInteractive: true,
       json: true,
     });
@@ -393,7 +389,6 @@ it("still reports on stdout when the run fails before a target is resolved", asy
       apiBase: "https://api.example.test",
       skipBrowser: false,
       forceRelogin: false,
-      noRegistry: false,
       noInteractive: true,
       json: true,
     });

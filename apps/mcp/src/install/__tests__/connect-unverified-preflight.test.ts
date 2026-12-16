@@ -85,7 +85,6 @@ describe("connect unverified preflight", () => {
         apiBase: "https://api.example.test",
         skipBrowser: false,
         forceRelogin: false,
-        noRegistry: false,
         noInteractive: true,
       });
     } finally {

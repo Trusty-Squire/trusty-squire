@@ -177,7 +177,6 @@ describe("OperatorBroker account browser proxy & TRUSTY_SQUIRE_PROXY_URL", () =>
     const receivedProxies: Array<{ proxy?: string; ephemeral?: boolean }> = [];
 
     const broker = new OperatorBroker({
-      registryBaseUrl: "http://unused.test",
       defaultProfileDir: profileDir,
       apiFactory: () => ({ getBrowserProxy }) as unknown as ApiClient,
       squirewrightDriverFactory: async (ctx) => {
@@ -297,7 +296,6 @@ describe("OperatorBroker account browser proxy & TRUSTY_SQUIRE_PROXY_URL", () =>
 
     const receivedProxies: Array<string | undefined> = [];
     const broker = new OperatorBroker({
-      registryBaseUrl: "http://unused.test",
       defaultProfileDir: profileDir,
       apiFactory: () => ({ getBrowserProxy }) as unknown as ApiClient,
       squirewrightDriverFactory: async (ctx) => {
@@ -416,7 +414,6 @@ describe("OperatorBroker account browser proxy & TRUSTY_SQUIRE_PROXY_URL", () =>
     });
 
     const broker = new OperatorBroker({
-      registryBaseUrl: "http://unused.test",
       defaultProfileDir: profileDir,
       apiFactory: () => ({ getBrowserProxy }) as unknown as ApiClient,
     });
@@ -488,7 +485,6 @@ describe("OperatorBroker account browser proxy & TRUSTY_SQUIRE_PROXY_URL", () =>
     });
 
     const broker = new OperatorBroker({
-      registryBaseUrl: "http://unused.test",
       defaultProfileDir: profileDir,
       apiFactory: () => ({ getBrowserProxy }) as unknown as ApiClient,
       squirewrightDriverFactory: async (ctx) =>
@@ -558,7 +554,6 @@ describe("OperatorBroker account browser proxy & TRUSTY_SQUIRE_PROXY_URL", () =>
       });
 
       const broker = new OperatorBroker({
-        registryBaseUrl: "http://unused.test",
         defaultProfileDir: profileDir,
       });
       brokers.push(broker);
@@ -651,7 +646,6 @@ describe("OperatorBroker Gmail OTP live preference enforcement", () => {
     let createdDriver!: SquirewrightDriver;
 
     const broker = new OperatorBroker({
-      registryBaseUrl: "http://unused.test",
       defaultProfileDir: profileDir,
       apiFactory: () => ({ getAccountPreferences }) as unknown as ApiClient,
       squirewrightDriverFactory: async (ctx) => {
@@ -807,7 +801,6 @@ describe("OperatorBroker Gmail OTP live preference enforcement", () => {
     let createdDriver!: SquirewrightDriver;
 
     const broker = new OperatorBroker({
-      registryBaseUrl: "http://unused.test",
       defaultProfileDir: profileDir,
       apiFactory: () => ({ getAccountPreferences }) as unknown as ApiClient,
       squirewrightDriverFactory: async (ctx) => {
@@ -869,7 +862,6 @@ describe("OperatorBroker Gmail OTP live preference enforcement", () => {
     // Now release delayed older rev 4: true -> must NOT undo rev 5 opt-out or read Gmail!
     resolveDelayed({
       preferences: {
-        registry_enabled: false,
         consent_operator_inbox_otp: true,
         revision: 4,
       },

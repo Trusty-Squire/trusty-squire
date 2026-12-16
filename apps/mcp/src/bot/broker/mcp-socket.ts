@@ -3,7 +3,7 @@ import { createConnection, createServer, type Server as NetServer, type Socket }
 import { chmod, lstat, mkdir, unlink } from "node:fs/promises";
 import { dirname } from "node:path";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
-import { ApiClient, playbookBaseUrl, registryBaseUrl } from "../../api-client.js";
+import { ApiClient } from "../../api-client.js";
 import { ApprovalDecisionClaims } from "../../approval-decided-notifier.js";
 import { buildServer, createServerCallAdmission, runBoundedServerCleanup } from "../../server.js";
 import { shutdownDeadlineMs } from "../../server.js";
@@ -122,28 +122,15 @@ export async function listenSharedMcp(
           guard,
           profile,
         );
-        const loadApi = async (session: SessionData | null, callGuard = guard) => {
+        const loadApi = async (session: SessionData | null) => {
           if (!session?.agent_session_token) return null;
-          const client: ApiClient = new ApiClient({
+          return new ApiClient({
             apiBaseUrl: session.api_base_url,
-            registryBaseUrl: registryBaseUrl(),
-            playbookBaseUrl: playbookBaseUrl(),
-            playbookConsent: async (): Promise<boolean> => {
-              const current = await callGuard.bind().catch(() => null);
-              if (current?.account_id !== session.account_id) return false;
-              try {
-                const res = await client.getAccountPreferences({ timeoutMs: 3_000 });
-                return res?.preferences?.registry_enabled === true;
-              } catch {
-                return false;
-              }
-            },
             agentSessionToken: session.agent_session_token,
             agentIdentity: agentId,
             ...(session.account_id ? { accountId: session.account_id } : {}),
             ...(session.machine_token ? { machineToken: session.machine_token } : {}),
           });
-          return client;
         };
         const admission = createServerCallAdmission();
         const connection = new AbortController();

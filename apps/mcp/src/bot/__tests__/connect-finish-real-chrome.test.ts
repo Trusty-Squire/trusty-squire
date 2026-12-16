@@ -1070,13 +1070,13 @@ describe.runIf(process.platform === "linux" && resolveSquirewrightChromeBinary()
         expect(postFinishProcs.websockify.length).toBe(0);
         expect(daemon.exitCode).toBeNull();
         expect((await deps.pairingTokenStore.find(code)).finished_at).toBeInstanceOf(Date);
-        // Fresh install keeps registry contribution OFF (consent_skillify_telemetry: false).
-        expect(await (await openSessionStorage()).read(testAccountId)).toMatchObject({
+        const savedSession = await (await openSessionStorage()).read(testAccountId);
+        expect(savedSession).toMatchObject({
           account_id: testAccountId,
           agent_session_token: expect.any(String),
-          consent_skillify_telemetry: false,
           consent_operator_inbox_otp: true,
         });
+        expect(savedSession).not.toHaveProperty("consent_skillify_telemetry");
         const codex = parseToml(await readFile(join(home, ".codex", "config.toml"), "utf8")) as {
           mcp_servers?: { squire?: { env?: Record<string, string> } };
         };

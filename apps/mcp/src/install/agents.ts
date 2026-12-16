@@ -228,15 +228,13 @@ async function writeJson(filePath: string, data: unknown, signal?: AbortSignal):
 // keeps prior keys (so an omitted flag isn't wiped), which means a removed flag
 // would otherwise linger in a user's config forever — it must be pruned
 // explicitly. Prune here, at the single source of priorEnv, so every agent's
-// merge drops them on the next connect. The old planner and the old global
-// browser proxy setting are both retired.
+// merge drops them on the next connect. The old planner, global browser proxy,
+// and retired playbook registry env keys are dropped here.
 const DEAD_ENV_KEYS: ReadonlySet<string> = new Set([
   "UNIVERSAL_BOT_PREFER_CHEAP",
   "UNIVERSAL_BOT_PROXY_" + "URL",
-]);
-const NON_PERSISTENT_ENV_KEYS: ReadonlySet<string> = new Set([
-  ...DEAD_ENV_KEYS,
   "TRUSTY_SQUIRE_REGISTRY_URL",
+  "ADAPTER_REGISTRY_URL",
 ]);
 
 function priorServerEnv(
@@ -252,7 +250,7 @@ function priorServerEnv(
   }
   const out: Record<string, string> = {};
   for (const [k, v] of Object.entries(prior as Record<string, unknown>)) {
-    if (typeof v === "string" && !NON_PERSISTENT_ENV_KEYS.has(k)) out[k] = v;
+    if (typeof v === "string" && !DEAD_ENV_KEYS.has(k)) out[k] = v;
   }
   return out;
 }

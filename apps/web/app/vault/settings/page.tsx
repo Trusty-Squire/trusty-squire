@@ -50,12 +50,11 @@ interface BrowserProxyState {
 }
 
 interface AccountPreferencesState {
-  registry_enabled: boolean;
   consent_operator_inbox_otp: boolean;
   revision: number;
 }
 
-type PreferenceKey = "registry_enabled" | "consent_operator_inbox_otp";
+type PreferenceKey = "consent_operator_inbox_otp";
 
 function extractConflictPreferences(data: unknown): AccountPreferencesState | null {
   if (data === null || typeof data !== "object") return null;
@@ -63,12 +62,10 @@ function extractConflictPreferences(data: unknown): AccountPreferencesState | nu
   if (prefs === null || typeof prefs !== "object") return null;
   const record = prefs as Record<string, unknown>;
   if (
-    typeof record.registry_enabled === "boolean" &&
     typeof record.consent_operator_inbox_otp === "boolean" &&
     typeof record.revision === "number"
   ) {
     return {
-      registry_enabled: record.registry_enabled,
       consent_operator_inbox_otp: record.consent_operator_inbox_otp,
       revision: record.revision,
     };
@@ -137,7 +134,7 @@ export default function SettingsPage() {
   const proxyCommittedVersionRef = useRef(0);
   const proxyMutationAttemptRef = useRef(0);
 
-  // Playbooks & Verification preferences
+  // Verification preferences
   const [prefsState, setPrefsState] = useState<AccountPreferencesState | null>(null);
   const [prefsSavingKey, setPrefsSavingKey] = useState<PreferenceKey | null>(null);
   const [prefsError, setPrefsError] = useState<string | null>(null);
@@ -255,7 +252,10 @@ export default function SettingsPage() {
     void apiGet<{ preferences: AccountPreferencesState }>("/v1/mcp/install/preferences")
       .then((res) => {
         if (cancelled || prefsCommittedVersionRef.current !== loadPrefsCommittedVersion) return;
-        setPrefsState(res.preferences);
+        setPrefsState({
+          consent_operator_inbox_otp: res.preferences.consent_operator_inbox_otp,
+          revision: res.preferences.revision,
+        });
         if (prefsMutationAttemptRef.current === loadPrefsMutationAttempt) {
           setPrefsError(null);
         }
@@ -273,7 +273,7 @@ export default function SettingsPage() {
           return;
         }
         setPrefsState(null);
-        setPrefsError(errorText(err, "Failed to load playbook and verification settings."));
+        setPrefsError(errorText(err, "Failed to load verification settings."));
       });
 
     void apiGet<WhoamiState>("/v1/auth/whoami")
@@ -475,14 +475,9 @@ export default function SettingsPage() {
       setPrefsSavingKey(key);
       setPrefsError(null);
 
-      const toastMessage =
-        key === "registry_enabled"
-          ? nextValue
-            ? "Playbook publishing enabled."
-            : "Playbook publishing turned off."
-          : nextValue
-            ? "Gmail OTP & verification links enabled."
-            : "Gmail OTP & verification links turned off.";
+      const toastMessage = nextValue
+        ? "Gmail OTP & verification links enabled."
+        : "Gmail OTP & verification links turned off.";
 
       const submitWithRevision = async (expectedRevision: number) =>
         apiPut<{ ok: boolean; revision: number; preferences: AccountPreferencesState }>(
@@ -533,7 +528,10 @@ export default function SettingsPage() {
         }
         if (prefsMutationAttemptRef.current !== opAttempt) return;
         prefsCommittedVersionRef.current += 1;
-        setPrefsState(updated.preferences);
+        setPrefsState({
+          consent_operator_inbox_otp: updated.preferences.consent_operator_inbox_otp,
+          revision: updated.preferences.revision,
+        });
         showToast(toastMessage);
       } catch (err) {
         if (prefsMutationAttemptRef.current !== opAttempt) return;
@@ -1015,11 +1013,11 @@ export default function SettingsPage() {
         </div>
       </section>
 
-      {/* 4. Playbooks & Verification */}
+      {/* 4. Verification */}
       <section className={styles.block} id="preferences" aria-labelledby="preferences-heading">
         <div className={styles.blockHead}>
           <h2 className={styles.blockTitle} id="preferences-heading">
-            Playbooks &amp; Verification
+            Verification
           </h2>
           <span className={styles.blockNote}>
             Account-wide behavior synced across all connected brokers
@@ -1027,45 +1025,6 @@ export default function SettingsPage() {
         </div>
 
         <div className={styles.list}>
-          <div className={`${styles.row} ${styles.prefRow}`}>
-            <div className={styles.rowMain}>
-              <div className={styles.rowCopy}>
-                <div className={styles.rowTitle}>
-                  <span>Playbook publishing</span>
-                  {prefsState?.registry_enabled === true && (
-                    <span className={`${styles.tag} ${styles.tagPay}`}>Enabled</span>
-                  )}
-                  {prefsState?.registry_enabled === false && (
-                    <span className={`${styles.tag} ${styles.tagMuted}`}>Off</span>
-                  )}
-                  {prefsState === null && prefsError === null && (
-                    <span className={`${styles.tag} ${styles.tagMuted}`}>Loading…</span>
-                  )}
-                  {prefsState === null && prefsError !== null && (
-                    <span className={`${styles.tag} ${styles.tagMuted}`}>Unknown</span>
-                  )}
-                </div>
-                <div className={styles.rowSub}>
-                  Allow connected agents to publish sanitized site playbooks. Public playbook
-                  lookup and issue reporting remain available.
-                </div>
-              </div>
-            </div>
-            <div className={styles.rowEnd}>
-              <button
-                type="button"
-                role="switch"
-                className={styles.switchBtn}
-                aria-label="Playbook publishing"
-                aria-checked={prefsState?.registry_enabled === true}
-                disabled={prefsState === null || prefsSavingKey !== null}
-                onClick={() => void togglePreference("registry_enabled")}
-              >
-                <span className={styles.switchThumb} aria-hidden="true" />
-              </button>
-            </div>
-          </div>
-
           <div className={`${styles.row} ${styles.prefRow}`}>
             <div className={styles.rowMain}>
               <div className={styles.rowCopy}>

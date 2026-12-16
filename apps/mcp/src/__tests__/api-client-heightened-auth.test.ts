@@ -19,7 +19,6 @@ describe("ApiClient heightened-auth notification", () => {
     });
     const client = new ApiClient({
       apiBaseUrl: "https://api.test",
-      registryBaseUrl: "https://registry.test",
       agentSessionToken: "machine-session",
       fetch: fetchImpl,
     });
@@ -71,7 +70,6 @@ describe("ApiClient heightened-auth notification", () => {
     });
     const client = new ApiClient({
       apiBaseUrl: "https://api.test",
-      registryBaseUrl: "https://registry.test",
       agentSessionToken: "machine-session",
       fetch: fetchImpl,
     });

@@ -171,8 +171,6 @@ const env = {
     process.env.TRUSTY_SQUIRE_PROFILE_DIR ?? "/home/lunchbox/.trusty-squire/signup-test-profile",
   TRUSTY_SQUIRE_ACCOUNT_ID: process.env.TRUSTY_SQUIRE_ACCOUNT_ID ?? "01KS0BKRYTVE9T9FAQQ31A4MK3",
   TRUSTY_SQUIRE_AGENT_IDENTITY: process.env.TRUSTY_SQUIRE_AGENT_IDENTITY ?? "signup-corpus-5",
-  TRUSTY_SQUIRE_REGISTRY_URL:
-    process.env.TRUSTY_SQUIRE_REGISTRY_URL ?? "https://registry.trustysquire.ai",
   TRUSTY_SQUIRE_SKIP_VERSION_CHECK: "1",
   DRIVE_TRACE_PATH: tracePath,
 };

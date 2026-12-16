@@ -14,7 +14,6 @@ args = []
 
 [mcp_servers.squire.env]
 TRUSTY_SQUIRE_AGENT_IDENTITY = "codex"
-TRUSTY_SQUIRE_REGISTRY_URL = "https://registry.trustysquire.ai"
 ```
 
 On every launch, the wrapper fetches `origin/main`, resets its dedicated

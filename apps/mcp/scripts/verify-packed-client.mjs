@@ -374,7 +374,6 @@ const { generateTotpCode } = await import(path.resolve(repoRoot, "apps/mcp/dist/
 const socketPath = path.join(tmpDir, "broker.sock");
 // Default OperatorBroker with ZERO custom replVaultProviderFactory override!
 const broker = new OperatorBroker({
-  registryBaseUrl: "https://registry.trustysquire.test",
   defaultProfileDir: path.join(tmpDir, "profile"),
   squirewrightHeadless: true,
 });
