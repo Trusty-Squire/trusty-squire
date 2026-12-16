@@ -395,7 +395,6 @@ describe("First-party live.trustysquire.ai WebSocket relay end-to-end (zero clou
 
     const apiClient = new ApiClient({
       apiBaseUrl: api.httpBase,
-      registryBaseUrl: "https://registry.trustysquire.ai",
       agentSessionToken: agent.raw_token,
       machineToken: machine.token,
       accountId: account.id,
