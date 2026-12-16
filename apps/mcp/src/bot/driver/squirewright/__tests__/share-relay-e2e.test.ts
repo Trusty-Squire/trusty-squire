@@ -1,7 +1,9 @@
+import { EventEmitter } from "node:events";
 import { fileURLToPath } from "node:url";
 import type { IncomingMessage } from "node:http";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { WebSocket } from "ws";
+import { DEFAULT_API_BASE_URL } from "@trusty-squire/sdk";
 import {
   DEFAULT_PRODUCTION_SHARE_RELAY_ORIGIN,
   resolveShareRelayUrl,
@@ -129,8 +131,10 @@ function nextMessage(ws: WebSocket, timeoutMs = 3_000): Promise<string> {
 }
 
 describe("First-party live.trustysquire.ai WebSocket relay end-to-end (zero cloudflared)", () => {
-  it("resolves relay URLs cleanly across production, explicit override, and custom/local API bases", () => {
+  it("resolves default CLI/SDK production API origin (trusty-squire-api.fly.dev) to wss://live.trustysquire.ai/v1/share/relay", async () => {
+    expect(DEFAULT_API_BASE_URL).toBe("https://trusty-squire-api.fly.dev");
     expect(resolveShareRelayUrl({})).toBe(DEFAULT_PRODUCTION_SHARE_RELAY_ORIGIN);
+    expect(resolveShareRelayUrl({}, DEFAULT_API_BASE_URL)).toBe("https://live.trustysquire.ai");
     expect(resolveShareRelayUrl({}, "https://api.trustysquire.ai")).toBe(
       "https://live.trustysquire.ai",
     );
@@ -153,9 +157,77 @@ describe("First-party live.trustysquire.ai WebSocket relay end-to-end (zero clou
     expect(toRelayWebSocketUrl("http://127.0.0.1:43210")).toBe(
       "ws://127.0.0.1:43210/v1/share/relay",
     );
+
+    // Prove an unconfigured ShareGateway given the default CLI apiBase opens wss://live.trustysquire.ai/v1/share/relay
+    // and sends structured registration metadata (no HTML payload).
+    const openedTargets: Array<{ url: string; headers: Record<string, string>; sent: string[] }> = [];
+    const gateway = new ShareGateway({
+      env: { PATH: "" },
+      relayOptions: {
+        pingIntervalMs: 0,
+        createWebSocket: (url, wsOpts) => {
+          const sent: string[] = [];
+          openedTargets.push({ url, headers: wsOpts.headers, sent });
+          const fakeWs = Object.assign(new EventEmitter(), {
+            readyState: WebSocket.OPEN as number,
+            bufferedAmount: 0,
+            send: (data: string) => {
+              sent.push(data);
+              const parsed = JSON.parse(data) as { relay?: string };
+              if (parsed.relay === "register") {
+                queueMicrotask(() => {
+                  fakeWs.emit(
+                    "message",
+                    JSON.stringify({
+                      relay: "ready",
+                      ticket: "fake_live_ticket_1234567890",
+                      url: "https://live.trustysquire.ai/s/fake_live_ticket_1234567890/",
+                    }),
+                  );
+                });
+              }
+            },
+            close: () => {
+              fakeWs.readyState = WebSocket.CLOSED;
+              fakeWs.emit("close", 1000, Buffer.alloc(0));
+            },
+            terminate: () => {
+              fakeWs.readyState = WebSocket.CLOSED;
+              fakeWs.emit("close", 1006, Buffer.alloc(0));
+            },
+            ping: () => undefined,
+          });
+          queueMicrotask(() => fakeWs.emit("open"));
+          return fakeWs as unknown as WebSocket;
+        },
+      },
+    });
+    cleanups.push(() => gateway.close());
+
+    const handle = await gateway.registerShare({
+      token: "unused-local-token-1234567890",
+      html: "<script>never-sent</script>",
+      handoffBaseUrl: "https://trustysquire.ai",
+      relayAuth: {
+        kind: "ceremony",
+        setupCode: "setup_code_123",
+        handoffCapability: "cap_secret_456",
+        apiBase: DEFAULT_API_BASE_URL,
+      },
+      onViewerConnected: () => undefined,
+    });
+    expect(openedTargets).toHaveLength(1);
+    expect(openedTargets[0]!.url).toBe("wss://live.trustysquire.ai/v1/share/relay");
+    expect(openedTargets[0]!.headers["x-setup-code"]).toBe("setup_code_123");
+    expect(openedTargets[0]!.headers["x-handoff-capability"]).toBe("cap_secret_456");
+    const registerPayload = JSON.parse(openedTargets[0]!.sent[0]!) as Record<string, unknown>;
+    expect(registerPayload.relay).toBe("register");
+    expect(registerPayload.html).toBeUndefined();
+    expect(handle.url).toBe("https://live.trustysquire.ai/s/fake_live_ticket_1234567890/");
+    handle.unregister();
   });
 
-  it("ceremony (/c/:shortCode) registers via outbound ShareRelay with zero cloudflared, swaps ticket->cookie, relays frames + input, and completes /handoff", async () => {
+  it("ceremony (/c/:shortCode) registers via outbound ShareRelay with zero cloudflared, redirects slashless URLs before redemption, serves shipped viewer, swaps ticket->cookie, relays frames + input, and completes /handoff", async () => {
     const api = await startRealApiRelay({
       relayPublicOrigin: "https://live.trustysquire.ai",
       flyMachineId: "e82d93a1f04c81",
@@ -203,7 +275,7 @@ describe("First-party live.trustysquire.ai WebSocket relay end-to-end (zero clou
         });
         activeShareHandle = await gateway.registerShare({
           token: "unused-local-token-1234567890",
-          html: "<!doctype html><html><body>ceremony-relay-share</body></html>",
+          html: "<!doctype html><html><body>ignored-broker-html</body></html>",
           handoffBaseUrl: shareOpts?.handoffBaseUrl ?? "https://trustysquire.ai",
           ...(shareOpts?.relayAuth !== undefined ? { relayAuth: shareOpts.relayAuth } : {}),
           ...(shareOpts?.ttlMs !== undefined ? { ttlMs: shareOpts.ttlMs } : {}),
@@ -284,11 +356,19 @@ describe("First-party live.trustysquire.ai WebSocket relay end-to-end (zero clou
 
     const ticket = upstreamLocation.split("/s/")[1]!.replace(/\/$/, "");
 
-    // 4. HEAD does not burn ticket; first GET swaps ticket for cookie; replay returns 410.
+    // 4. HEAD does not burn ticket; slashless GET redirects 302 before redemption;
+    //    GET /s/<ticket>/ serves the shipped viewer and swaps ticket for cookie; replay returns 410.
     expect((await fetch(`${api.httpBase}/s/${ticket}/`, { method: "HEAD" })).status).toBe(405);
+    const slashlessRes = await fetch(`${api.httpBase}/s/${ticket}`, { redirect: "manual" });
+    expect(slashlessRes.status).toBe(302);
+    expect(slashlessRes.headers.get("location")).toBe(`/s/${ticket}/`);
+    expect(slashlessRes.headers.get("set-cookie")).toBeNull();
+
     const pageRes = await fetch(`${api.httpBase}/s/${ticket}/`);
     expect(pageRes.status).toBe(200);
-    expect(await pageRes.text()).toContain("ceremony-relay-share");
+    const viewerHtml = await pageRes.text();
+    expect(viewerHtml).toContain('data-handoff-base="https://trustysquire.ai"');
+    expect(viewerHtml).not.toContain("ignored-broker-html");
     const cookiePair = (pageRes.headers.get("set-cookie") ?? "").split(";")[0]!;
     expect(cookiePair.startsWith(`${SHARE_SESSION_COOKIE_NAME}=`)).toBe(true);
     expect((await fetch(`${api.httpBase}/s/${ticket}/`)).status).toBe(410);
@@ -331,7 +411,15 @@ describe("First-party live.trustysquire.ai WebSocket relay end-to-end (zero clou
     );
     expect(viewerEvents.reqUrl).toBe(rotatedQuery);
 
-    // 6. Publish handoff URL and verify single-use /s/<ticket>/handoff 302 redirect.
+    // 6. Handoff returns 404 before publish; after publish, redirects 302 once and stays 410.
+    expect(
+      (
+        await fetch(`${api.httpBase}/s/${ticket}/handoff`, {
+          headers: { cookie: cookiePair },
+          redirect: "manual",
+        })
+      ).status,
+    ).toBe(404);
     const handoffTarget = "https://trustysquire.ai/install/channels?handoff=ceremony_tok_123";
     expect(activeShareHandle!.publishHandoff(handoffTarget)).toBe(true);
     await new Promise((r) => setTimeout(r, 30));
@@ -415,7 +503,7 @@ describe("First-party live.trustysquire.ai WebSocket relay end-to-end (zero clou
       startShare: async () => {
         handle = await gateway.registerShare({
           token: "unused-takeover-token-123456",
-          html: "<!doctype html><html><body>takeover-relay-viewer</body></html>",
+          html: "<!doctype html><html><body>ignored-takeover-html</body></html>",
           relayAuth: {
             kind: "session",
             agentSessionToken: agent.raw_token,
@@ -472,7 +560,9 @@ describe("First-party live.trustysquire.ai WebSocket relay end-to-end (zero clou
     const ticket = redirectedUrl.split("/s/")[1]!.replace(/\/$/, "");
     const pageRes = await fetch(`${api.httpBase}/s/${ticket}/`);
     expect(pageRes.status).toBe(200);
-    expect(await pageRes.text()).toContain("takeover-relay-viewer");
+    const pageHtml = await pageRes.text();
+    expect(pageHtml).toContain('new URL("stream", location.href)');
+    expect(pageHtml).not.toContain("ignored-takeover-html");
     const shareCookie = (pageRes.headers.get("set-cookie") ?? "").split(";")[0]!;
 
     const viewerWs = new WebSocket(`${api.wsBase}/s/${ticket}/stream`, {
@@ -488,7 +578,7 @@ describe("First-party live.trustysquire.ai WebSocket relay end-to-end (zero clou
     await vi.waitFor(() => expect(receivedInputs).toContain(keyInput));
   });
 
-  it("auto-reconnects when the broker<->relay WS drops before viewer redemption and rotates the URL via onTunnelRecovered", async () => {
+  it("auto-reconnects when the broker<->relay WS drops before GET redemption, and refuses rotation if relay drops AFTER GET redemption and BEFORE viewer WS opens", async () => {
     const firstServer = await startRealApiRelay();
     const sharedDeps = firstServer.deps;
     const pinnedPort = firstServer.port;
@@ -520,7 +610,7 @@ describe("First-party live.trustysquire.ai WebSocket relay end-to-end (zero clou
 
     const handle = await gateway.registerShare({
       token: "unused-local-reconnect-123456",
-      html: "<!doctype html><html><body>reconnected-viewer</body></html>",
+      html: "<!doctype html><html><body>ignored</body></html>",
       relayAuth: {
         kind: "session",
         agentSessionToken: agent.raw_token,
@@ -541,34 +631,40 @@ describe("First-party live.trustysquire.ai WebSocket relay end-to-end (zero clou
     const initialUrl = handle.url;
     expect(initialUrl).toMatch(new RegExp(`^http://127\\.0\\.0\\.1:${pinnedPort}/s/[A-Za-z0-9_-]+/$`));
 
-    // Simulate relay restart / network drop while share is still unredeemed.
+    // 1. Drop relay BEFORE any viewer GET redemption -> rotates cleanly via onTunnelRecovered.
     await firstServer.app.close();
-    const restartedServer = await startRealApiRelay({
+    const secondServer = await startRealApiRelay({
       port: pinnedPort,
       deps: sharedDeps,
     });
 
-    // RelayShareClient automatically reconnects, allocates a fresh ticket, and notifies onTunnelRecovered.
     await vi.waitFor(() => expect(recoveredUrls).toHaveLength(1), { timeout: 4_000 });
     expect(diedCount).toBe(0);
     const recoveredUrl = recoveredUrls[0]!;
     expect(recoveredUrl).not.toBe(initialUrl);
     expect(handle.url).toBe(recoveredUrl);
-
-    // Old ticket returns 404; new ticket opens cleanly and streams frames.
     expect((await fetch(initialUrl)).status).toBe(404);
+
+    // 2. Viewer redeems recoveredUrl via GET (receives cookie), but does NOT open viewer WS yet.
     const pageRes = await fetch(recoveredUrl);
     expect(pageRes.status).toBe(200);
-    expect(await pageRes.text()).toContain("reconnected-viewer");
-    const cookiePair = (pageRes.headers.get("set-cookie") ?? "").split(";")[0]!;
+    expect((pageRes.headers.get("set-cookie") ?? "").startsWith(`${SHARE_SESSION_COOKIE_NAME}=`)).toBe(
+      true,
+    );
+    // Allow the broker to process `{ relay: "ticket_redeemed" }`.
+    await new Promise((r) => setTimeout(r, 40));
 
-    const ticket = recoveredUrl.split("/s/")[1]!.replace(/\/$/, "");
-    const viewerWs = new WebSocket(`${restartedServer.wsBase}/s/${ticket}/stream`, {
-      headers: { origin: restartedServer.httpBase, cookie: cookiePair },
+    // 3. Relay drops in the window AFTER GET redemption and BEFORE viewer WS opens ->
+    //    broker MUST NOT rotate the redeemed URL; it must call onTunnelDied instead.
+    await secondServer.app.close();
+    await startRealApiRelay({
+      port: pinnedPort,
+      deps: sharedDeps,
     });
-    cleanups.push(() => viewerWs.terminate());
-    const framePromise = nextMessage(viewerWs);
-    await waitForOpen(viewerWs);
-    expect(await framePromise).toBe(JSON.stringify({ type: "frame", data: "post-reconnect-frame" }));
+
+    await vi.waitFor(() => expect(diedCount).toBe(1), { timeout: 4_000 });
+    await new Promise((r) => setTimeout(r, 150));
+    expect(recoveredUrls).toHaveLength(1);
+    expect(handle.url).toBe(recoveredUrl);
   });
 });

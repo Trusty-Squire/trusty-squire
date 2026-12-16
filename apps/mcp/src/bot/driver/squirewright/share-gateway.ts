@@ -628,7 +628,6 @@ export class ShareGateway {
         ...(this.relayOptions ?? {}),
         relayUrl,
         auth: route.relayAuth,
-        html: route.html,
         ...(route.handoffBaseUrl !== undefined ? { handoffBaseUrl: route.handoffBaseUrl } : {}),
         ...(route.ttlMs !== undefined ? { ttlMs: route.ttlMs } : {}),
         validateHandoffUrl: validateFixedChannelsHandoffUrl,

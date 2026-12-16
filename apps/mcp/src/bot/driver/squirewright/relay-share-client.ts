@@ -6,10 +6,10 @@
 // `RegisteredShareHandle` + `WebSocket` viewer interface `LiveShareSession`
 // consumes.
 //
-// If the broker<->relay WebSocket drops before a viewer has ever redeemed the
-// ticket, automatically reconnects with bounded backoff, rotates to the new
-// ticket URL, and invokes `onTunnelRecovered(newUrl)` so `/c/<code>` and
-// `/t/<attemptId>` stay seamlessly updated.
+// If the broker<->relay WebSocket drops BEFORE the relay signals ticket
+// redemption (`ticket_redeemed` / `viewer_open`), automatically reconnects with
+// bounded backoff, rotates to the new ticket URL, and invokes
+// `onTunnelRecovered(newUrl)` so `/c/<code>` and `/t/<attemptId>` stay updated.
 
 import { EventEmitter } from "node:events";
 import type { IncomingMessage } from "node:http";
@@ -23,8 +23,15 @@ const DEFAULT_CONNECT_TIMEOUT_MS = 15_000;
 const DEFAULT_RECONNECT_BASE_DELAY_MS = 250;
 const DEFAULT_RECONNECT_MAX_ATTEMPTS = 5;
 const DEFAULT_PING_INTERVAL_MS = 20_000;
+const DEFAULT_MAX_BROKER_FRAME_BUFFERED_BYTES = 1_000_000;
+const DEFAULT_MAX_BROKER_HARD_BUFFERED_BYTES = 4 * 1024 * 1024;
 const MAX_RELAY_WS_PAYLOAD_BYTES = 20 * 1024 * 1024;
+
+// All production Trusty Squire API origins (including the CLI/SDK default
+// `trusty-squire-api.fly.dev`) map to the dedicated `live.trustysquire.ai`
+// relay host.
 const PRODUCTION_API_HOSTS = new Set([
+  "trusty-squire-api.fly.dev",
   "api.trustysquire.ai",
   "trustysquire.ai",
   "live.trustysquire.ai",
@@ -49,12 +56,18 @@ export interface RelayClientTuningOptions {
   readonly reconnectBaseDelayMs?: number;
   readonly reconnectMaxAttempts?: number;
   readonly pingIntervalMs?: number;
+  readonly maxBrokerFrameBufferedBytes?: number;
+  readonly maxBrokerHardBufferedBytes?: number;
+  /** Test seam for observing or intercepting the outbound WebSocket target URL. */
+  readonly createWebSocket?: (
+    url: string,
+    opts: { headers: Record<string, string>; maxPayload: number },
+  ) => WebSocket;
 }
 
 export interface RelayShareRegistrationOptions extends RelayClientTuningOptions {
   readonly relayUrl: string;
   readonly auth: ShareRelayAuth;
-  readonly html: string;
   readonly handoffBaseUrl?: string;
   readonly ttlMs?: number;
   readonly validateHandoffUrl: (candidate: string, handoffBaseUrl: string | undefined) => string | null;
@@ -75,7 +88,8 @@ export interface RelayRegisteredShareHandle {
 /**
  * Resolve the HTTP(S)/WS(S) base origin for the first-party share relay:
  * 1. Explicit `TRUSTY_SQUIRE_SHARE_RELAY_URL` env override.
- * 2. Production API (`api.trustysquire.ai` / `trustysquire.ai` / unset) -> `https://live.trustysquire.ai`.
+ * 2. Production API (`trusty-squire-api.fly.dev`, `api.trustysquire.ai`,
+ *    `trustysquire.ai`, `live.trustysquire.ai`, or unset) -> `https://live.trustysquire.ai`.
  * 3. Custom / local `apiBase` (`routeApiBase` or `TRUSTY_SQUIRE_API_BASE` / `TRUSTY_SQUIRE_API_URL`) -> that origin.
  */
 export function resolveShareRelayUrl(
@@ -171,6 +185,17 @@ function dataArgToUtf8(data: unknown): string {
   return String(data);
 }
 
+function isDroppableFramePayload(data: string): boolean {
+  if (!data.includes('"frame"')) return false;
+  if (/^\s*\{\s*"type"\s*:\s*"frame"\b/.test(data)) return true;
+  try {
+    const parsed = JSON.parse(data) as { type?: unknown };
+    return parsed?.type === "frame";
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Adapts a relayed viewer connection (`connId` over the broker's outbound
  * relay WebSocket) into the `ws.WebSocket` surface `LiveShareSession` expects.
@@ -181,6 +206,8 @@ class RelayViewerSocketAdapter extends EventEmitter {
   constructor(
     readonly connId: string,
     private readonly getBufferedAmount: () => number,
+    private readonly maxFrameBufferedBytes: number,
+    private readonly maxHardBufferedBytes: number,
     private readonly sendToViewer: (connId: string, data: string) => void,
     private readonly closeViewerOnRelay: (connId: string, code: number, reason: string) => void,
   ) {
@@ -196,8 +223,18 @@ class RelayViewerSocketAdapter extends EventEmitter {
       cb?.(new Error("WebSocket is not open"));
       return;
     }
+    const text = dataArgToUtf8(data);
+    const buffered = this.getBufferedAmount();
+    if (buffered >= this.maxFrameBufferedBytes && isDroppableFramePayload(text)) {
+      cb?.();
+      return;
+    }
+    if (buffered + Buffer.byteLength(text, "utf8") > this.maxHardBufferedBytes) {
+      cb?.(new Error("share_relay_backpressure"));
+      return;
+    }
     try {
-      this.sendToViewer(this.connId, dataArgToUtf8(data));
+      this.sendToViewer(this.connId, text);
       cb?.();
     } catch (err) {
       cb?.(err instanceof Error ? err : new Error(String(err)));
@@ -250,11 +287,11 @@ interface ConnectedRelayLeg {
 async function connectAndRegisterLeg(params: {
   wsUrl: string;
   headers: Record<string, string>;
-  html: string;
   handoffBaseUrl?: string;
   ttlMs?: number;
   connectTimeoutMs: number;
   signal?: AbortSignal;
+  createWebSocket?: RelayClientTuningOptions["createWebSocket"];
 }): Promise<ConnectedRelayLeg> {
   if (params.signal?.aborted) {
     throw params.signal.reason ?? new Error("share_aborted");
@@ -262,10 +299,16 @@ async function connectAndRegisterLeg(params: {
 
   return await new Promise<ConnectedRelayLeg>((resolve, reject) => {
     let settled = false;
-    const ws = new WebSocket(params.wsUrl, {
-      headers: params.headers,
-      maxPayload: MAX_RELAY_WS_PAYLOAD_BYTES,
-    });
+    const ws =
+      params.createWebSocket !== undefined
+        ? params.createWebSocket(params.wsUrl, {
+            headers: params.headers,
+            maxPayload: MAX_RELAY_WS_PAYLOAD_BYTES,
+          })
+        : new WebSocket(params.wsUrl, {
+            headers: params.headers,
+            maxPayload: MAX_RELAY_WS_PAYLOAD_BYTES,
+          });
 
     const cleanup = (): void => {
       clearTimeout(timer);
@@ -329,10 +372,11 @@ async function connectAndRegisterLeg(params: {
 
     const onOpen = (): void => {
       try {
+        // Send only structured registration metadata; the relay renders the
+        // shipped `share.html` viewer template server-side.
         ws.send(
           JSON.stringify({
             relay: "register",
-            html: params.html,
             ...(params.handoffBaseUrl !== undefined
               ? { handoffBaseUrl: params.handoffBaseUrl }
               : {}),
@@ -413,21 +457,33 @@ export async function openRelayShareSession(
     opts.reconnectMaxAttempts ?? DEFAULT_RECONNECT_MAX_ATTEMPTS,
   );
   const pingIntervalMs = Math.max(0, opts.pingIntervalMs ?? DEFAULT_PING_INTERVAL_MS);
+  const maxBrokerFrameBufferedBytes = Math.max(
+    1,
+    opts.maxBrokerFrameBufferedBytes ?? DEFAULT_MAX_BROKER_FRAME_BUFFERED_BYTES,
+  );
+  const maxBrokerHardBufferedBytes = Math.max(
+    maxBrokerFrameBufferedBytes,
+    opts.maxBrokerHardBufferedBytes ?? DEFAULT_MAX_BROKER_HARD_BUFFERED_BYTES,
+  );
 
   const initial = await connectAndRegisterLeg({
     wsUrl,
     headers,
-    html: opts.html,
     ...(opts.handoffBaseUrl !== undefined ? { handoffBaseUrl: opts.handoffBaseUrl } : {}),
     ...(opts.ttlMs !== undefined ? { ttlMs: opts.ttlMs } : {}),
     connectTimeoutMs,
     ...(opts.signal !== undefined ? { signal: opts.signal } : {}),
+    ...(opts.createWebSocket !== undefined ? { createWebSocket: opts.createWebSocket } : {}),
   });
 
   let activeWs: WebSocket | null = initial.ws;
+  let brokerPendingSendBytes = 0;
   let currentTicket = initial.ticket;
   let currentUrl = initial.url;
-  let hasViewerOpened = false;
+  // Set on EITHER `ticket_redeemed` (first GET /s/:ticket/) OR `viewer_open`
+  // so a relay drop after GET redemption and before viewer WS upgrade never
+  // rotates the already-redeemed share URL.
+  let ticketRedeemed = false;
   let activeViewer: RelayViewerSocketAdapter | null = null;
   let pendingHandoffUrl: string | null = null;
   let unregistered = false;
@@ -449,9 +505,15 @@ export async function openRelayShareSession(
   const sendBrokerJson = (payload: Record<string, unknown>): void => {
     const ws = activeWs;
     if (ws === null || ws.readyState !== WebSocket.OPEN) return;
+    const wire = JSON.stringify(payload);
+    const wireBytes = Buffer.byteLength(wire, "utf8");
+    brokerPendingSendBytes += wireBytes;
     try {
-      ws.send(JSON.stringify(payload));
+      ws.send(wire, () => {
+        brokerPendingSendBytes = Math.max(0, brokerPendingSendBytes - wireBytes);
+      });
     } catch {
+      brokerPendingSendBytes = Math.max(0, brokerPendingSendBytes - wireBytes);
       // Ignore send errors on closing socket.
     }
   };
@@ -484,7 +546,7 @@ export async function openRelayShareSession(
 
   const attemptReconnect = async (): Promise<void> => {
     for (let attempt = 1; attempt <= reconnectMaxAttempts; attempt += 1) {
-      if (unregistered || hasViewerOpened) return;
+      if (unregistered || ticketRedeemed) return;
       const delayMs = reconnectBaseDelayMs * Math.pow(2, attempt - 1);
       await new Promise<void>((resolve) => {
         reconnectTimer = setTimeout(() => {
@@ -493,18 +555,18 @@ export async function openRelayShareSession(
         }, delayMs);
         reconnectTimer.unref();
       });
-      if (unregistered || hasViewerOpened) return;
+      if (unregistered || ticketRedeemed) return;
       try {
         const nextLeg = await connectAndRegisterLeg({
           wsUrl,
           headers,
-          html: opts.html,
           ...(opts.handoffBaseUrl !== undefined ? { handoffBaseUrl: opts.handoffBaseUrl } : {}),
           ...(opts.ttlMs !== undefined ? { ttlMs: opts.ttlMs } : {}),
           connectTimeoutMs,
           signal: reconnectAbort.signal,
+          ...(opts.createWebSocket !== undefined ? { createWebSocket: opts.createWebSocket } : {}),
         });
-        if (unregistered) {
+        if (unregistered || ticketRedeemed) {
           try {
             nextLeg.ws.close(1000, "share_stopped");
           } catch {
@@ -513,6 +575,7 @@ export async function openRelayShareSession(
           return;
         }
         activeWs = nextLeg.ws;
+        brokerPendingSendBytes = 0;
         currentTicket = nextLeg.ticket;
         currentUrl = nextLeg.url;
         bindBrokerSocket(nextLeg.ws);
@@ -551,8 +614,13 @@ export async function openRelayShareSession(
       }
 
       const kind = msg.relay;
+      if (kind === "ticket_redeemed") {
+        ticketRedeemed = true;
+        return;
+      }
+
       if (kind === "viewer_open" && typeof msg.connId === "string" && msg.connId.length > 0) {
-        hasViewerOpened = true;
+        ticketRedeemed = true;
         const prior = activeViewer;
         if (prior !== null) {
           activeViewer = null;
@@ -560,7 +628,9 @@ export async function openRelayShareSession(
         }
         const adapter = new RelayViewerSocketAdapter(
           msg.connId,
-          () => activeWs?.bufferedAmount ?? 0,
+          () => Math.max(activeWs?.bufferedAmount ?? 0, brokerPendingSendBytes),
+          maxBrokerFrameBufferedBytes,
+          maxBrokerHardBufferedBytes,
           (connId, data) => {
             sendBrokerJson({ relay: "to_viewer", connId, data });
           },
@@ -615,7 +685,7 @@ export async function openRelayShareSession(
       }
       if (unregistered) return;
 
-      if (!hasViewerOpened && reconnectMaxAttempts > 0) {
+      if (!ticketRedeemed && reconnectMaxAttempts > 0) {
         void attemptReconnect();
         return;
       }

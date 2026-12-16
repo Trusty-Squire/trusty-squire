@@ -5,16 +5,24 @@
 // WebSocket to `WSS /v1/share/relay`. Viewers connect strictly on first-party
 // `*.trustysquire.ai` via:
 //   - HEAD /s/:ticket, HEAD /s/:ticket/    -> 405 Method Not Allowed (anti-previewer)
-//   - GET  /s/:ticket, GET  /s/:ticket/    -> single-use ticket -> HttpOnly SameSite=Strict cookie swap
-//   - GET  /s/:ticket/handoff              -> cookie-authenticated single-use 302 to /install/channels
+//   - GET  /s/:ticket                      -> 302 redirect to /s/:ticket/ before redemption
+//   - GET  /s/:ticket/                     -> single-use ticket -> HttpOnly SameSite=Strict cookie swap
+//   - GET  /s/:ticket/handoff              -> cookie-authenticated single-use 302 to published /install/channels
 //   - WSS  /s/:ticket/stream               -> strict Origin + cookie check, single controlling viewer
 //
-// In multi-machine Fly deployments (`FLY_MACHINE_ID`), tickets are prefixed
-// with `<flyMachineId>.<random>` and non-owning instances reply with
-// `fly-replay: instance=<ownerId>` on HTTP and WebSocket upgrades so Fly's
-// edge routes the viewer straight to the machine holding the broker socket.
+// Security invariants:
+// - The relay serves ONLY the shipped `share.html` viewer template with
+//   validated trusted `handoffBaseUrl` metadata — never broker-supplied HTML.
+// - Session capacity is reserved at broker upgrade (bounding pending
+//   unregistered sockets too) and released on every exit path.
+// - Outbound send buffers are bounded on both viewer and broker legs so
+//   stalled consumers cannot accumulate unbounded memory.
+// - In multi-machine Fly deployments (`FLY_MACHINE_ID`), tickets are prefixed
+//   with `<flyMachineId>.<random>` and non-owning instances reply with
+//   `fly-replay: instance=<ownerId>` on HTTP and WebSocket upgrades.
 
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
+import { readFileSync } from "node:fs";
 import type { IncomingMessage } from "node:http";
 import type { Duplex } from "node:stream";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
@@ -28,8 +36,10 @@ import { HANDOFF_CAPABILITY_HEADER } from "./mcp-install.js";
 export const SHARE_SESSION_COOKIE_NAME = "ts_share_session";
 export const SETUP_CODE_HEADER = "x-setup-code";
 export const DEFAULT_PRODUCTION_RELAY_ORIGIN = "https://live.trustysquire.ai";
-export const MAX_RELAY_HTML_BYTES = 256 * 1024;
 export const MAX_RELAY_WS_PAYLOAD_BYTES = 20 * 1024 * 1024;
+export const DEFAULT_MAX_VIEWER_FRAME_BUFFERED_BYTES = 1_000_000;
+export const DEFAULT_MAX_VIEWER_HARD_BUFFERED_BYTES = 4 * 1024 * 1024;
+export const DEFAULT_MAX_BROKER_BUFFERED_BYTES = 4 * 1024 * 1024;
 
 const DEFAULT_MAX_CONCURRENT_SESSIONS = 500;
 const DEFAULT_MAX_SESSIONS_PER_PRINCIPAL = 10;
@@ -42,6 +52,11 @@ const RELAY_TICKET_RE = /^(?:([0-9a-f]{14})\.)?[A-Za-z0-9_-]{16,128}$/;
 const STREAM_PATH_RE = /^\/s\/((?:[0-9a-f]{14}\.)?[A-Za-z0-9_-]{16,128})\/stream$/;
 const TRUSTYSQUIRE_HOST_RE = /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)*trustysquire\.ai$/;
 
+const SHIPPED_VIEWER_HTML_TEMPLATE = readFileSync(
+  new URL("../../../mcp/assets/operate/share.html", import.meta.url),
+  "utf8",
+);
+
 export interface ShareRelayOptions {
   readonly deps: ApiDeps;
   /** Override public origin emitted in `ready` URLs (defaults to SHARE_RELAY_PUBLIC_ORIGIN / https://live.trustysquire.ai in prod / incoming host in dev). */
@@ -50,14 +65,22 @@ export interface ShareRelayOptions {
   readonly defaultHandoffBaseUrl?: string;
   /** Override `FLY_MACHINE_ID` for deterministic multi-machine `fly-replay` tests. */
   readonly flyMachineId?: string;
-  /** Max total concurrent relay sessions on this instance (default 500). */
+  /** Max total concurrent relay connections (pending + registered) on this instance (default 500). */
   readonly maxConcurrentSessions?: number;
-  /** Max concurrent relay sessions per authenticated principal (default 10). */
+  /** Max concurrent relay connections (pending + registered) per authenticated principal (default 10). */
   readonly maxSessionsPerPrincipal?: number;
   /** Timeout waiting for `{ relay: "register" }` after broker WS upgrade (default 10s). */
   readonly registerTimeoutMs?: number;
   /** WebSocket ping/pong keepalive cadence in ms (default 20s; `0` disables). */
   readonly pingIntervalMs?: number;
+  /** Drop transient `"frame"` writes when viewer `bufferedAmount` reaches this bound (default 1 MB). */
+  readonly maxViewerFrameBufferedBytes?: number;
+  /** Close stalled viewer when `bufferedAmount + byteLen` exceeds this bound (default 4 MB). */
+  readonly maxViewerHardBufferedBytes?: number;
+  /** Drop/close `from_viewer` writes when broker `bufferedAmount` reaches this bound (default 4 MB). */
+  readonly maxBrokerBufferedBytes?: number;
+  /** Optional viewer HTML template override (defaults to shipped `apps/mcp/assets/operate/share.html`). */
+  readonly viewerHtmlTemplate?: string;
 }
 
 type BrokerAuthResult =
@@ -77,6 +100,7 @@ interface ActiveViewer {
   readonly ws: WebSocket;
   isAlive: boolean;
   closeNotified: boolean;
+  pendingSendBytes: number;
 }
 
 interface RelaySession {
@@ -88,11 +112,13 @@ interface RelaySession {
   readonly handoffBaseUrl: string;
   readonly cookieSecret: string;
   readonly expiresAtMs: number;
+  readonly releaseReservation: () => void;
   expiryTimer: ReturnType<typeof setTimeout> | null;
   ticketConsumed: boolean;
   handoffTargetUrl: string | null;
   handoffConsumed: boolean;
   activeViewer: ActiveViewer | null;
+  brokerPendingSendBytes: number;
   tornDown: boolean;
 }
 
@@ -155,6 +181,22 @@ function sanitizeCloseReason(reason: unknown): string {
   const buf = Buffer.from(reason, "utf8");
   if (buf.length <= 123) return reason;
   return buf.subarray(0, 123).toString("utf8");
+}
+
+function isDroppableFramePayload(data: string): boolean {
+  if (!data.includes('"frame"')) return false;
+  if (/^\s*\{\s*"type"\s*:\s*"frame"\b/.test(data)) return true;
+  try {
+    const parsed = JSON.parse(data) as { type?: unknown };
+    return parsed?.type === "frame";
+  } catch {
+    return false;
+  }
+}
+
+function renderShippedViewerHtml(template: string, handoffBaseUrl: string): string {
+  const safeBase = handoffBaseUrl.trim().replaceAll('"', "&quot;");
+  return template.replace("__SQUIRE_HANDOFF_BASE__", safeBase);
 }
 
 function writeRawHttpError(
@@ -347,6 +389,19 @@ export async function registerShareRelayRoutes(
   );
   const registerTimeoutMs = Math.max(100, opts.registerTimeoutMs ?? DEFAULT_REGISTER_TIMEOUT_MS);
   const pingIntervalMs = Math.max(0, opts.pingIntervalMs ?? DEFAULT_PING_INTERVAL_MS);
+  const maxViewerFrameBufferedBytes = Math.max(
+    1,
+    opts.maxViewerFrameBufferedBytes ?? DEFAULT_MAX_VIEWER_FRAME_BUFFERED_BYTES,
+  );
+  const maxViewerHardBufferedBytes = Math.max(
+    maxViewerFrameBufferedBytes,
+    opts.maxViewerHardBufferedBytes ?? DEFAULT_MAX_VIEWER_HARD_BUFFERED_BYTES,
+  );
+  const maxBrokerBufferedBytes = Math.max(
+    1,
+    opts.maxBrokerBufferedBytes ?? DEFAULT_MAX_BROKER_BUFFERED_BYTES,
+  );
+  const viewerHtmlTemplate = opts.viewerHtmlTemplate ?? SHIPPED_VIEWER_HTML_TEMPLATE;
   const defaultHandoffBaseUrl = (
     opts.defaultHandoffBaseUrl ?? "https://trustysquire.ai"
   ).replace(/\/+$/, "");
@@ -383,6 +438,7 @@ export async function registerShareRelayRoutes(
   };
 
   const sessions = new Map<string, RelaySession>();
+  let reservedConnections = 0;
   const principalCounts = new Map<string, number>();
   const allBrokerSockets = new Set<WebSocket>();
   const brokerAlive = new WeakMap<WebSocket, boolean>();
@@ -415,7 +471,12 @@ export async function registerShareRelayRoutes(
     }
   };
 
-  const notifyViewerClosed = (session: RelaySession, viewer: ActiveViewer, code: number, reason: string): void => {
+  const notifyViewerClosed = (
+    session: RelaySession,
+    viewer: ActiveViewer,
+    code: number,
+    reason: string,
+  ): void => {
     if (viewer.closeNotified) return;
     viewer.closeNotified = true;
     sendBrokerJson(session.brokerWs, {
@@ -435,8 +496,8 @@ export async function registerShareRelayRoutes(
     }
     if (sessions.get(session.ticket) === session) {
       sessions.delete(session.ticket);
-      decrementPrincipal(session.principalKey);
     }
+    session.releaseReservation();
     const viewer = session.activeViewer;
     session.activeViewer = null;
     if (viewer !== null) {
@@ -619,7 +680,10 @@ export async function registerShareRelayRoutes(
       return;
     }
 
-    if (sessions.size >= maxConcurrentSessions) {
+    // Reserve capacity synchronously at upgrade BEFORE handoff so pending
+    // unregistered broker sockets are strictly bounded by both global and
+    // per-principal limits.
+    if (reservedConnections >= maxConcurrentSessions) {
       writeRawHttpError(socket, 503, "Service Unavailable");
       return;
     }
@@ -628,200 +692,233 @@ export async function registerShareRelayRoutes(
       return;
     }
 
+    reservedConnections += 1;
+    incrementPrincipal(auth.principalKey);
+    let reservationReleased = false;
+    const releaseReservation = (): void => {
+      if (reservationReleased) return;
+      reservationReleased = true;
+      reservedConnections = Math.max(0, reservedConnections - 1);
+      decrementPrincipal(auth.principalKey);
+    };
+
+    const onPreUpgradeClose = (): void => {
+      releaseReservation();
+    };
+    socket.once("close", onPreUpgradeClose);
+
     const publicOrigin = resolvePublicOrigin(req);
 
-    wss.handleUpgrade(req, socket, head, (brokerWs) => {
-      if (closed) {
-        brokerWs.close(1001, "server_closing");
-        return;
-      }
+    try {
+      wss.handleUpgrade(req, socket, head, (brokerWs) => {
+        socket.off("close", onPreUpgradeClose);
 
-      allBrokerSockets.add(brokerWs);
-      brokerAlive.set(brokerWs, true);
-      brokerWs.on("pong", () => {
+        if (closed) {
+          releaseReservation();
+          brokerWs.close(1001, "server_closing");
+          return;
+        }
+
+        allBrokerSockets.add(brokerWs);
         brokerAlive.set(brokerWs, true);
-      });
-      brokerWs.on("error", () => undefined);
+        brokerWs.on("pong", () => {
+          brokerAlive.set(brokerWs, true);
+        });
+        brokerWs.on("error", () => undefined);
 
-      let registeredSession: RelaySession | null = null;
-      let registerTimer: ReturnType<typeof setTimeout> | null = setTimeout(() => {
-        registerTimer = null;
-        if (registeredSession === null) {
-          try {
-            brokerWs.close(4008, "register_timeout");
-          } catch {
-            brokerWs.terminate();
-          }
-        }
-      }, registerTimeoutMs);
-      registerTimer.unref();
-
-      const clearRegisterTimer = (): void => {
-        if (registerTimer !== null) {
-          clearTimeout(registerTimer);
+        let registeredSession: RelaySession | null = null;
+        let registerTimer: ReturnType<typeof setTimeout> | null = setTimeout(() => {
           registerTimer = null;
-        }
-      };
+          if (registeredSession === null) {
+            try {
+              brokerWs.close(4008, "register_timeout");
+            } catch {
+              brokerWs.terminate();
+            }
+          }
+        }, registerTimeoutMs);
+        registerTimer.unref();
 
-      brokerWs.on("close", () => {
-        clearRegisterTimer();
-        allBrokerSockets.delete(brokerWs);
-        if (registeredSession !== null) {
-          teardownSession(registeredSession, "broker_disconnected");
-          registeredSession = null;
-        }
-      });
+        const clearRegisterTimer = (): void => {
+          if (registerTimer !== null) {
+            clearTimeout(registerTimer);
+            registerTimer = null;
+          }
+        };
 
-      brokerWs.on("message", (raw) => {
-        let msg: Record<string, unknown>;
-        try {
-          const parsed = JSON.parse(rawDataToUtf8(raw));
-          if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
-            return;
-          }
-          msg = parsed as Record<string, unknown>;
-        } catch {
-          return;
-        }
-
-        const relayKind = msg.relay;
-        if (relayKind === "register") {
-          if (registeredSession !== null) {
-            sendBrokerJson(brokerWs, { relay: "error", error: "already_registered" });
-            return;
-          }
-          const html = msg.html;
-          if (
-            typeof html !== "string" ||
-            html.length === 0 ||
-            Buffer.byteLength(html, "utf8") > MAX_RELAY_HTML_BYTES
-          ) {
-            sendBrokerJson(brokerWs, { relay: "error", error: "invalid_html" });
-            brokerWs.close(4002, "invalid_html");
-            return;
-          }
-          const resolvedHandoffBaseUrl = resolveTrustedHandoffBaseUrl(
-            msg.handoffBaseUrl,
-            defaultHandoffBaseUrl,
-          );
-          if (resolvedHandoffBaseUrl === null) {
-            sendBrokerJson(brokerWs, { relay: "error", error: "invalid_handoff_base_url" });
-            brokerWs.close(4002, "invalid_handoff_base_url");
-            return;
-          }
-          if (sessions.size >= maxConcurrentSessions) {
-            sendBrokerJson(brokerWs, { relay: "error", error: "relay_capacity_exceeded" });
-            brokerWs.close(4029, "relay_capacity_exceeded");
-            return;
-          }
-          if ((principalCounts.get(auth.principalKey) ?? 0) >= maxSessionsPerPrincipal) {
-            sendBrokerJson(brokerWs, { relay: "error", error: "principal_session_limit" });
-            brokerWs.close(4029, "principal_session_limit");
-            return;
-          }
-
+        brokerWs.once("close", () => {
           clearRegisterTimer();
-          const requestedTtlMs =
-            typeof msg.ttlMs === "number" && Number.isFinite(msg.ttlMs) && msg.ttlMs > 0
-              ? msg.ttlMs
-              : DEFAULT_SESSION_TTL_MS;
-          const ttlMs = Math.max(1_000, Math.min(requestedTtlMs, auth.maxTtlMs));
-          const randomTicket = randomBytes(32).toString("base64url");
-          const ticket = flyMachineId !== null ? `${flyMachineId}.${randomTicket}` : randomTicket;
-          const cookieSecret = randomBytes(32).toString("base64url");
-
-          const session: RelaySession = {
-            ticket,
-            principalKey: auth.principalKey,
-            publicOrigin,
-            brokerWs,
-            html,
-            handoffBaseUrl: resolvedHandoffBaseUrl,
-            cookieSecret,
-            expiresAtMs: now().getTime() + ttlMs,
-            expiryTimer: null,
-            ticketConsumed: false,
-            handoffTargetUrl: null,
-            handoffConsumed: false,
-            activeViewer: null,
-            tornDown: false,
-          };
-          session.expiryTimer = setTimeout(() => {
-            teardownSession(session, "session_expired");
-          }, ttlMs);
-          session.expiryTimer.unref();
-
-          sessions.set(ticket, session);
-          incrementPrincipal(auth.principalKey);
-          registeredSession = session;
-
-          sendBrokerJson(brokerWs, {
-            relay: "ready",
-            ticket,
-            url: `${publicOrigin}/s/${ticket}/`,
-          });
-          return;
-        }
-
-        if (registeredSession === null) {
-          sendBrokerJson(brokerWs, { relay: "error", error: "not_registered" });
-          return;
-        }
-
-        if (relayKind === "publish_handoff") {
-          const validated = validateFixedChannelsHandoffUrl(
-            msg.url,
-            registeredSession.handoffBaseUrl,
-          );
-          if (validated !== null) {
-            registeredSession.handoffTargetUrl = validated;
-            registeredSession.handoffConsumed = false;
+          allBrokerSockets.delete(brokerWs);
+          if (registeredSession !== null) {
+            teardownSession(registeredSession, "broker_disconnected");
+            registeredSession = null;
           }
-          return;
-        }
+          releaseReservation();
+        });
 
-        if (relayKind === "to_viewer") {
-          const connId = msg.connId;
-          const data = msg.data;
-          if (typeof connId !== "string" || typeof data !== "string") return;
-          const viewer = registeredSession.activeViewer;
-          if (
-            viewer !== null &&
-            viewer.connId === connId &&
-            viewer.ws.readyState === WebSocket.OPEN
-          ) {
-            try {
-              viewer.ws.send(data);
-            } catch {
-              // Ignore send errors on closing viewer socket.
+        brokerWs.on("message", (raw) => {
+          let msg: Record<string, unknown>;
+          try {
+            const parsed = JSON.parse(rawDataToUtf8(raw));
+            if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+              return;
             }
+            msg = parsed as Record<string, unknown>;
+          } catch {
+            return;
           }
-          return;
-        }
 
-        if (relayKind === "close_viewer") {
-          const connId = msg.connId;
-          if (typeof connId !== "string") return;
-          const viewer = registeredSession.activeViewer;
-          if (viewer !== null && viewer.connId === connId) {
-            registeredSession.activeViewer = null;
-            viewer.closeNotified = true;
-            const code = sanitizeCloseCode(msg.code);
-            const reason = sanitizeCloseReason(msg.reason);
-            try {
-              if (
-                viewer.ws.readyState === WebSocket.OPEN ||
-                viewer.ws.readyState === WebSocket.CONNECTING
-              ) {
-                viewer.ws.close(code, reason);
+          const relayKind = msg.relay;
+          if (relayKind === "register") {
+            if (registeredSession !== null) {
+              sendBrokerJson(brokerWs, { relay: "error", error: "already_registered" });
+              return;
+            }
+            // Never accept or serve broker-supplied HTML; accept only validated
+            // structured metadata (`handoffBaseUrl`, `ttlMs`) and render the
+            // shipped `share.html` viewer template owned by Trusty Squire.
+            const resolvedHandoffBaseUrl = resolveTrustedHandoffBaseUrl(
+              msg.handoffBaseUrl,
+              defaultHandoffBaseUrl,
+            );
+            if (resolvedHandoffBaseUrl === null) {
+              sendBrokerJson(brokerWs, { relay: "error", error: "invalid_handoff_base_url" });
+              brokerWs.close(4002, "invalid_handoff_base_url");
+              return;
+            }
+
+            clearRegisterTimer();
+            const requestedTtlMs =
+              typeof msg.ttlMs === "number" && Number.isFinite(msg.ttlMs) && msg.ttlMs > 0
+                ? msg.ttlMs
+                : DEFAULT_SESSION_TTL_MS;
+            const ttlMs = Math.max(1_000, Math.min(requestedTtlMs, auth.maxTtlMs));
+            const randomTicket = randomBytes(32).toString("base64url");
+            const ticket = flyMachineId !== null ? `${flyMachineId}.${randomTicket}` : randomTicket;
+            const cookieSecret = randomBytes(32).toString("base64url");
+            const html = renderShippedViewerHtml(viewerHtmlTemplate, resolvedHandoffBaseUrl);
+
+            const session: RelaySession = {
+              ticket,
+              principalKey: auth.principalKey,
+              publicOrigin,
+              brokerWs,
+              html,
+              handoffBaseUrl: resolvedHandoffBaseUrl,
+              cookieSecret,
+              expiresAtMs: now().getTime() + ttlMs,
+              releaseReservation,
+              expiryTimer: null,
+              ticketConsumed: false,
+              handoffTargetUrl: null,
+              handoffConsumed: false,
+              activeViewer: null,
+              brokerPendingSendBytes: 0,
+              tornDown: false,
+            };
+            session.expiryTimer = setTimeout(() => {
+              teardownSession(session, "session_expired");
+            }, ttlMs);
+            session.expiryTimer.unref();
+
+            sessions.set(ticket, session);
+            registeredSession = session;
+
+            sendBrokerJson(brokerWs, {
+              relay: "ready",
+              ticket,
+              url: `${publicOrigin}/s/${ticket}/`,
+            });
+            return;
+          }
+
+          if (registeredSession === null) {
+            sendBrokerJson(brokerWs, { relay: "error", error: "not_registered" });
+            return;
+          }
+
+          if (relayKind === "publish_handoff") {
+            // Consumption is terminal for this ticket: never rearm after use.
+            if (registeredSession.handoffConsumed) {
+              sendBrokerJson(brokerWs, { relay: "error", error: "handoff_already_consumed" });
+              return;
+            }
+            const validated = validateFixedChannelsHandoffUrl(
+              msg.url,
+              registeredSession.handoffBaseUrl,
+            );
+            if (validated !== null) {
+              registeredSession.handoffTargetUrl = validated;
+            }
+            return;
+          }
+
+          if (relayKind === "to_viewer") {
+            const connId = msg.connId;
+            const data = msg.data;
+            if (typeof connId !== "string" || typeof data !== "string") return;
+            const viewer = registeredSession.activeViewer;
+            if (
+              viewer !== null &&
+              viewer.connId === connId &&
+              viewer.ws.readyState === WebSocket.OPEN
+            ) {
+              const buffered = Math.max(viewer.ws.bufferedAmount, viewer.pendingSendBytes);
+              if (buffered >= maxViewerFrameBufferedBytes && isDroppableFramePayload(data)) {
+                return;
               }
-            } catch {
-              // Ignore close errors.
+              const payloadBytes = Buffer.byteLength(data, "utf8");
+              if (buffered + payloadBytes > maxViewerHardBufferedBytes) {
+                registeredSession.activeViewer = null;
+                notifyViewerClosed(registeredSession, viewer, 1008, "slow_viewer");
+                try {
+                  viewer.ws.close(1008, "slow_viewer");
+                } catch {
+                  viewer.ws.terminate();
+                }
+                return;
+              }
+              viewer.pendingSendBytes += payloadBytes;
+              try {
+                viewer.ws.send(data, () => {
+                  viewer.pendingSendBytes = Math.max(0, viewer.pendingSendBytes - payloadBytes);
+                });
+              } catch {
+                viewer.pendingSendBytes = Math.max(0, viewer.pendingSendBytes - payloadBytes);
+                // Ignore send errors on closing viewer socket.
+              }
+            }
+            return;
+          }
+
+          if (relayKind === "close_viewer") {
+            const connId = msg.connId;
+            if (typeof connId !== "string") return;
+            const viewer = registeredSession.activeViewer;
+            if (viewer !== null && viewer.connId === connId) {
+              registeredSession.activeViewer = null;
+              viewer.closeNotified = true;
+              const code = sanitizeCloseCode(msg.code);
+              const reason = sanitizeCloseReason(msg.reason);
+              try {
+                if (
+                  viewer.ws.readyState === WebSocket.OPEN ||
+                  viewer.ws.readyState === WebSocket.CONNECTING
+                ) {
+                  viewer.ws.close(code, reason);
+                }
+              } catch {
+                // Ignore close errors.
+              }
             }
           }
-        }
+        });
       });
-    });
+    } catch {
+      socket.off("close", onPreUpgradeClose);
+      releaseReservation();
+      if (!socket.destroyed) socket.destroy();
+    }
   };
 
   const handleViewerUpgrade = (
@@ -898,6 +995,7 @@ export async function registerShareRelayRoutes(
         ws: viewerWs,
         isAlive: true,
         closeNotified: false,
+        pendingSendBytes: 0,
       };
       session.activeViewer = viewer;
 
@@ -914,11 +1012,38 @@ export async function registerShareRelayRoutes(
 
       viewerWs.on("message", (raw) => {
         if (session.tornDown || session.activeViewer !== viewer) return;
-        sendBrokerJson(session.brokerWs, {
+        const text = rawDataToUtf8(raw);
+        const wire = JSON.stringify({
           relay: "from_viewer",
           connId,
-          data: rawDataToUtf8(raw),
+          data: text,
         });
+        const wireBytes = Buffer.byteLength(wire, "utf8");
+        const brokerBuffered = Math.max(
+          session.brokerWs.bufferedAmount,
+          session.brokerPendingSendBytes,
+        );
+        if (brokerBuffered + wireBytes > maxBrokerBufferedBytes) {
+          // Broker socket is stalled: close the session rather than growing
+          // server memory unboundedly on viewer input.
+          teardownSession(session, "broker_backpressure");
+          return;
+        }
+        if (session.brokerWs.readyState !== WebSocket.OPEN) return;
+        session.brokerPendingSendBytes += wireBytes;
+        try {
+          session.brokerWs.send(wire, () => {
+            session.brokerPendingSendBytes = Math.max(
+              0,
+              session.brokerPendingSendBytes - wireBytes,
+            );
+          });
+        } catch {
+          session.brokerPendingSendBytes = Math.max(
+            0,
+            session.brokerPendingSendBytes - wireBytes,
+          );
+        }
       });
 
       viewerWs.once("close", (code, reasonBuf) => {
@@ -988,6 +1113,7 @@ export async function registerShareRelayRoutes(
       allBrokerSockets.clear();
       sessions.clear();
       principalCounts.clear();
+      reservedConnections = 0;
       await new Promise<void>((resolve) => {
         wss.close(() => resolve());
       });
@@ -1016,69 +1142,102 @@ export async function registerShareRelayRoutes(
   fastify.head("/s/:ticket", handleHeadTicket);
   fastify.head("/s/:ticket/", handleHeadTicket);
 
-  const handleGetTicketPage = async (
-    req: FastifyRequest<{ Params: { ticket: string } }>,
-    reply: FastifyReply,
-  ): Promise<void> => {
-    applyViewerSecurityHeaders(reply);
-    const { ticket } = req.params;
-    if (!RELAY_TICKET_RE.test(ticket)) {
-      reply.code(404).send("Not Found");
-      return;
-    }
-    const replayTarget = extractReplayTargetMachine(ticket);
-    if (replayTarget !== null) {
-      reply.code(200).header("fly-replay", `instance=${replayTarget}`).send();
-      return;
-    }
-    const session = sessions.get(ticket);
-    if (
-      session === undefined ||
-      session.tornDown ||
-      now().getTime() >= session.expiresAtMs ||
-      session.brokerWs.readyState !== WebSocket.OPEN
-    ) {
-      reply.code(404).send("Not Found");
-      return;
-    }
-
+  const hasValidShareCookie = (req: FastifyRequest, session: RelaySession): boolean => {
     const cookies = parseCookieHeader(req.headers.cookie);
     const presentedCookie =
       req.cookies?.[SHARE_SESSION_COOKIE_NAME] ?? cookies.get(SHARE_SESSION_COOKIE_NAME);
-    const hasValidCookie =
+    return (
       typeof presentedCookie === "string" &&
       presentedCookie.length > 0 &&
-      constantTimeEquals(presentedCookie, session.cookieSecret);
-
-    if (session.ticketConsumed && !hasValidCookie) {
-      reply.code(410).send("Share link already used");
-      return;
-    }
-
-    if (!session.ticketConsumed) {
-      session.ticketConsumed = true;
-      // Omit `Path` per RFC 6265 §5.1.4 (exact parity with `ShareGateway`) so the
-      // cookie binds to `/s/<ticket>/` directly AND works cleanly behind a
-      // path-rewriting reverse proxy such as Beeline's `squire-share-proxy`.
-      const secureFlag = isSecureViewerRequest(req.raw, session.publicOrigin) ? "; Secure" : "";
-      reply.header(
-        "Set-Cookie",
-        `${SHARE_SESSION_COOKIE_NAME}=${session.cookieSecret}; HttpOnly; SameSite=Strict${secureFlag}`,
-      );
-    }
-
-    reply.code(200).type("text/html; charset=utf-8").send(session.html);
+      constantTimeEquals(presentedCookie, session.cookieSecret)
+    );
   };
 
+  // Slashless `/s/:ticket` MUST redirect to `/s/:ticket/` BEFORE redeeming the
+  // ticket so the shipped viewer resolves relative `stream` and `handoff` URLs
+  // under `/s/:ticket/` and the browser's default cookie path covers both.
   fastify.get<{ Params: { ticket: string } }>(
     "/s/:ticket",
     { exposeHeadRoute: false },
-    handleGetTicketPage,
+    async (req, reply) => {
+      applyViewerSecurityHeaders(reply);
+      const { ticket } = req.params;
+      if (!RELAY_TICKET_RE.test(ticket)) {
+        reply.code(404).send("Not Found");
+        return;
+      }
+      const replayTarget = extractReplayTargetMachine(ticket);
+      if (replayTarget !== null) {
+        reply.code(200).header("fly-replay", `instance=${replayTarget}`).send();
+        return;
+      }
+      const session = sessions.get(ticket);
+      if (
+        session === undefined ||
+        session.tornDown ||
+        now().getTime() >= session.expiresAtMs ||
+        session.brokerWs.readyState !== WebSocket.OPEN
+      ) {
+        reply.code(404).send("Not Found");
+        return;
+      }
+      if (session.ticketConsumed && !hasValidShareCookie(req, session)) {
+        reply.code(410).send("Share link already used");
+        return;
+      }
+      return reply.code(302).redirect(`/s/${ticket}/`);
+    },
   );
+
   fastify.get<{ Params: { ticket: string } }>(
     "/s/:ticket/",
     { exposeHeadRoute: false },
-    handleGetTicketPage,
+    async (req, reply) => {
+      applyViewerSecurityHeaders(reply);
+      const { ticket } = req.params;
+      if (!RELAY_TICKET_RE.test(ticket)) {
+        reply.code(404).send("Not Found");
+        return;
+      }
+      const replayTarget = extractReplayTargetMachine(ticket);
+      if (replayTarget !== null) {
+        reply.code(200).header("fly-replay", `instance=${replayTarget}`).send();
+        return;
+      }
+      const session = sessions.get(ticket);
+      if (
+        session === undefined ||
+        session.tornDown ||
+        now().getTime() >= session.expiresAtMs ||
+        session.brokerWs.readyState !== WebSocket.OPEN
+      ) {
+        reply.code(404).send("Not Found");
+        return;
+      }
+
+      const validCookie = hasValidShareCookie(req, session);
+      if (session.ticketConsumed && !validCookie) {
+        reply.code(410).send("Share link already used");
+        return;
+      }
+
+      if (!session.ticketConsumed) {
+        session.ticketConsumed = true;
+        // Signal redemption immediately on GET so the broker never rotates the
+        // ticket URL if the relay drops before the viewer's WebSocket opens.
+        sendBrokerJson(session.brokerWs, { relay: "ticket_redeemed", ticket });
+        // Omit `Path` per RFC 6265 §5.1.4 (exact parity with `ShareGateway`) so the
+        // cookie binds to `/s/<ticket>/` directly AND works cleanly behind a
+        // path-rewriting reverse proxy such as Beeline's `squire-share-proxy`.
+        const secureFlag = isSecureViewerRequest(req.raw, session.publicOrigin) ? "; Secure" : "";
+        reply.header(
+          "Set-Cookie",
+          `${SHARE_SESSION_COOKIE_NAME}=${session.cookieSecret}; HttpOnly; SameSite=Strict${secureFlag}`,
+        );
+      }
+
+      reply.code(200).type("text/html; charset=utf-8").send(session.html);
+    },
   );
 
   fastify.get<{ Params: { ticket: string } }>(
@@ -1102,15 +1261,7 @@ export async function registerShareRelayRoutes(
         return;
       }
 
-      const cookies = parseCookieHeader(req.headers.cookie);
-      const presentedCookie =
-        req.cookies?.[SHARE_SESSION_COOKIE_NAME] ?? cookies.get(SHARE_SESSION_COOKIE_NAME);
-      const hasValidCookie =
-        typeof presentedCookie === "string" &&
-        presentedCookie.length > 0 &&
-        constantTimeEquals(presentedCookie, session.cookieSecret);
-
-      if (!hasValidCookie) {
+      if (!hasValidShareCookie(req, session)) {
         reply.code(401).send("Unauthorized");
         return;
       }
@@ -1118,9 +1269,9 @@ export async function registerShareRelayRoutes(
         reply.code(410).send("Handoff already used");
         return;
       }
-      const destination =
-        session.handoffTargetUrl ??
-        validateFixedChannelsHandoffUrl("/install/channels", session.handoffBaseUrl);
+      // Require an explicitly published handoff target (never fall back to a
+      // bare `/install/channels` URL before publication).
+      const destination = session.handoffTargetUrl;
       if (destination === null) {
         reply.code(404).send("Handoff unavailable");
         return;
