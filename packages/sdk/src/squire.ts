@@ -31,7 +31,7 @@ import {
   revealAad,
   type SealingKey,
 } from "./sealing.js";
-import { installInitiate, installPoll } from "./install.js";
+import { installInitiate, installPoll, type InstallAppBranding } from "./install.js";
 import { openApproval, approvalPageUrl, type OpenApprovalOptions, type ApprovalOutcome } from "./open.js";
 import { verifyWebhook, type ApprovalEvent, type HeadersLike, type VerifyWebhookOptions } from "./webhooks.js";
 
@@ -162,8 +162,12 @@ export class Squire {
 
   /** Connect a user: send them to `confirmUrl`, then poll until it is claimed. */
   readonly connect = {
-    start: async (input: { agentName: string }) =>
-      await installInitiate(this.baseUrl, input.agentName, null, this.fetchImpl),
+    start: async (input: { agentName: string } & InstallAppBranding) =>
+      await installInitiate(this.baseUrl, input.agentName, null, this.fetchImpl, {
+        ...(input.appName !== undefined ? { appName: input.appName } : {}),
+        ...(input.appDomain !== undefined ? { appDomain: input.appDomain } : {}),
+        ...(input.appIcon !== undefined ? { appIcon: input.appIcon } : {}),
+      }),
     poll: async (setupCode: string) => await installPoll(this.baseUrl, setupCode, this.fetchImpl),
   };
 

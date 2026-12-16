@@ -47,6 +47,94 @@ const TRUSTYSQUIRE_HOST_RE = /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)*trusty
 export const HANDOFF_CAPABILITY_HEADER = "x-handoff-capability";
 export const CURRENT_TOS_VERSION = "2026-12";
 
+const MAX_APP_NAME_LENGTH = 40;
+const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;
+const MAX_APP_DOMAIN_LENGTH = 253;
+const APP_DOMAIN_RE =
+  /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/;
+const PUBLIC_TLD_RE = /^(?:[a-z]{2,63}|xn--[a-z0-9-]{2,59})$/;
+const BLOCKED_APP_DOMAIN_TLDS = new Set([
+  "alt",
+  "arpa",
+  "corp",
+  "example",
+  "home",
+  "internal",
+  "intranet",
+  "invalid",
+  "lan",
+  "local",
+  "localdomain",
+  "localhost",
+  "onion",
+  "private",
+  "test",
+]);
+export const MAX_APP_ICON_BYTES = 32_768;
+const MAX_APP_ICON_BASE64_CHARS = Math.ceil(MAX_APP_ICON_BYTES / 3) * 4;
+const APP_ICON_DATA_URI_RE = /^data:image\/(png|webp);base64,([A-Za-z0-9+/]+={0,2})$/;
+
+export function validateInstallAppName(raw: string): string | null {
+  if (CONTROL_CHAR_RE.test(raw)) return null;
+  const trimmed = raw.trim();
+  if (trimmed.length === 0 || trimmed.length > MAX_APP_NAME_LENGTH) return null;
+  return trimmed;
+}
+
+export function validateInstallAppDomain(raw: string): string | null {
+  if (raw.length === 0 || raw.length > MAX_APP_DOMAIN_LENGTH) return null;
+  const normalized = raw.toLowerCase();
+  if (!APP_DOMAIN_RE.test(normalized)) return null;
+  const labels = normalized.split(".");
+  const tld = labels[labels.length - 1];
+  if (tld === undefined || !PUBLIC_TLD_RE.test(tld) || BLOCKED_APP_DOMAIN_TLDS.has(tld)) {
+    return null;
+  }
+  if (labels[0] === "localhost") return null;
+  return normalized;
+}
+
+export function validateInstallAppIcon(raw: string): string | null {
+  const match = APP_ICON_DATA_URI_RE.exec(raw);
+  if (match === null) return null;
+  const subtype = match[1]!;
+  const b64 = match[2]!;
+  if (b64.length % 4 !== 0 || b64.length > MAX_APP_ICON_BASE64_CHARS) return null;
+  const bytes = Buffer.from(b64, "base64");
+  if (bytes.length === 0 || bytes.length > MAX_APP_ICON_BYTES) return null;
+  if (bytes.toString("base64") !== b64) return null;
+  if (subtype === "png") {
+    if (
+      bytes.length < 8 ||
+      bytes[0] !== 0x89 ||
+      bytes[1] !== 0x50 ||
+      bytes[2] !== 0x4e ||
+      bytes[3] !== 0x47 ||
+      bytes[4] !== 0x0d ||
+      bytes[5] !== 0x0a ||
+      bytes[6] !== 0x1a ||
+      bytes[7] !== 0x0a
+    ) {
+      return null;
+    }
+    return raw;
+  }
+  if (
+    bytes.length < 12 ||
+    bytes[0] !== 0x52 ||
+    bytes[1] !== 0x49 ||
+    bytes[2] !== 0x46 ||
+    bytes[3] !== 0x46 ||
+    bytes[8] !== 0x57 ||
+    bytes[9] !== 0x45 ||
+    bytes[10] !== 0x42 ||
+    bytes[11] !== 0x50
+  ) {
+    return null;
+  }
+  return raw;
+}
+
 function parseAllowedShareHosts(raw: string | undefined): string[] {
   if (raw === undefined || raw.trim().length === 0) return [];
   return raw
@@ -150,6 +238,48 @@ const initiateBody = z
     // claim step binds it to the account so quota and rate-limits
     // accrue against that account.
     machine_token: z.string().min(8).max(128).optional(),
+    app_name: z
+      .string()
+      .transform((val, ctx) => {
+        const normalized = validateInstallAppName(val);
+        if (normalized === null) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            message: "app_name must be 1-40 printable characters",
+          });
+          return z.NEVER;
+        }
+        return normalized;
+      })
+      .optional(),
+    app_domain: z
+      .string()
+      .transform((val, ctx) => {
+        const normalized = validateInstallAppDomain(val);
+        if (normalized === null) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            message: "app_domain must be a public DNS hostname",
+          });
+          return z.NEVER;
+        }
+        return normalized;
+      })
+      .optional(),
+    app_icon: z
+      .string()
+      .transform((val, ctx) => {
+        const validated = validateInstallAppIcon(val);
+        if (validated === null) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            message: "app_icon must be a PNG or WebP base64 data URI up to 32 KB",
+          });
+          return z.NEVER;
+        }
+        return validated;
+      })
+      .optional(),
   })
   .optional();
 
@@ -261,6 +391,11 @@ export const registerMcpInstallRoute: FastifyPluginAsync<{
       agentIdentity,
       machineToken,
       hashHandoffCapability(handoffCapability),
+      {
+        app_name: parsed.data?.app_name ?? null,
+        app_domain: parsed.data?.app_domain ?? null,
+        app_icon: parsed.data?.app_icon ?? null,
+      },
     );
     await opts.deps.pairingTokenStore.insert(record);
     return reply.code(201).send({
@@ -369,14 +504,24 @@ export const registerMcpInstallRoute: FastifyPluginAsync<{
     if (now > record.expires_at && record.status !== "delivered") {
       return reply.code(200).send({ status: "expired" });
     }
+    const branding = {
+      agent_identity: record.agent_identity,
+      app_name: record.app_name ?? null,
+      app_domain: record.app_domain ?? null,
+      app_icon: record.app_icon ?? null,
+    };
     if (record.status === "pending") {
       return reply.code(200).send({
         status: "pending",
-        agent_identity: record.agent_identity,
+        ...branding,
       });
     }
     // claimed or delivered — install is confirmed from the browser's POV.
-    return reply.code(200).send({ status: record.status });
+    // Include branding fields so post-OAuth return keeps co-branding intact.
+    return reply.code(200).send({
+      status: record.status,
+      ...branding,
+    });
   });
 
   // Finish arrives from the install page itself, same-origin, authenticated by
@@ -748,12 +893,19 @@ export const registerMcpInstallRoute: FastifyPluginAsync<{
       reply.code(410).send({ error: "handoff_expired" });
       return;
     }
+    const branding = {
+      agent_identity: consumed.agent_identity ?? null,
+      app_name: consumed.app_name ?? null,
+      app_domain: consumed.app_domain ?? null,
+      app_icon: consumed.app_icon ?? null,
+    };
     const devices = await opts.deps.vouchflowDeviceStore.listTokensByAccount(account.id);
     if (!consumed.is_ceremony_finish && devices.length > 0) {
       return reply.code(200).send({
         ok: false,
         requires_login: true,
         email: account.email,
+        ...branding,
       });
     }
     const session = issueSession({
@@ -771,6 +923,7 @@ export const registerMcpInstallRoute: FastifyPluginAsync<{
       email: account.email,
       telegram_connected: account.telegram_chat_id !== null,
       vouchflow_enrolled: devices.length > 0,
+      ...branding,
     });
   });
 

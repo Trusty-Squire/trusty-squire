@@ -17,6 +17,12 @@ import { useQueryParam } from "../lib/use-query-param";
 import { SquireMark } from "../components/SquireMark";
 import styles from "../daylight.module.css";
 import {
+  CoBrandHeroLockup,
+  resolveInstallBrand,
+  writeInstallBrand,
+  type ResolvedInstallBrand,
+} from "./branding";
+import {
   clearInstallCompletionProviders,
   finishInstallCeremony,
   recordInstallCompletionProvider,
@@ -32,6 +38,9 @@ const subscribeToHydration = () => () => {};
 interface InstallStatus {
   status: InstallPairingStatus;
   agent_identity?: string | null;
+  app_name?: string | null;
+  app_domain?: string | null;
+  app_icon?: string | null;
 }
 
 interface WhoamiResponse {
@@ -53,6 +62,7 @@ export default function InstallPage() {
   const token = useQueryParam("token");
   const [page, setPage] = useState<PageState>("loading");
   const [agent, setAgent] = useState<string | null>(null);
+  const [brand, setBrand] = useState<ResolvedInstallBrand | null>(null);
   const [email, setEmail] = useState<string | null>(null);
   const [identities, setIdentities] = useState<Provider[]>([]);
   const [installClaimed, setInstallClaimed] = useState(false);
@@ -96,6 +106,8 @@ export default function InstallPage() {
           return;
         }
         setAgent(state.agent_identity ?? null);
+        setBrand(resolveInstallBrand(state));
+        writeInstallBrand(state);
         setEmail(whoami.email ?? null);
         setIdentities(whoami.identities);
         setInstallClaimed(isInstallConfirmed(state.status));
@@ -263,7 +275,7 @@ export default function InstallPage() {
 
   if (page === "loading" || confirmingClaim) {
     return (
-      <Shell>
+      <Shell brand={confirmingClaim ? brand : null}>
         <p className={styles.installLoading} role="status">
           <span className={styles.spinner} aria-hidden="true" />{" "}
           {confirmingClaim ? "Confirming setup…" : "Loading setup…"}
@@ -298,7 +310,7 @@ export default function InstallPage() {
   const step2Done = githubSessionFresh;
 
   return (
-    <Shell>
+    <Shell brand={brand}>
       <div className={styles.progressBar} aria-label="Onboarding progress">
         <span className={`${styles.progressStep} ${styles.progressStepActive}`}>
           1. Accounts &amp; Terms
@@ -309,23 +321,42 @@ export default function InstallPage() {
         <span className={styles.progressStep}>2. Approvals &amp; Alerts</span>
       </div>
 
-      <h1 className={styles.installTitle}>Set up Trusty Squire</h1>
+      <h1 className={styles.installTitle}>
+        {brand !== null
+          ? `${brand.displayName} uses Trusty Squire to connect your account`
+          : "Set up Trusty Squire"}
+      </h1>
       <p className={styles.installSub}>
-        Sign in once with Google so your agents can create accounts under your identity. Every step
-        after Google is optional.
+        {brand !== null ? (
+          <>
+            Sign in once with Google so <strong>{brand.displayName}</strong> can create accounts
+            and manage credentials under your identity. Every step after Google is optional.
+          </>
+        ) : (
+          <>
+            Sign in once with Google so your agents can create accounts under your identity. Every
+            step after Google is optional.
+          </>
+        )}
       </p>
 
       {!step1Done ? (
         <>
           <section className={styles.consentBox} aria-label="Permissions and terms">
-            <div className={styles.consentHeading}>With Trusty Squire, your agent may:</div>
+            <div className={styles.consentHeading}>
+              {brand !== null
+                ? `With Trusty Squire, ${brand.displayName} may:`
+                : "With Trusty Squire, your agent may:"}
+            </div>
             <ul className={styles.consentList}>
               <li>solve captchas or human challenges on your behalf</li>
               <li>poll your email inbox for 2FA or OTP codes</li>
               <li>create and use credentials</li>
             </ul>
             <p className={styles.consentLegal}>
-              By continuing, you agree to the{" "}
+              {brand !== null
+                ? "By continuing, you agree to Trusty Squire\u2019s "
+                : "By continuing, you agree to the "}
               <Link href="/terms" target="_blank" rel="noreferrer">
                 Terms of Service
               </Link>{" "}
@@ -344,6 +375,12 @@ export default function InstallPage() {
           >
             Agree &amp; Continue with Google
           </button>
+
+          {brand !== null && (
+            <div className={styles.custodyFoot}>
+              <span>Protected by Trusty Squire &middot; Biometric approvals via Vouchflow</span>
+            </div>
+          )}
         </>
       ) : (
         <>
@@ -363,7 +400,11 @@ export default function InstallPage() {
             <WizardStep
               number={2}
               title="Add GitHub account"
-              hint="Optional — recommended so your agent can sign up for dev tools like Vercel, Railway, and Supabase."
+              hint={
+                brand !== null
+                  ? `Optional — recommended so ${brand.displayName} can sign up for dev tools like Vercel, Railway, and Supabase.`
+                  : "Optional — recommended so your agent can sign up for dev tools like Vercel, Railway, and Supabase."
+              }
               status={step2Done ? "done" : "pending"}
             >
               {!step2Done ? (
@@ -429,16 +470,26 @@ export default function InstallPage() {
   );
 }
 
-function Shell({ children }: { children: React.ReactNode }) {
+function Shell({
+  children,
+  brand = null,
+}: {
+  children: React.ReactNode;
+  brand?: ResolvedInstallBrand | null;
+}) {
   return (
     <main className={`${styles.daylight} ${styles.installWrap}`}>
       <div className={styles.installCard}>
-        <div className={styles.installBrand}>
-          <span className={styles.brand}>
-            <SquireMark size={24} />
-            <span>trusty squire.</span>
-          </span>
-        </div>
+        {brand !== null ? (
+          <CoBrandHeroLockup brand={brand} />
+        ) : (
+          <div className={styles.installBrand}>
+            <span className={styles.brand}>
+              <SquireMark size={24} />
+              <span>trusty squire.</span>
+            </span>
+          </div>
+        )}
         {children}
       </div>
     </main>

@@ -7,6 +7,7 @@
 import type { ApiPrismaClient } from "../services/api-prisma-client.js";
 import {
   isCeremonyFinishHandoff,
+  type ConsumedHandoffToken,
   type PairingStatus,
   type PairingTokenRecord,
   type PairingTokenStore,
@@ -38,6 +39,9 @@ export class PrismaPairingTokenStore implements PairingTokenStore {
         expires_at: record.expires_at,
         status: record.status,
         agent_identity: record.agent_identity,
+        app_name: record.app_name ?? null,
+        app_domain: record.app_domain ?? null,
+        app_icon: record.app_icon ?? null,
         agent_session_raw_token: record.agent_session_raw_token,
         account_id: record.account_id,
         machine_token: record.machine_token,
@@ -201,7 +205,7 @@ export class PrismaPairingTokenStore implements PairingTokenStore {
   async consumeHandoffToken(
     handoffToken: string,
     now: Date,
-  ): Promise<{ account_id: string; is_ceremony_finish: boolean } | null> {
+  ): Promise<ConsumedHandoffToken | null> {
     if (this.prisma.pairingToken.findFirst === undefined) return null;
     const row = await this.prisma.pairingToken.findFirst({
       where: {
@@ -224,6 +228,10 @@ export class PrismaPairingTokenStore implements PairingTokenStore {
     return {
       account_id: row.account_id,
       is_ceremony_finish: isCeremonyFinishHandoff(row),
+      agent_identity: row.agent_identity ?? null,
+      app_name: row.app_name ?? null,
+      app_domain: row.app_domain ?? null,
+      app_icon: row.app_icon ?? null,
     };
   }
 
@@ -314,6 +322,9 @@ export class PrismaPairingTokenStore implements PairingTokenStore {
     expires_at: Date;
     status: string;
     agent_identity: string | null;
+    app_name?: string | null;
+    app_domain?: string | null;
+    app_icon?: string | null;
     agent_session_raw_token: string | null;
     account_id: string | null;
     machine_token: string | null;
@@ -334,6 +345,9 @@ export class PrismaPairingTokenStore implements PairingTokenStore {
       expires_at: row.expires_at,
       status: row.status as PairingStatus,
       agent_identity: row.agent_identity,
+      app_name: row.app_name ?? null,
+      app_domain: row.app_domain ?? null,
+      app_icon: row.app_icon ?? null,
       agent_session_raw_token: row.agent_session_raw_token,
       account_id: row.account_id,
       machine_token: row.machine_token,

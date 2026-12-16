@@ -57,6 +57,7 @@ export {
 export {
   installInitiate,
   installPoll,
+  type InstallAppBranding,
   type InstallInitiateResponse,
   type InstallStatusResponse,
 } from "./install.js";

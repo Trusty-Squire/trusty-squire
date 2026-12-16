@@ -17,6 +17,14 @@ import { useQueryParam } from "../../lib/use-query-param";
 import { QrCodeSvg } from "../../components/QrCodeSvg";
 import { SquireMark } from "../../components/SquireMark";
 import styles from "../../daylight.module.css";
+import {
+  CoBrandCompactLockup,
+  readInstallBrand,
+  resolveInstallBrand,
+  writeInstallBrand,
+  type InstallBrandPayload,
+  type ResolvedInstallBrand,
+} from "../branding";
 
 interface WhoamiResponse {
   signed_in: boolean;
@@ -29,6 +37,10 @@ interface HandoffExchangeResponse {
   email?: string | null;
   telegram_connected?: boolean;
   vouchflow_enrolled?: boolean;
+  agent_identity?: string | null;
+  app_name?: string | null;
+  app_domain?: string | null;
+  app_icon?: string | null;
 }
 
 interface VouchflowDeviceItem {
@@ -43,10 +55,37 @@ const TG_QR_DEFAULT_TTL_MS = 15 * 60 * 1000;
 const QR_REFRESH_LEAD_MS = 30 * 1000;
 
 type HandoffOutcome =
-  | { kind: "ready"; email: string | null; telegramConnected: boolean; deviceEnrolled: boolean }
-  | { kind: "requires_login"; email: string | null }
+  | {
+      kind: "ready";
+      email: string | null;
+      telegramConnected: boolean;
+      deviceEnrolled: boolean;
+      brandingPayload: InstallBrandPayload | null;
+    }
+  | {
+      kind: "requires_login";
+      email: string | null;
+      brandingPayload: InstallBrandPayload | null;
+    }
   | { kind: "fallback_whoami" }
   | { kind: "error"; message: string };
+
+function extractBrandingPayload(res: HandoffExchangeResponse): InstallBrandPayload | null {
+  if (
+    res.agent_identity === undefined &&
+    res.app_name === undefined &&
+    res.app_domain === undefined &&
+    res.app_icon === undefined
+  ) {
+    return null;
+  }
+  return {
+    agent_identity: res.agent_identity ?? null,
+    app_name: res.app_name ?? null,
+    app_domain: res.app_domain ?? null,
+    app_icon: res.app_icon ?? null,
+  };
+}
 
 function parseExpiryMs(iso: string | undefined, fallbackTtlMs: number): number {
   if (typeof iso === "string") {
@@ -72,6 +111,7 @@ export default function InstallChannelsPage() {
 
   const [page, setPage] = useState<PageState>("loading");
   const [email, setEmail] = useState<string | null>(null);
+  const [brand, setBrand] = useState<ResolvedInstallBrand | null>(null);
   const [errorMsg, setErrorMsg] = useState("");
 
   // Vouchflow state
@@ -116,6 +156,7 @@ export default function InstallChannelsPage() {
       return;
     }
     setEmail(whoami.email ?? null);
+    setBrand((prev) => prev ?? readInstallBrand());
     setTgConnected(tg.connected);
     setDeviceEnrolled(devices.length > 0);
     setPage("ready");
@@ -199,8 +240,13 @@ export default function InstallChannelsPage() {
               { token: tokenToExchange },
             )
               .then((exchanged): HandoffOutcome => {
+                const brandingPayload = extractBrandingPayload(exchanged);
                 if (exchanged.requires_login) {
-                  return { kind: "requires_login", email: exchanged.email ?? null };
+                  return {
+                    kind: "requires_login",
+                    email: exchanged.email ?? null,
+                    brandingPayload,
+                  };
                 }
                 if (exchanged.ok) {
                   return {
@@ -208,6 +254,7 @@ export default function InstallChannelsPage() {
                     email: exchanged.email ?? null,
                     telegramConnected: exchanged.telegram_connected === true,
                     deviceEnrolled: exchanged.vouchflow_enrolled === true,
+                    brandingPayload,
                   };
                 }
                 return { kind: "fallback_whoami" };
@@ -230,6 +277,12 @@ export default function InstallChannelsPage() {
 
           if (outcome.kind === "ready") {
             entry.settled = true;
+            if (outcome.brandingPayload !== null) {
+              writeInstallBrand(outcome.brandingPayload);
+              setBrand(resolveInstallBrand(outcome.brandingPayload));
+            } else {
+              setBrand((prev) => prev ?? readInstallBrand());
+            }
             if (outcome.deviceEnrolled) {
               // Returning accounts with an enrolled approval device go straight
               // to /vault without flashing /install/channels.
@@ -243,6 +296,13 @@ export default function InstallChannelsPage() {
             return;
           }
           if (outcome.kind === "requires_login") {
+            if (outcome.brandingPayload !== null) {
+              const resolved = resolveInstallBrand(outcome.brandingPayload);
+              if (resolved !== null) {
+                writeInstallBrand(outcome.brandingPayload);
+                setBrand(resolved);
+              }
+            }
             const whoami = await apiGet<WhoamiResponse>("/v1/auth/whoami");
             if (isStale()) return;
             const sameAccount =
@@ -487,7 +547,7 @@ export default function InstallChannelsPage() {
 
   if (page === "needs_login") {
     return (
-      <Shell>
+      <Shell brand={brand}>
         <h1 className={styles.installTitle}>Sign in to continue</h1>
         <p className={styles.installSub}>
           {email !== null
@@ -519,7 +579,7 @@ export default function InstallChannelsPage() {
   }
 
   return (
-    <Shell wide>
+    <Shell wide brand={brand}>
       <div className={styles.progressBar} aria-label="Onboarding progress">
         <span className={`${styles.progressStep} ${styles.progressStepDone}`}>
           &#10003; 1. Accounts &amp; Terms
@@ -534,8 +594,17 @@ export default function InstallChannelsPage() {
 
       <h1 className={styles.installTitle}>Set up approvals &amp; alerts</h1>
       <p className={styles.installSub}>
-        Your CLI is already connected. Pair a biometric approval device or Telegram below — both are
-        optional.
+        {brand !== null ? (
+          <>
+            <strong>{brand.displayName}</strong> is already connected. Pair a biometric approval
+            device or Telegram below — both are optional.
+          </>
+        ) : (
+          <>
+            Your CLI is already connected. Pair a biometric approval device or Telegram below — both
+            are optional.
+          </>
+        )}
       </p>
 
       <div className={styles.channelsGrid}>
@@ -703,16 +772,28 @@ export default function InstallChannelsPage() {
   );
 }
 
-function Shell({ children, wide = false }: { children: React.ReactNode; wide?: boolean }) {
+function Shell({
+  children,
+  wide = false,
+  brand = null,
+}: {
+  children: React.ReactNode;
+  wide?: boolean;
+  brand?: ResolvedInstallBrand | null;
+}) {
   return (
     <main className={`${styles.daylight} ${styles.installWrap}`}>
       <div className={`${styles.installCard}${wide ? ` ${styles.installCardWide}` : ""}`}>
-        <div className={styles.installBrand}>
-          <span className={styles.brand}>
-            <SquireMark size={24} />
-            <span>trusty squire.</span>
-          </span>
-        </div>
+        {brand !== null ? (
+          <CoBrandCompactLockup brand={brand} />
+        ) : (
+          <div className={styles.installBrand}>
+            <span className={styles.brand}>
+              <SquireMark size={24} />
+              <span>trusty squire.</span>
+            </span>
+          </div>
+        )}
         {children}
       </div>
     </main>
