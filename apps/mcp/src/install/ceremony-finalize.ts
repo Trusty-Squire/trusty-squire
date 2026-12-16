@@ -21,10 +21,6 @@ import {
 } from "./ceremony-write-signal.js";
 import * as ui from "./ui.js";
 
-// Managed skill-registry URL. Advanced setup decides whether this is written
-// into the MCP config; the URL itself is product-owned and not user-editable.
-const DEFAULT_REGISTRY_URL = "https://registry.trustysquire.ai";
-
 const agentTargets = Object.keys(AGENTS) as [AgentTarget, ...AgentTarget[]];
 
 /** One host agent whose MCP config a claim should (re)write. */
@@ -50,6 +46,7 @@ export const ceremonyFinalizePlanSchema = z
         api_base_url: z.string().min(1),
         saved_at: z.string().min(1),
         machine_token: z.string().min(1).optional(),
+        // Tolerated for older CLIs sending the retired preference key; ignored.
         consent_skillify_telemetry: z.boolean().optional(),
         consent_operator_inbox_otp: z.boolean().optional(),
       })
@@ -69,7 +66,6 @@ export interface InstallClaim {
   account_id: string;
   google_email?: string;
   preferences?: {
-    registry_enabled?: boolean;
     consent_operator_inbox_otp?: boolean;
     revision?: number;
   };
@@ -87,7 +83,6 @@ export function applyInstallPreferences(
   if (!applyServerPrefs || preferences === undefined) return baseSession;
   return {
     ...baseSession,
-    consent_skillify_telemetry: preferences.registry_enabled === true,
     consent_operator_inbox_otp: preferences.consent_operator_inbox_otp !== false,
   };
 }
@@ -106,7 +101,6 @@ export interface AgentConfigWriteOptions {
 export async function writeAgentConfig(
   plan: AgentConfigPlan,
   session: SessionData,
-  noRegistry: boolean,
   { quiet }: AgentConfigWriteOptions = {},
 ): Promise<void> {
   const signal = currentCeremonyWriteSignal() ?? getSessionWriteSignal(session);
@@ -123,9 +117,6 @@ export async function writeAgentConfig(
   if (boundAccount !== undefined && boundAccount.length > 0) {
     env.TRUSTY_SQUIRE_ACCOUNT_ID = boundAccount;
   }
-  // Registry participation is also the user's consent to contribute successful
-  // non-personal signup recipes.
-  if (!noRegistry) env.TRUSTY_SQUIRE_REGISTRY_URL = DEFAULT_REGISTRY_URL;
   const launch = resolveServerLaunch();
   await agent.writeConfig({
     command: launch.command,
@@ -260,12 +251,11 @@ export async function writeCeremonyAgentConfigs(
         continue;
       }
     }
-    await writeAgentConfig(config, session, session.consent_skillify_telemetry !== true, options);
+    await writeAgentConfig(config, session, options);
   }
 }
 
 export interface ServerPreferencesSnapshot {
-  registry_enabled: boolean;
   consent_operator_inbox_otp: boolean;
   revision: number;
 }
@@ -279,7 +269,6 @@ function parseServerPreferencesSnapshot(raw: unknown): ServerPreferencesSnapshot
   if (raw === null || typeof raw !== "object") return undefined;
   const obj = raw as Record<string, unknown>;
   if (
-    typeof obj.registry_enabled !== "boolean" ||
     typeof obj.consent_operator_inbox_otp !== "boolean" ||
     typeof obj.revision !== "number" ||
     !Number.isInteger(obj.revision)
@@ -287,7 +276,6 @@ function parseServerPreferencesSnapshot(raw: unknown): ServerPreferencesSnapshot
     return undefined;
   }
   return {
-    registry_enabled: obj.registry_enabled,
     consent_operator_inbox_otp: obj.consent_operator_inbox_otp,
     revision: obj.revision,
   };
@@ -298,13 +286,10 @@ export function cleanPendingPreferences(
 ): PendingLocalPreferences | undefined {
   if (pending === undefined) return undefined;
   const out: PendingLocalPreferences = {};
-  if (pending.registry_enabled !== undefined) out.registry_enabled = { ...pending.registry_enabled };
   if (pending.consent_operator_inbox_otp !== undefined) {
     out.consent_operator_inbox_otp = { ...pending.consent_operator_inbox_otp };
   }
-  return out.registry_enabled !== undefined || out.consent_operator_inbox_otp !== undefined
-    ? out
-    : undefined;
+  return out.consent_operator_inbox_otp !== undefined ? out : undefined;
 }
 
 export function reconcilePendingAgainstSnapshot(
@@ -313,13 +298,6 @@ export function reconcilePendingAgainstSnapshot(
 ): PendingLocalPreferences | undefined {
   if (pending === undefined) return undefined;
   const out: PendingLocalPreferences = {};
-  if (
-    pending.registry_enabled !== undefined &&
-    snapshot.revision <= pending.registry_enabled.base_revision &&
-    pending.registry_enabled.value !== snapshot.registry_enabled
-  ) {
-    out.registry_enabled = { ...pending.registry_enabled };
-  }
   if (
     pending.consent_operator_inbox_otp !== undefined &&
     snapshot.revision <= pending.consent_operator_inbox_otp.base_revision &&
@@ -339,28 +317,22 @@ export function reconcilePendingAgainstSnapshot(
 export async function syncAccountPreferences(
   session: SessionData,
   expectedRevision: number,
-  patch?: { registry_enabled?: boolean; consent_operator_inbox_otp?: boolean },
+  patch?: { consent_operator_inbox_otp?: boolean },
   fetchImpl: typeof fetch = (input, init) => globalThis.fetch(input, init),
 ): Promise<SyncAccountPreferencesResult> {
   if (session.agent_session_token === undefined || session.agent_session_token.length === 0) {
     return { status: "failed" };
   }
-  const sourceRegistry =
-    patch !== undefined ? patch.registry_enabled : session.consent_skillify_telemetry;
   const sourceInboxOtp =
     patch !== undefined ? patch.consent_operator_inbox_otp : session.consent_operator_inbox_otp;
   const payload: {
     expected_revision: number;
-    registry_enabled?: false;
     consent_operator_inbox_otp?: false;
   } = { expected_revision: expectedRevision };
-  if (sourceRegistry === false) {
-    payload.registry_enabled = false;
-  }
   if (sourceInboxOtp === false) {
     payload.consent_operator_inbox_otp = false;
   }
-  if (payload.registry_enabled === undefined && payload.consent_operator_inbox_otp === undefined) {
+  if (payload.consent_operator_inbox_otp === undefined) {
     return { status: "failed" };
   }
   try {
@@ -408,13 +380,11 @@ export async function finalizeCeremonyClaim(
     readonly githubUsernames?: readonly string[];
   },
 ): Promise<SessionData> {
-  const { machine_token, consent_skillify_telemetry, consent_operator_inbox_otp } =
-    plan.baseSession;
+  const { machine_token, consent_operator_inbox_otp } = plan.baseSession;
   const base: SessionData = {
     api_base_url: plan.baseSession.api_base_url,
     saved_at: plan.baseSession.saved_at,
     ...(machine_token !== undefined ? { machine_token } : {}),
-    ...(consent_skillify_telemetry !== undefined ? { consent_skillify_telemetry } : {}),
     ...(consent_operator_inbox_otp !== undefined ? { consent_operator_inbox_otp } : {}),
   };
   const storage = await openSessionStorage();
@@ -425,28 +395,16 @@ export async function finalizeCeremonyClaim(
       ? claim.preferences.revision
       : 0;
   const pending = prior?.pending_preferences;
-  // Reconcile each pending local edit independently against the server revision:
+  // Reconcile pending local edit against the server revision:
   // - Cached preferences (no pending edit) always yield to the server so a
   //   stale machine never overwrites a newer opt-out made on another machine.
   // - A pending local edit applies only when `serverRevision <= edit.base_revision`.
-  const pendingRegistry =
-    pending?.registry_enabled !== undefined && serverRevision <= pending.registry_enabled.base_revision
-      ? pending.registry_enabled
-      : undefined;
   const pendingInboxOtp =
     pending?.consent_operator_inbox_otp !== undefined &&
     serverRevision <= pending.consent_operator_inbox_otp.base_revision
       ? pending.consent_operator_inbox_otp
       : undefined;
 
-  let effectiveRegistry =
-    pendingRegistry !== undefined
-      ? pendingRegistry.value
-      : claim.preferences === undefined &&
-          plan.applyServerPrefs &&
-          prior?.consent_skillify_telemetry !== undefined
-        ? prior.consent_skillify_telemetry
-        : resolved.consent_skillify_telemetry;
   let effectiveInboxOtp =
     pendingInboxOtp !== undefined
       ? pendingInboxOtp.value
@@ -458,12 +416,10 @@ export async function finalizeCeremonyClaim(
 
   let nextRevision = serverRevision;
   let remainingPending = cleanPendingPreferences({
-    ...(pendingRegistry !== undefined ? { registry_enabled: pendingRegistry } : {}),
     ...(pendingInboxOtp !== undefined ? { consent_operator_inbox_otp: pendingInboxOtp } : {}),
   });
   const session: SessionData = {
     ...resolved,
-    ...(effectiveRegistry !== undefined ? { consent_skillify_telemetry: effectiveRegistry } : {}),
     ...(effectiveInboxOtp !== undefined ? { consent_operator_inbox_otp: effectiveInboxOtp } : {}),
     preferences_revision: nextRevision,
     ...(remainingPending !== undefined ? { pending_preferences: remainingPending } : {}),
@@ -498,16 +454,12 @@ export async function finalizeCeremonyClaim(
   // server revision superseded them, push them atomically with expected_revision.
   // Never promote an unrelated unsynced pending edit onto the newer revision.
   if (remainingPending !== undefined) {
-    const optOutPatch: { registry_enabled?: false; consent_operator_inbox_otp?: false } = {};
-    if (remainingPending.registry_enabled?.value === false) optOutPatch.registry_enabled = false;
+    const optOutPatch: { consent_operator_inbox_otp?: false } = {};
     if (remainingPending.consent_operator_inbox_otp?.value === false) {
       optOutPatch.consent_operator_inbox_otp = false;
     }
     if (Object.keys(optOutPatch).length > 0) {
       const optOutBaseRevisions: number[] = [];
-      if (optOutPatch.registry_enabled === false && remainingPending.registry_enabled !== undefined) {
-        optOutBaseRevisions.push(remainingPending.registry_enabled.base_revision);
-      }
       if (
         optOutPatch.consent_operator_inbox_otp === false &&
         remainingPending.consent_operator_inbox_otp !== undefined
@@ -528,19 +480,12 @@ export async function finalizeCeremonyClaim(
       if (syncResult.status === "synced") {
         if (syncResult.revision !== undefined) nextRevision = syncResult.revision;
         const nextPendingCopy: PendingLocalPreferences = { ...remainingPending };
-        if (optOutPatch.registry_enabled === false) delete nextPendingCopy.registry_enabled;
         if (optOutPatch.consent_operator_inbox_otp === false) {
           delete nextPendingCopy.consent_operator_inbox_otp;
         }
         // Leave any unrelated pending edit at its ORIGINAL base_revision; only
         // drop it if the returned server snapshot already matches its value.
         if (syncResult.preferences !== undefined) {
-          if (
-            nextPendingCopy.registry_enabled !== undefined &&
-            nextPendingCopy.registry_enabled.value === syncResult.preferences.registry_enabled
-          ) {
-            delete nextPendingCopy.registry_enabled;
-          }
           if (
             nextPendingCopy.consent_operator_inbox_otp !== undefined &&
             nextPendingCopy.consent_operator_inbox_otp.value ===
@@ -556,10 +501,6 @@ export async function finalizeCeremonyClaim(
         const current = syncResult.current;
         nextRevision = current.revision;
         remainingPending = reconcilePendingAgainstSnapshot(remainingPending, current);
-        effectiveRegistry =
-          remainingPending?.registry_enabled !== undefined
-            ? remainingPending.registry_enabled.value
-            : current.registry_enabled;
         effectiveInboxOtp =
           remainingPending?.consent_operator_inbox_otp !== undefined
             ? remainingPending.consent_operator_inbox_otp.value
@@ -570,7 +511,6 @@ export async function finalizeCeremonyClaim(
 
   const finalSession: SessionData = {
     ...session,
-    ...(effectiveRegistry !== undefined ? { consent_skillify_telemetry: effectiveRegistry } : {}),
     ...(effectiveInboxOtp !== undefined ? { consent_operator_inbox_otp: effectiveInboxOtp } : {}),
     preferences_revision: nextRevision,
     ...(remainingPending !== undefined ? { pending_preferences: remainingPending } : {}),

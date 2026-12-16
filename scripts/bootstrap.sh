@@ -69,7 +69,7 @@ green "✓ Postgres ready (trusty_squire)"
 # Vault + inbox DBs live on the same instance under separate databases;
 # created by scripts/postgres-init.sh on first start. For volumes that
 # pre-date a database addition, idempotent createdb fills the gap.
-for SECONDARY_DB in trusty_squire_vault trusty_squire_inbox trusty_squire_registry; do
+for SECONDARY_DB in trusty_squire_vault trusty_squire_inbox; do
   if ! docker compose -f docker-compose.dev.yml exec -T postgres \
       psql -U dev -d trusty_squire -tAc \
       "SELECT 1 FROM pg_database WHERE datname='${SECONDARY_DB}'" 2>/dev/null \

@@ -35,7 +35,6 @@ it("discovers Exa, Groq and Cartesia through MCP without returning the 68-record
   const address = fixture.address() as { port: number };
   const api = new ApiClient({
     apiBaseUrl: `http://127.0.0.1:${address.port}`,
-    registryBaseUrl: `http://127.0.0.1:${address.port}`,
     agentSessionToken: "synthetic-session",
     accountId: "synthetic-account",
   });

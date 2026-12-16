@@ -2423,7 +2423,6 @@ describe("Model B Phase 1 — Live share security, popup adoption, cookie journa
     const mockApiBase = `http://127.0.0.1:${(mockApiServer.address() as AddressInfo).port}`;
     const realHttpApi = new ApiClient({
       apiBaseUrl: mockApiBase,
-      registryBaseUrl: mockApiBase,
       agentSessionToken: "sess-tok",
       machineToken: "mach-tok",
     });
@@ -2908,7 +2907,6 @@ describe("Model B Phase 1 — Live share security, popup adoption, cookie journa
       };
 
       const broker = new OperatorBroker({
-        registryBaseUrl: "https://registry.invalid",
         takeoverRevokeTimeoutMs: 120,
         squirewrightDriverFactory: async () => fake.driver,
         apiFactory: () =>
@@ -3412,7 +3410,6 @@ describe("Model B Phase 1 — Live share security, popup adoption, cookie journa
     const mockApiBase = `http://127.0.0.1:${(mockApiServer.address() as AddressInfo).port}`;
     const httpApi = new ApiClient({
       apiBaseUrl: mockApiBase,
-      registryBaseUrl: mockApiBase,
       agentSessionToken: "mcp_session_test",
       machineToken: "tsm_test",
     });
@@ -3456,7 +3453,6 @@ describe("Model B Phase 1 — Live share security, popup adoption, cookie journa
         : { status: "none" as const };
 
     const broker = new OperatorBroker({
-      registryBaseUrl: mockApiBase,
       squirewrightDriverFactory: async () => fake.driver,
       apiFactory: () => httpApi,
     });

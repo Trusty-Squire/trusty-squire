@@ -383,7 +383,6 @@ async function createDefaultBrokerApiHarness(merchantOrigin: string) {
   const makeApi = () =>
     new ApiClient({
       apiBaseUrl: "https://api.m1.test",
-      registryBaseUrl: "https://registry.m1.test",
       agentSessionToken: "tok_m1_real",
       accountId: "acct_m1_real",
       fetch: fetchMock,
@@ -569,7 +568,6 @@ describe("Milestone 1 real-Chromium default-provider signup/login/checkout & com
       const walPath = join(dir, "m1.wal.sqlite");
 
       const broker = new OperatorBroker({
-        registryBaseUrl: "https://registry.m1.test",
         defaultProfileDir: join(dir, "default-profile"),
         squirewrightHeadless: true,
         ceremonyJournalPath: walPath,

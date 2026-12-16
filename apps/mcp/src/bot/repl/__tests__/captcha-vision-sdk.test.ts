@@ -164,7 +164,7 @@ describe("vision CAPTCHA broker + SDK wiring", () => {
   });
 
   it("returns a scrubbed challenge on page.click, passes lastClick, and blocks screenshots under preRevealFence", async () => {
-    const broker = new OperatorBroker({ registryBaseUrl: "https://registry.trustysquire.test" });
+    const broker = new OperatorBroker({});
     cleanups.push(() => broker.shutdown());
     const mock = makeCaptchaMockDriver();
     const principal = { clientId: "client_captcha", agentId: "agent" };
@@ -231,7 +231,7 @@ describe("vision CAPTCHA broker + SDK wiring", () => {
   });
 
   it("page.observe retries a Turnstile checkbox that rendered after landing", async () => {
-    const broker = new OperatorBroker({ registryBaseUrl: "https://registry.trustysquire.test" });
+    const broker = new OperatorBroker({});
     cleanups.push(() => broker.shutdown());
     const mock = makeCaptchaMockDriver();
     mock.state.active = false;
@@ -355,7 +355,7 @@ describe("vision CAPTCHA broker + SDK wiring", () => {
   });
 
   it("mcp-captcha-vision-drift: repl surfaces a challenge the snippet dropped and attaches it as an image", async () => {
-    const broker = new OperatorBroker({ registryBaseUrl: "https://registry.trustysquire.test" });
+    const broker = new OperatorBroker({});
     cleanups.push(() => broker.shutdown());
     const mock = makeCaptchaMockDriver();
     const principal = { clientId: "client_repl_captcha", agentId: "agent" };
@@ -427,7 +427,7 @@ describe("vision CAPTCHA broker + SDK wiring", () => {
   });
 
   it("SDK captchaVisionSolver answers through page.click and stops after 2 waves", async () => {
-    const broker = new OperatorBroker({ registryBaseUrl: "https://registry.trustysquire.test" });
+    const broker = new OperatorBroker({});
     cleanups.push(() => broker.shutdown());
     const principal = { clientId: "client_sdk_captcha", agentId: "grunt-sdk" };
 

@@ -311,7 +311,6 @@ The public docs set is intentionally small:
 - `SECURITY.md`: canonical security and cryptographic contracts.
 - `docs/ARCHITECTURE.md`: canonical system overview and data flows.
 - `docs/VAULT-OPERATIONS.md`: vault operator runbook.
-- `docs/DEPLOY-registry.md`: registry deployment notes.
 
 Design memos, spike notes, stale implementation plans, and E2E scratchpads
 belong in git history or private planning material, not in the public launch

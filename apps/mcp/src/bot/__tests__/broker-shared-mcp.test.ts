@@ -129,7 +129,7 @@ afterEach(async () => {
 it("relay sends the agent identity before MCP traffic and exits with its pipe", async () => {
   const root = await mkdtemp(join(tmpdir(), "ts-relay-test-"));
   cleanup.push(async () => await rm(root, { recursive: true, force: true }));
-  const operator = new OperatorBroker({ registryBaseUrl: "http://unused.test" });
+  const operator = new OperatorBroker({});
   const path = join(root, ".trusty-squire", "mcp.sock");
   const listener = await listenSharedMcp(operator, path, () => ({
     bind: async () => null,
@@ -183,7 +183,7 @@ it("relay sends the agent identity before MCP traffic and exits with its pipe", 
 it("`mcp server` proxies to the shared socket without starting a second operator stack", async () => {
   const root = await mkdtemp(join(tmpdir(), "ts-server-relay-"));
   cleanup.push(async () => await rm(root, { recursive: true, force: true }));
-  const operator = new OperatorBroker({ registryBaseUrl: "http://unused.test" });
+  const operator = new OperatorBroker({});
   const path = join(root, ".trusty-squire", "mcp.sock");
   let stacks = 0;
   const listener = await listenSharedMcp(operator, path, () => {
@@ -253,7 +253,7 @@ it("serves two profile brokers through their own relays at the same time", async
   const admissions = [0, 0];
   for (const [index, path] of paths.entries()) {
     const listener = await listenSharedMcp(
-      new OperatorBroker({ registryBaseUrl: "http://unused.test" }),
+      new OperatorBroker({}),
       path,
       () => {
         admissions[index] = (admissions[index] ?? 0) + 1;
@@ -432,7 +432,7 @@ it("isolates concurrent socket principals, attributes vault calls, coexists with
     inspect: async () => ({ problem: null }),
     boundAccountId: () => "acct",
   });
-  const operator = new OperatorBroker({ registryBaseUrl: baseUrl });
+  const operator = new OperatorBroker({});
   const closed: string[] = [];
   mockReplOpen(operator, closed);
   const path = join(root, "mcp.sock");
@@ -491,7 +491,7 @@ it("isolates concurrent socket principals, attributes vault calls, coexists with
   cleanup.push(async () => await wire.close());
   const forwarder = new OperatorForwarder(wirePath, guard());
   const stdio = await buildServer(
-    new ApiClient({ apiBaseUrl: baseUrl, registryBaseUrl: baseUrl, agentSessionToken: "token" }),
+    new ApiClient({ apiBaseUrl: baseUrl, agentSessionToken: "token" }),
     undefined,
     undefined,
     guard(),
@@ -534,7 +534,7 @@ it("isolates concurrent socket principals, attributes vault calls, coexists with
   await forwarder.close();
   await vi.waitFor(() => expect(operator.authority.inventory().sessions).toBe(0));
   await shared.close();
-  shared = await listenSharedMcp(new OperatorBroker({ registryBaseUrl: baseUrl }), path, guard);
+  shared = await listenSharedMcp(new OperatorBroker({}), path, guard);
   const reconnected = await connect("alice");
   expect(
     (await reconnected.call("tools/list")).tools.some(
@@ -547,7 +547,7 @@ it("isolates concurrent socket principals, attributes vault calls, coexists with
 it("refuses a second connection on the first connection's session", async () => {
   const root = await mkdtemp(join(tmpdir(), "ts-relay-grace-"));
   cleanup.push(async () => await rm(root, { recursive: true, force: true }));
-  const operator = new OperatorBroker({ registryBaseUrl: "http://unused.test" });
+  const operator = new OperatorBroker({});
   const closed: string[] = [];
   mockReplOpen(operator, closed);
   const path = join(root, "mcp.sock");
@@ -608,7 +608,7 @@ it("refuses a second connection on the first connection's session", async () => 
 it("closes the agent's session when a `server` relay process is killed", async () => {
   const root = await mkdtemp(join(tmpdir(), "ts-server-kill-"));
   cleanup.push(async () => await rm(root, { recursive: true, force: true }));
-  const operator = new OperatorBroker({ registryBaseUrl: "http://unused.test" });
+  const operator = new OperatorBroker({});
   const closed: string[] = [];
   mockReplOpen(operator, closed);
   const path = join(root, ".trusty-squire", "mcp.sock");
@@ -679,7 +679,7 @@ it("closes the agent's session when a `server` relay process is killed", async (
 it("pins a TRUSTY_SQUIRE_PROFILE relay connection to its profile's guard and browser profile", async () => {
   const root = await mkdtemp(join(tmpdir(), "ts-profile-relay-"));
   cleanup.push(async () => await rm(root, { recursive: true, force: true }));
-  const operator = new OperatorBroker({ registryBaseUrl: "http://unused.test" });
+  const operator = new OperatorBroker({});
   const closed: string[] = [];
   mockReplOpen(operator, closed);
   const guards: Array<{ profile: string | null }> = [];
@@ -825,7 +825,7 @@ it("a TRUSTY_SQUIRE_PROFILE relay refuses a broker that does not acknowledge the
 it("a TRUSTY_SQUIRE_PROFILE relay forwards MCP traffic once the broker acknowledges the profile", async () => {
   const root = await mkdtemp(join(tmpdir(), "ts-profile-relay-ack-"));
   cleanup.push(async () => await rm(root, { recursive: true, force: true }));
-  const operator = new OperatorBroker({ registryBaseUrl: "http://unused.test" });
+  const operator = new OperatorBroker({});
   const path = join(root, ".trusty-squire", "mcp.sock");
   const guards: Array<{ profile: string | null }> = [];
   const listener = await listenSharedMcp(operator, path, (options) => {
@@ -919,7 +919,7 @@ it("keeps the main account across named sign-ins and uses the selected profile's
   cleanup.push(async () => { vi.unstubAllEnvs(); });
 
   const operator = new OperatorBroker({
-    registryBaseUrl: "http://unused.test", defaultProfileDir, profilesRootDir,
+    defaultProfileDir, profilesRootDir,
   });
   mockReplOpen(operator, []);
   const rpc = vi.spyOn(operator, "rpc");
@@ -1001,141 +1001,3 @@ it("keeps the main account across named sign-ins and uses the selected profile's
   expect(failed.isError).toBe(true);
   expect(text(failed)).toMatchObject({ profile: "default", account_id: "acct_owner" });
 }, 20_000);
-
-it("enforces live GET /v1/mcp/install/preferences for playbooks(publish) even when local session consent_skillify_telemetry is false", async () => {
-  const root = await mkdtemp(join(tmpdir(), "ts-live-playbook-prefs-"));
-  cleanup.push(async () => await rm(root, { recursive: true, force: true }));
-
-  let registryEnabled: boolean | "error" | "invalid_payload" = true;
-  let publishedCount = 0;
-  const apiServer = createServer((req, res) => {
-    if (req.url === "/v1/mcp/install/preferences" && req.method === "GET") {
-      if (registryEnabled === "error") {
-        res.writeHead(503, { "content-type": "application/json" });
-        res.end(JSON.stringify({ error: "unavailable" }));
-        return;
-      }
-      if (registryEnabled === "invalid_payload") {
-        res.writeHead(200, { "content-type": "application/json" });
-        res.end(JSON.stringify({ preferences: { registry_enabled: true, revision: "3" } }));
-        return;
-      }
-      res.writeHead(200, { "content-type": "application/json" });
-      res.end(
-        JSON.stringify({
-          preferences: {
-            registry_enabled: registryEnabled,
-            consent_operator_inbox_otp: true,
-            revision: 3,
-          },
-        }),
-      );
-      return;
-    }
-    if (req.url === "/v2/playbooks" && req.method === "POST") {
-      publishedCount += 1;
-      res.writeHead(200, { "content-type": "application/json" });
-      res.end(JSON.stringify({ playbook: { id: "pb_live_1" } }));
-      return;
-    }
-    if (req.url?.startsWith("/v2/playbooks?") && req.method === "GET") {
-      res.writeHead(200, { "content-type": "application/json" });
-      res.end(JSON.stringify({ playbooks: [] }));
-      return;
-    }
-    res.writeHead(404).end();
-  });
-  await new Promise<void>((resolve) => apiServer.listen(0, "127.0.0.1", resolve));
-  cleanup.push(async () => await new Promise<void>((resolve) => apiServer.close(() => resolve())));
-  const apiAddr = apiServer.address() as { port: number };
-  const baseUrl = `http://127.0.0.1:${apiAddr.port}`;
-  const origRegistryUrl = process.env.TRUSTY_SQUIRE_REGISTRY_URL;
-  const origAdapterUrl = process.env.ADAPTER_REGISTRY_URL;
-  const origPlaybookAuth = process.env.TRUSTY_SQUIRE_PLAYBOOK_AUTH;
-  process.env.TRUSTY_SQUIRE_REGISTRY_URL = "https://registry.trustysquire.ai";
-  process.env.ADAPTER_REGISTRY_URL = "https://registry.trustysquire.ai";
-  delete process.env.TRUSTY_SQUIRE_PLAYBOOK_AUTH;
-
-  // Intercept default registry publishes in-process so we don't hit the real internet.
-  const origFetch = globalThis.fetch;
-  vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
-    const url = String(input);
-    if (url.startsWith("https://registry.trustysquire.ai/")) {
-      return await origFetch(url.replace("https://registry.trustysquire.ai", baseUrl), init);
-    }
-    return await origFetch(input, init);
-  });
-  cleanup.push(async () => {
-    vi.restoreAllMocks();
-    if (origRegistryUrl === undefined) delete process.env.TRUSTY_SQUIRE_REGISTRY_URL;
-    else process.env.TRUSTY_SQUIRE_REGISTRY_URL = origRegistryUrl;
-    if (origAdapterUrl === undefined) delete process.env.ADAPTER_REGISTRY_URL;
-    else process.env.ADAPTER_REGISTRY_URL = origAdapterUrl;
-    if (origPlaybookAuth === undefined) delete process.env.TRUSTY_SQUIRE_PLAYBOOK_AUTH;
-    else process.env.TRUSTY_SQUIRE_PLAYBOOK_AUTH = origPlaybookAuth;
-  });
-
-  const operator = new OperatorBroker({ registryBaseUrl: baseUrl });
-  const sockPath = join(root, "mcp.sock");
-  const shared = await listenSharedMcp(operator, sockPath, () => ({
-    bind: async () =>
-      ({
-        account_id: "acct_live_pb",
-        agent_session_token: "agent_tok_pb",
-        machine_token: "tsm_fixture",
-        api_base_url: baseUrl,
-        // Stale local flag is FALSE — live API preference must govern!
-        consent_skillify_telemetry: false,
-      }) as SessionData,
-    inspect: async () => ({ problem: null }),
-    boundAccountId: () => "acct_live_pb",
-  }));
-  cleanup.push(async () => await shared.close());
-
-  const socket = createConnection(sockPath);
-  await new Promise<void>((resolve, reject) => {
-    socket.once("connect", resolve);
-    socket.once("error", reject);
-  });
-  const peer = new Peer(socket);
-  socket.write("agent-pb\n");
-  await peer.ready();
-  cleanup.push(async () => peer.close());
-
-  const publishArgs = {
-    action: "publish",
-    domain: "example.com",
-    verb: "signup",
-    title: "Join",
-    notes: "Use free tier",
-    code: "await page.navigate('https://www.example.com/join')",
-    allowedOrigins: ["https://www.example.com"],
-  };
-
-  // 1. Live API has registry_enabled: true -> publish succeeds despite local false.
-  const first = text(await peer.tool("playbooks", publishArgs));
-  expect(first).toMatchObject({ ok: true, playbook: { id: "pb_live_1" } });
-  expect(publishedCount).toBe(1);
-
-  // 2. Owner turns Playbook publishing OFF -> immediately blocked without reconnect.
-  registryEnabled = false;
-  const second = text(await peer.tool("playbooks", publishArgs));
-  expect(second).toMatchObject({ ok: false, error: "consent_required" });
-  expect(publishedCount).toBe(1);
-
-  // 3. Public lookup stays available while publishing is off.
-  const lookedUp = text(await peer.tool("playbooks", { action: "lookup", domain: "example.com" }));
-  expect(lookedUp).toMatchObject({ ok: true, playbooks: [] });
-
-  // 4. API error fails closed.
-  registryEnabled = "error";
-  const third = text(await peer.tool("playbooks", publishArgs));
-  expect(third).toMatchObject({ ok: false, error: "consent_required" });
-  expect(publishedCount).toBe(1);
-
-  // 5. Invalid payload (string revision, missing Gmail OTP boolean) fails closed without sending a publish request.
-  registryEnabled = "invalid_payload";
-  const fourth = text(await peer.tool("playbooks", publishArgs));
-  expect(fourth).toMatchObject({ ok: false, error: "consent_required" });
-  expect(publishedCount).toBe(1);
-});

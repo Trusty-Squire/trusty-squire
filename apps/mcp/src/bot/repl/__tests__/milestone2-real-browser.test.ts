@@ -171,7 +171,6 @@ describe.skipIf(!CHROMIUM_EXECUTABLE)(
         installBrokerBrowserCustody(custody);
 
         broker = new OperatorBroker({
-          registryBaseUrl: "https://registry.m2.test",
           profilesRootDir,
           shareTunnelFactory: async (port) => ({
             url: `http://127.0.0.1:${port}`,
@@ -554,7 +553,6 @@ describe.skipIf(!CHROMIUM_EXECUTABLE)(
         });
         installBrokerBrowserCustody(custody);
         broker = new OperatorBroker({
-          registryBaseUrl: "https://registry.m2.test",
           profilesRootDir,
         });
         const restartedBroker = broker;
@@ -802,7 +800,6 @@ describe.skipIf(!CHROMIUM_EXECUTABLE)(
         installBrokerBrowserCustody(custody);
 
         broker = new OperatorBroker({
-          registryBaseUrl: "https://registry.m2.test",
           profilesRootDir,
           shareTunnelFactory: async (port) => ({
             url: `http://127.0.0.1:${port}`,
@@ -973,7 +970,6 @@ describe.skipIf(!CHROMIUM_EXECUTABLE)(
           let dyingTunnelAlive = true;
           let dyingTunnelLaunches = 0;
           const dyingBroker = new OperatorBroker({
-            registryBaseUrl: "https://registry.m2.test",
             profilesRootDir,
             shareTunnelFactory: async (port) => {
               dyingTunnelLaunches += 1;
@@ -1043,7 +1039,6 @@ describe.skipIf(!CHROMIUM_EXECUTABLE)(
           let expiringTunnelAlive = true;
           let expiringTunnelLaunches = 0;
           const expiringBroker = new OperatorBroker({
-            registryBaseUrl: "https://registry.m2.test",
             profilesRootDir: join(workRoot, "expiring-profiles"),
             shareTunnelFactory: async (port) => {
               expiringTunnelLaunches += 1;

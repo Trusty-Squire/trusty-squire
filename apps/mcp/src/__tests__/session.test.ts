@@ -132,16 +132,14 @@ describe("SessionData round-trip", () => {
       machine_token: "tsm_token",
       agent_session_token: "mcp_sess",
       account_id: "acc",
-      consent_skillify_telemetry: true,
       consent_operator_inbox_otp: false,
     });
 
     const back = await store.read();
-    expect(back?.consent_skillify_telemetry).toBe(true);
     expect(back?.consent_operator_inbox_otp).toBe(false);
   });
 
-  it("reads a session file written before a later optional field existed", async () => {
+  it("reads a legacy session file and strips retired registry/telemetry fields", async () => {
     await fs.mkdir(path.dirname(tmpFile), { recursive: true });
     await fs.writeFile(
       tmpFile,
@@ -151,12 +149,41 @@ describe("SessionData round-trip", () => {
         machine_token: "tsm_old_token",
         agent_session_token: "mcp_sess_old",
         account_id: "acc_old",
+        consent_skillify_telemetry: true,
+        pending_preferences: {
+          registry_enabled: { value: false, base_revision: 1 },
+        },
       }),
       "utf8",
     );
     const back = await new SessionStore(tmpFile).read();
     expect(back).not.toBeNull();
     expect(back?.machine_token).toBe("tsm_old_token");
-    expect(back?.consent_skillify_telemetry).toBeUndefined();
+    expect(back).not.toHaveProperty("consent_skillify_telemetry");
+    expect(back?.pending_preferences).toBeUndefined();
+  });
+
+  it("preserves pending consent_operator_inbox_otp while stripping legacy pending registry_enabled", async () => {
+    await fs.mkdir(path.dirname(tmpFile), { recursive: true });
+    await fs.writeFile(
+      tmpFile,
+      JSON.stringify({
+        api_base_url: "https://api.test",
+        saved_at: "2026-05-01T00:00:00Z",
+        machine_token: "tsm_old_token",
+        agent_session_token: "mcp_sess_old",
+        account_id: "acc_old",
+        consent_operator_inbox_otp: false,
+        pending_preferences: {
+          registry_enabled: { value: false, base_revision: 1 },
+          consent_operator_inbox_otp: { value: false, base_revision: 2 },
+        },
+      }),
+      "utf8",
+    );
+    const back = await new SessionStore(tmpFile).read();
+    expect(back?.pending_preferences).toEqual({
+      consent_operator_inbox_otp: { value: false, base_revision: 2 },
+    });
   });
 });

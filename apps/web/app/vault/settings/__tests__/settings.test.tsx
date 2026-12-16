@@ -65,7 +65,6 @@ let proxyResponse: {
 };
 let prefsResponse: {
   preferences: {
-    registry_enabled: boolean;
     consent_operator_inbox_otp: boolean;
     revision: number;
   };
@@ -78,7 +77,6 @@ beforeEach(() => {
   proxyResponse = { configured: false, display_server: null, has_credentials: false };
   prefsResponse = {
     preferences: {
-      registry_enabled: false,
       consent_operator_inbox_otp: true,
       revision: 2,
     },
@@ -471,54 +469,52 @@ describe("Console Settings", () => {
     expect(proxySection.getByRole("alert").textContent).toContain("Invalid proxy URL");
   });
 
-  it("loads and toggles Playbook publishing and Gmail OTP preferences via /v1/mcp/install/preferences", async () => {
+  it("loads and toggles Gmail OTP preference via /v1/mcp/install/preferences without Playbook publishing", async () => {
     render(<SettingsPage />);
-    const prefsSection = within(
-      screen.getByRole("region", { name: "Playbooks & Verification" }),
-    );
+    const prefsSection = within(screen.getByRole("region", { name: "Verification" }));
 
-    const publishSwitch = prefsSection.getByRole("switch", { name: "Playbook publishing" });
+    expect(prefsSection.queryByRole("switch", { name: "Playbook publishing" })).toBeNull();
     const otpSwitch = prefsSection.getByRole("switch", {
       name: "Gmail OTP & verification links",
     });
 
     await waitFor(() => {
-      expect((publishSwitch as HTMLButtonElement).disabled).toBe(false);
-      expect(publishSwitch.getAttribute("aria-checked")).toBe("false");
+      expect((otpSwitch as HTMLButtonElement).disabled).toBe(false);
       expect(otpSwitch.getAttribute("aria-checked")).toBe("true");
     });
-    expect(prefsSection.getByText("Off")).toBeTruthy();
     expect(prefsSection.getByText("Enabled")).toBeTruthy();
 
     const user = userEvent.setup();
 
-    // Enable Playbook publishing
+    // Turn off Gmail OTP & verification links (ignores legacy registry_enabled if API still returns it)
     api.apiPut.mockResolvedValueOnce({
       ok: true,
       revision: 3,
       preferences: {
-        registry_enabled: true,
-        consent_operator_inbox_otp: true,
+        registry_enabled: false,
+        consent_operator_inbox_otp: false,
         revision: 3,
       },
     });
-    await user.click(publishSwitch);
+    await user.click(otpSwitch);
     await waitFor(() =>
       expect(api.apiPut).toHaveBeenCalledWith("/v1/mcp/install/preferences", {
         expected_revision: 2,
-        registry_enabled: true,
+        consent_operator_inbox_otp: false,
       }),
     );
-    await waitFor(() => expect(publishSwitch.getAttribute("aria-checked")).toBe("true"));
-    expect(screen.getByRole("status").textContent).toContain("Playbook publishing enabled.");
+    await waitFor(() => expect(otpSwitch.getAttribute("aria-checked")).toBe("false"));
+    expect(prefsSection.getByText("Off")).toBeTruthy();
+    expect(screen.getByRole("status").textContent).toContain(
+      "Gmail OTP & verification links turned off.",
+    );
 
-    // Turn off Gmail OTP & verification links
+    // Re-enable Gmail OTP & verification links
     api.apiPut.mockResolvedValueOnce({
       ok: true,
       revision: 4,
       preferences: {
-        registry_enabled: true,
-        consent_operator_inbox_otp: false,
+        consent_operator_inbox_otp: true,
         revision: 4,
       },
     });
@@ -526,26 +522,23 @@ describe("Console Settings", () => {
     await waitFor(() =>
       expect(api.apiPut).toHaveBeenCalledWith("/v1/mcp/install/preferences", {
         expected_revision: 3,
-        consent_operator_inbox_otp: false,
+        consent_operator_inbox_otp: true,
       }),
     );
-    await waitFor(() => expect(otpSwitch.getAttribute("aria-checked")).toBe("false"));
+    await waitFor(() => expect(otpSwitch.getAttribute("aria-checked")).toBe("true"));
     expect(screen.getByRole("status").textContent).toContain(
-      "Gmail OTP & verification links turned off.",
+      "Gmail OTP & verification links enabled.",
     );
   });
 
   it("retries once on 409 revision_conflict with fresh revision and surfaces an alert on repeated conflict or error", async () => {
     render(<SettingsPage />);
-    const prefsSection = within(
-      screen.getByRole("region", { name: "Playbooks & Verification" }),
-    );
-    const publishSwitch = prefsSection.getByRole("switch", { name: "Playbook publishing" });
+    const prefsSection = within(screen.getByRole("region", { name: "Verification" }));
     const otpSwitch = prefsSection.getByRole("switch", {
       name: "Gmail OTP & verification links",
     });
 
-    await waitFor(() => expect((publishSwitch as HTMLButtonElement).disabled).toBe(false));
+    await waitFor(() => expect((otpSwitch as HTMLButtonElement).disabled).toBe(false));
     const user = userEvent.setup();
 
     // 1. Single 409 conflict: updates from err.data.preferences and retries once with fresh revision.
@@ -554,8 +547,7 @@ describe("Console Settings", () => {
         new api.ApiError(409, "revision_conflict", {
           error: "revision_conflict",
           preferences: {
-            registry_enabled: false,
-            consent_operator_inbox_otp: false,
+            consent_operator_inbox_otp: true,
             revision: 7,
           },
         }),
@@ -564,24 +556,22 @@ describe("Console Settings", () => {
         ok: true,
         revision: 8,
         preferences: {
-          registry_enabled: true,
           consent_operator_inbox_otp: false,
           revision: 8,
         },
       });
 
-    await user.click(publishSwitch);
+    await user.click(otpSwitch);
 
     await waitFor(() => expect(api.apiPut).toHaveBeenCalledTimes(2));
     expect(api.apiPut).toHaveBeenNthCalledWith(1, "/v1/mcp/install/preferences", {
       expected_revision: 2,
-      registry_enabled: true,
+      consent_operator_inbox_otp: false,
     });
     expect(api.apiPut).toHaveBeenNthCalledWith(2, "/v1/mcp/install/preferences", {
       expected_revision: 7,
-      registry_enabled: true,
+      consent_operator_inbox_otp: false,
     });
-    expect(publishSwitch.getAttribute("aria-checked")).toBe("true");
     expect(otpSwitch.getAttribute("aria-checked")).toBe("false");
     expect(prefsSection.queryByRole("alert")).toBeNull();
 
@@ -591,7 +581,6 @@ describe("Console Settings", () => {
         new api.ApiError(409, "revision_conflict", {
           error: "revision_conflict",
           preferences: {
-            registry_enabled: true,
             consent_operator_inbox_otp: false,
             revision: 9,
           },
@@ -601,27 +590,25 @@ describe("Console Settings", () => {
         new api.ApiError(409, "revision_conflict", {
           error: "revision_conflict",
           preferences: {
-            registry_enabled: false,
             consent_operator_inbox_otp: true,
             revision: 10,
           },
         }),
       );
 
-    await user.click(publishSwitch);
+    await user.click(otpSwitch);
     expect((await prefsSection.findByRole("alert")).textContent).toContain(
       "Settings changed in another tab or device",
     );
-    expect(publishSwitch.getAttribute("aria-checked")).toBe("false");
     expect(otpSwitch.getAttribute("aria-checked")).toBe("true");
 
     // 3. Non-409 error shows inline alert and preserves current server state.
     api.apiPut.mockRejectedValueOnce(new api.ApiError(500, "Preferences store unavailable"));
-    await user.click(publishSwitch);
+    await user.click(otpSwitch);
     expect((await prefsSection.findByRole("alert")).textContent).toBe(
       "Preferences store unavailable",
     );
-    expect(publishSwitch.getAttribute("aria-checked")).toBe("false");
+    expect(otpSwitch.getAttribute("aria-checked")).toBe("true");
   });
 
   it("shows loading/unknown states and ignores a slow earlier preferences GET after a toggle save", async () => {
@@ -637,7 +624,6 @@ describe("Console Settings", () => {
         if (prefsGetCount === 1) return firstGet;
         return Promise.resolve({
           preferences: {
-            registry_enabled: false,
             consent_operator_inbox_otp: true,
             revision: 5,
           },
@@ -666,43 +652,36 @@ describe("Console Settings", () => {
         <SettingsPage />
       </StrictMode>,
     );
-    const prefsSection = within(
-      screen.getByRole("region", { name: "Playbooks & Verification" }),
-    );
-    const publishSwitch = prefsSection.getByRole("switch", { name: "Playbook publishing" });
-    await waitFor(() => expect((publishSwitch as HTMLButtonElement).disabled).toBe(false));
+    const prefsSection = within(screen.getByRole("region", { name: "Verification" }));
+    const otpSwitch = prefsSection.getByRole("switch", {
+      name: "Gmail OTP & verification links",
+    });
+    await waitFor(() => expect((otpSwitch as HTMLButtonElement).disabled).toBe(false));
 
-    // Toggle and save Playbook publishing ON while first GET is still unresolved.
+    // Toggle and save Gmail OTP OFF while first GET is still unresolved.
     api.apiPut.mockResolvedValueOnce({
       ok: true,
       revision: 6,
       preferences: {
-        registry_enabled: true,
-        consent_operator_inbox_otp: true,
+        consent_operator_inbox_otp: false,
         revision: 6,
       },
     });
-    await userEvent.setup().click(publishSwitch);
-    await waitFor(() => expect(publishSwitch.getAttribute("aria-checked")).toBe("true"));
+    await userEvent.setup().click(otpSwitch);
+    await waitFor(() => expect(otpSwitch.getAttribute("aria-checked")).toBe("false"));
 
-    // Resolve the stale first GET with registry_enabled: false — must NOT overwrite saved state!
+    // Resolve the stale first GET with consent_operator_inbox_otp: true — must NOT overwrite saved state!
     resolveFirstGet({
       preferences: {
-        registry_enabled: false,
-        consent_operator_inbox_otp: false,
+        consent_operator_inbox_otp: true,
         revision: 1,
       },
     });
     await Promise.resolve();
     await Promise.resolve();
-    expect(publishSwitch.getAttribute("aria-checked")).toBe("true");
-    expect(
-      prefsSection
-        .getByRole("switch", { name: "Gmail OTP & verification links" })
-        .getAttribute("aria-checked"),
-    ).toBe("true");
+    expect(otpSwitch.getAttribute("aria-checked")).toBe("false");
 
-    // Verify load failure renders Unknown state + alert with disabled switches.
+    // Verify load failure renders Unknown state + alert with disabled switch.
     cleanup();
     api.apiGet.mockImplementation((path: string) => {
       if (path === "/v1/mcp/install/preferences") {
@@ -727,14 +706,15 @@ describe("Console Settings", () => {
     });
 
     render(<SettingsPage />);
-    const failedSection = within(
-      screen.getByRole("region", { name: "Playbooks & Verification" }),
-    );
+    const failedSection = within(screen.getByRole("region", { name: "Verification" }));
     expect((await failedSection.findByRole("alert")).textContent).toBe("Preferences offline");
-    expect(failedSection.getAllByText("Unknown")).toHaveLength(2);
+    expect(failedSection.getAllByText("Unknown")).toHaveLength(1);
     expect(
-      (failedSection.getByRole("switch", { name: "Playbook publishing" }) as HTMLButtonElement)
-        .disabled,
+      (
+        failedSection.getByRole("switch", {
+          name: "Gmail OTP & verification links",
+        }) as HTMLButtonElement
+      ).disabled,
     ).toBe(true);
   });
 });

@@ -271,7 +271,6 @@ describe("goose YAML writer", () => {
       args: ["-y", "@trusty-squire/mcp@0.9.19-rc.12", "server"],
       env: {
         TRUSTY_SQUIRE_AGENT_IDENTITY: "goose",
-        TRUSTY_SQUIRE_REGISTRY_URL: "https://registry.trustysquire.ai",
       },
     });
 
@@ -291,9 +290,7 @@ describe("goose YAML writer", () => {
       "server",
     ]);
     expect(parsed.extensions.squire.envs.CUSTOM_ENV).toBe("preserved");
-    expect(parsed.extensions.squire.envs.TRUSTY_SQUIRE_REGISTRY_URL).toBe(
-      "https://registry.trustysquire.ai",
-    );
+    expect(parsed.extensions.squire.envs.TRUSTY_SQUIRE_REGISTRY_URL).toBeUndefined();
   });
 
   // Regression: pre-rc.21 writeConfig replaced the entire envs block on
@@ -446,7 +443,6 @@ describe("opencode JSONC writer", () => {
     args: ["-y", "@trusty-squire/mcp", "server"],
     env: {
       TRUSTY_SQUIRE_AGENT_IDENTITY: "opencode",
-      TRUSTY_SQUIRE_REGISTRY_URL: "https://registry.trustysquire.ai",
     },
   };
 
@@ -566,8 +562,14 @@ describe("opencode JSONC writer", () => {
     expect(parsed.mcp.squire.environment.UNIVERSAL_BOT_PREFER_CHEAP).toBeUndefined();
   });
 
-  it("removes registry routing when a reconnect opts out", async () => {
-    await AGENTS.opencode.writeConfig(input);
+  it("prunes stale TRUSTY_SQUIRE_REGISTRY_URL from prior configs on reconnect", async () => {
+    await AGENTS.opencode.writeConfig({
+      ...input,
+      env: {
+        TRUSTY_SQUIRE_AGENT_IDENTITY: "opencode",
+        TRUSTY_SQUIRE_REGISTRY_URL: "https://registry.trustysquire.ai",
+      },
+    });
     await AGENTS.opencode.writeConfig({
       ...input,
       env: { TRUSTY_SQUIRE_AGENT_IDENTITY: "opencode" },

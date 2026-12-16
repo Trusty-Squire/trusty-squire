@@ -265,10 +265,9 @@ describe("audit_log", () => {
 });
 
 describe("TOOLS registry", () => {
-  it("exposes exactly the lean v2.0 surface (repl + playbooks + vault tools) with clean input schemas", () => {
+  it("exposes exactly the lean v2.0 surface (repl + vault tools) with clean input schemas", () => {
     const target = [
       "repl",
-      "playbooks",
       "list_credentials",
       "list_payment_cards",
       "edit_payment_card",
@@ -285,8 +284,9 @@ describe("TOOLS registry", () => {
       "store_credential",
       "use_credential",
     ];
-    expect(target).toHaveLength(5);
+    expect(target).toHaveLength(4);
     expect(TOOLS.map((tool) => tool.name).sort()).toEqual([...target, ...unchanged].sort());
+    expect(findTool("playbooks")).toBeNull();
     const assertNoKind = (schema: unknown): void => {
       if (typeof schema !== "object" || schema === null) return;
       if (!Array.isArray(schema)) expect(Object.keys(schema)).not.toContain("kind");
@@ -304,13 +304,13 @@ describe("TOOLS registry", () => {
 
   it("does not expose removed legacy extract-failure diagnostics tools", () => {
     const tools = buildToolRegistry({ TRUSTY_SQUIRE_DIAGNOSTICS: "1" });
-    expect(tools).toHaveLength(15);
+    expect(tools).toHaveLength(14);
     expect(tools.map((tool) => tool.name)).not.toEqual(
-      expect.arrayContaining(["list_extract_failures", "get_extract_failure"]),
+      expect.arrayContaining(["list_extract_failures", "get_extract_failure", "playbooks"]),
     );
   });
 
-  it("exposes the lean v2.0 tool surface (repl + playbooks + vault tools) with zero legacy operate_* or inject_card tools", () => {
+  it("exposes the lean v2.0 tool surface (repl + vault tools) with zero legacy operate_* or inject_card tools", () => {
     const names = TOOLS.map((t) => t.name);
     expect(names).toContain("repl");
     expect(names).toContain("list_credentials");

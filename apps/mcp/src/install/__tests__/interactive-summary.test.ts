@@ -20,7 +20,6 @@ import type { InteractiveConfig } from "../interactive.js";
 function baseConfig(overrides: Partial<InteractiveConfig> = {}): InteractiveConfig {
   return {
     target: "claude-code",
-    registryEnabled: true,
     advancedConfigured: false,
     ...overrides,
   };

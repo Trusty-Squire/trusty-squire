@@ -138,10 +138,6 @@ type Argv = {
   // --account=<id>: sessions are stored one per account, so `logout` needs to
   // say WHICH account it is clearing. Defaults to the most recently connected.
   account?: string;
-  // Skill registry is product-owned infrastructure. Advanced setup controls
-  // whether this install participates; registry ON is also the user's consent
-  // to contribute successful non-personal signup recipes back to the registry.
-  noRegistry: boolean;
   // --skip-browser:
   // don't launch the bot's Chrome at the confirm URL. Print the URL
   // for the user to open in their own browser, then poll for claim.
@@ -170,7 +166,6 @@ type Argv = {
 };
 
 interface InstallConsent {
-  skillifyTelemetry: boolean;
   operatorInboxOtp: boolean;
 }
 
@@ -244,11 +239,11 @@ function parseArgs(argv: string[]): Argv {
     const attached = equals === -1 ? undefined : arg.slice(equals + 1);
     if (flag === "--registry-url") {
       rejectDeprecatedCli(
-        "`--registry-url` has been removed. Trusty Squire uses the managed skill registry.",
+        "`--registry-url` has been removed; the playbook registry has been retired.",
       );
     } else if (flag === "--registry") {
       rejectDeprecatedCli(
-        "`--registry` has been removed because the managed registry is enabled by default.",
+        "`--registry` has been removed; the playbook registry has been retired.",
       );
     } else if (flag === "--provider") {
       rejectDeprecatedCli(
@@ -266,7 +261,7 @@ function parseArgs(argv: string[]): Argv {
       rejectDeprecatedCli("`--api-base` has been removed. Set TRUSTY_SQUIRE_API_BASE instead.");
     } else if (flag === "--no-registry") {
       rejectDeprecatedCli(
-        "`--no-registry` has been removed. Run `settings` to disable registry participation.",
+        "`--no-registry` has been removed; the playbook registry has been retired.",
       );
     } else if (flag === "--no-interactive" && parsedCommand !== "settings") {
       rejectDeprecatedCli(
@@ -382,7 +377,6 @@ function parseArgs(argv: string[]): Argv {
     skipBrowser,
     forceRelogin,
     ...(forceReloginProvider !== undefined ? { forceReloginProvider } : {}),
-    noRegistry: false,
     // The picker draws on stdout, which is the machine channel under --json.
     noInteractive: json || noInteractiveFlag,
     ...(noWait ? { noWait } : {}),
@@ -1124,7 +1118,6 @@ async function runConnectInstall(
       api_base_url: args.apiBase,
       saved_at: new Date().toISOString(),
       machine_token: machine.machine_token,
-      consent_skillify_telemetry: consent.skillifyTelemetry,
       consent_operator_inbox_otp: consent.operatorInboxOtp,
     };
     claim = await runInstallClaim(args.apiBase, agentIdentity, baseSession, args.skipBrowser, {
@@ -1194,7 +1187,6 @@ async function runConnectInstall(
   const session = claim.session;
   const storage = await openSessionStorage();
   await storage.write(session);
-  args.noRegistry = session.consent_skillify_telemetry !== true;
   args.consentOperatorInboxOtp = session.consent_operator_inbox_otp !== false;
 
   let providers: OAuthProviderId[] | null = null;
@@ -1513,7 +1505,6 @@ async function hydrateArgsFromStoredPreferences(args: Argv, accountId?: string):
   try {
     const session = await (await openSessionStorage()).read(accountId);
     if (session === null) return;
-    args.noRegistry = session.consent_skillify_telemetry !== true;
     args.consentOperatorInboxOtp = session.consent_operator_inbox_otp !== false;
   } catch {
     // Best-effort. Missing inbox preference uses the default-on setting.
@@ -1630,7 +1621,6 @@ async function checkAlreadyProvisioned(
 
 function consentFromArgs(args: Argv): InstallConsent {
   return {
-    skillifyTelemetry: !args.noRegistry,
     operatorInboxOtp: args.consentOperatorInboxOtp !== false,
   };
 }
@@ -1644,17 +1634,12 @@ async function ensureConsentRecorded(
     const storage = await openSessionStorage();
     const session = await storage.read(accountId);
     if (session === null) return;
-    if (
-      !overwrite &&
-      session.consent_skillify_telemetry !== undefined &&
-      session.consent_operator_inbox_otp !== undefined
-    ) {
+    if (!overwrite && session.consent_operator_inbox_otp !== undefined) {
       return;
     }
     await storage.write({
       ...session,
       saved_at: new Date().toISOString(),
-      consent_skillify_telemetry: consent.skillifyTelemetry,
       consent_operator_inbox_otp: consent.operatorInboxOtp,
     });
   } catch {
@@ -1827,7 +1812,7 @@ function printHelp(): void {
   );
   console.warn(`  Values accept --flag=value or --flag value.`);
   console.warn(
-    `  Manage playbook publishing and Gmail OTP at https://trustysquire.ai/vault/settings; TRUSTY_SQUIRE_API_BASE selects a development API.`,
+    `  Manage Gmail OTP and account settings at https://trustysquire.ai/vault/settings; TRUSTY_SQUIRE_API_BASE selects a development API.`,
   );
   console.warn("");
   console.warn(`${chalk.bold("Flags for settings")}`);

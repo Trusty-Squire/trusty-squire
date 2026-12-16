@@ -566,7 +566,7 @@ async function startSmokeMcp(home: string): Promise<{ close(): Promise<void> }> 
   const socket = sharedMcpSocketPath(home, profile);
   await fs.mkdir(path.dirname(socket), { recursive: true, mode: 0o700 });
   return await listenSharedMcp(
-    new OperatorBroker({ registryBaseUrl: "http://unused.test", defaultProfileDir: profile }),
+    new OperatorBroker({ defaultProfileDir: profile }),
     socket,
     (options) =>
       createSessionGuard({

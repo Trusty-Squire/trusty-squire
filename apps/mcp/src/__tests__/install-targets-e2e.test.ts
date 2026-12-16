@@ -234,7 +234,6 @@ async function readSquireConfig(target: (typeof TARGETS)[number]): Promise<Parse
 function expectSquireConfig(
   config: ParsedSquireConfig,
   target: (typeof TARGETS)[number],
-  registryEnabled: boolean,
   accountId = "acct_test",
   profileDir = process.env.TRUSTY_SQUIRE_PROFILE_DIR,
 ): void {
@@ -258,11 +257,7 @@ function expectSquireConfig(
     TRUSTY_SQUIRE_ACCOUNT_ID: accountId,
     TRUSTY_SQUIRE_PROFILE_DIR: profileDir,
   });
-  if (registryEnabled) {
-    expect(env).toMatchObject({ TRUSTY_SQUIRE_REGISTRY_URL: "https://registry.trustysquire.ai" });
-  } else {
-    expect(env).not.toHaveProperty("TRUSTY_SQUIRE_REGISTRY_URL");
-  }
+  expect(env).not.toHaveProperty("TRUSTY_SQUIRE_REGISTRY_URL");
 }
 
 const TUNNEL_URL = "https://tunnel.invalid/#p=secret";
@@ -361,7 +356,6 @@ it("reports service startup failure before enrollment or config publication", as
         apiBase: "https://test.invalid",
         skipBrowser: true,
         forceRelogin: false,
-        noRegistry: false,
         noInteractive: true,
         json: true,
       }),
@@ -390,7 +384,6 @@ describe("connect --target=<agent> writes a valid config", () => {
         // for this target," and keeps the test fast (no Chrome boot).
         skipBrowser: true,
         forceRelogin: false,
-        noRegistry: false,
         noInteractive: false,
       });
 
@@ -405,7 +398,7 @@ describe("connect --target=<agent> writes a valid config", () => {
         .catch(() => false);
       expect(exists, `${target}: config file should exist at ${configPath}`).toBe(true);
 
-      expectSquireConfig(await readSquireConfig(target), target, true);
+      expectSquireConfig(await readSquireConfig(target), target);
     });
   }
 
@@ -420,7 +413,6 @@ describe("connect --target=<agent> writes a valid config", () => {
       apiBase: "https://test.invalid",
       skipBrowser: false,
       forceRelogin: false,
-      noRegistry: false,
       noInteractive: true,
     });
 
@@ -443,7 +435,7 @@ describe("connect --target=<agent> writes a valid config", () => {
         ],
       },
     });
-    expectSquireConfig(await readSquireConfig("hermes"), "hermes", true);
+    expectSquireConfig(await readSquireConfig("hermes"), "hermes");
     const session = await (await openSessionStorage()).read();
     expect(session?.account_id).toBe("acct_test");
     expect(session?.agent_session_token).toBe("ts_agent_test_token");
@@ -469,7 +461,6 @@ describe("connect --target=<agent> writes a valid config", () => {
       apiBase: "https://test.invalid",
       skipBrowser: false,
       forceRelogin: false,
-      noRegistry: false,
       noInteractive: true,
     });
 
@@ -517,7 +508,6 @@ describe("connect --target=<agent> writes a valid config", () => {
         apiBase: "https://test.invalid",
         skipBrowser: false,
         forceRelogin: false,
-        noRegistry: false,
         noInteractive: false,
       });
       expect(confirm).not.toHaveBeenCalled();
@@ -541,14 +531,13 @@ describe("connect --target=<agent> writes a valid config", () => {
         apiBase: "https://test.invalid",
         skipBrowser: false,
         forceRelogin: false,
-        noRegistry: false,
         noInteractive: false,
       });
 
       const configuredTargets = lastCeremonyStart().finalize.agentConfigs.map((c) => c.target).sort();
       expect(configuredTargets).toEqual(["claude-code", "cursor"]);
-      expectSquireConfig(await readSquireConfig("claude-code"), "claude-code", true);
-      expectSquireConfig(await readSquireConfig("cursor"), "cursor", true);
+      expectSquireConfig(await readSquireConfig("claude-code"), "claude-code");
+      expectSquireConfig(await readSquireConfig("cursor"), "cursor");
     } finally {
       for (const spy of spies) spy.mockRestore();
     }
@@ -564,7 +553,6 @@ describe("connect --target=<agent> writes a valid config", () => {
         apiBase: "https://test.invalid",
         skipBrowser: false,
         forceRelogin: false,
-        noRegistry: false,
         noInteractive: false,
       });
 
@@ -589,7 +577,6 @@ describe("connect --target=<agent> writes a valid config", () => {
         apiBase: "https://test.invalid",
         skipBrowser: false,
         forceRelogin: false,
-        noRegistry: false,
         noInteractive: true,
         json: true,
       });
@@ -653,7 +640,6 @@ describe("connect --target=<agent> writes a valid config", () => {
           apiBase: "https://test.invalid",
           skipBrowser: false,
           forceRelogin,
-          noRegistry: false,
           noInteractive: true,
           json: true,
         });
@@ -707,7 +693,6 @@ describe("connect --target=<agent> writes a valid config", () => {
         apiBase: "https://test.invalid",
         skipBrowser: false,
         forceRelogin: false,
-        noRegistry: false,
         noInteractive: true,
       });
       expect(lastCeremonyStart().namedTunnel).toEqual({
@@ -732,7 +717,6 @@ describe("connect --target=<agent> writes a valid config", () => {
       apiBase: "https://test.invalid",
       skipBrowser: false,
       forceRelogin: false,
-      noRegistry: false,
       noInteractive: true,
     });
     expect(lastCeremonyStart().setupCode).toBe("test_setup_code");
@@ -750,7 +734,6 @@ describe("connect --target=<agent> writes a valid config", () => {
         apiBase: "https://test.invalid",
         skipBrowser: true,
         forceRelogin: false,
-        noRegistry: false,
         noInteractive: true,
         json: true,
       });
@@ -767,40 +750,7 @@ describe("connect --target=<agent> writes a valid config", () => {
     }
   });
 
-  it("--no-registry omits TRUSTY_SQUIRE_REGISTRY_URL from the config", async () => {
-    await connect({
-      command: "connect",
-      target: TARGETS[0]!,
-      apiBase: "https://test.invalid",
-      skipBrowser: true,
-      forceRelogin: false,
-      noRegistry: true,
-      noInteractive: false,
-    });
-    expectSquireConfig(await readSquireConfig(TARGETS[0]!), TARGETS[0]!, false);
-  });
-
-  it("keeps registry and skillification consent off when registry is disabled", async () => {
-    await connect({
-      command: "connect",
-      target: TARGETS[0]!,
-      apiBase: "https://test.invalid",
-      skipBrowser: true,
-      forceRelogin: false,
-      noRegistry: true,
-      noInteractive: false,
-    });
-    expectSquireConfig(await readSquireConfig(TARGETS[0]!), TARGETS[0]!, false);
-    const sessionPath = path.join(process.env.XDG_CONFIG_HOME!, "trusty-squire", "session.json");
-    const session = JSON.parse(await fs.readFile(sessionPath, "utf8")) as {
-      consent_skillify_telemetry?: boolean;
-      consent_operator_inbox_otp?: boolean;
-    };
-    expect(session.consent_skillify_telemetry).toBe(false);
-    expect(session.consent_operator_inbox_otp).toBe(true);
-  });
-
-  it("writes the managed registry URL and skillification consent when registry is enabled", async () => {
+  it("omits TRUSTY_SQUIRE_REGISTRY_URL and retired telemetry consent from config and session", async () => {
     const prev = process.env.TRUSTY_SQUIRE_REGISTRY_URL;
     process.env.TRUSTY_SQUIRE_REGISTRY_URL = "https://staging.registry.test";
     try {
@@ -810,16 +760,12 @@ describe("connect --target=<agent> writes a valid config", () => {
         apiBase: "https://test.invalid",
         skipBrowser: true,
         forceRelogin: false,
-        noRegistry: false,
         noInteractive: false,
       });
-      expectSquireConfig(await readSquireConfig(TARGETS[0]!), TARGETS[0]!, true);
+      expectSquireConfig(await readSquireConfig(TARGETS[0]!), TARGETS[0]!);
       const sessionPath = path.join(process.env.XDG_CONFIG_HOME!, "trusty-squire", "session.json");
-      const session = JSON.parse(await fs.readFile(sessionPath, "utf8")) as {
-        consent_skillify_telemetry?: boolean;
-        consent_operator_inbox_otp?: boolean;
-      };
-      expect(session.consent_skillify_telemetry).toBe(true);
+      const session = JSON.parse(await fs.readFile(sessionPath, "utf8")) as Record<string, unknown>;
+      expect(session).not.toHaveProperty("consent_skillify_telemetry");
       expect(session.consent_operator_inbox_otp).toBe(true);
     } finally {
       if (prev === undefined) delete process.env.TRUSTY_SQUIRE_REGISTRY_URL;
@@ -847,11 +793,10 @@ describe("connect --target=<agent> writes a valid config", () => {
       apiBase: "https://test.invalid",
       skipBrowser: true,
       forceRelogin: false,
-      noRegistry: false,
       noInteractive: false,
     });
 
-    expectSquireConfig(await readSquireConfig("claude-code"), "claude-code", true);
+    expectSquireConfig(await readSquireConfig("claude-code"), "claude-code");
     expect((await (await openSessionStorage()).read())?.account_id).toBe("acct_other");
   });
 
@@ -897,7 +842,6 @@ describe("connect --target=<agent> writes a valid config", () => {
         skipBrowser: false,
         forceRelogin: true,
         forceReloginProvider: "google",
-        noRegistry: false,
         noInteractive: true,
       });
 
@@ -992,7 +936,6 @@ describe("connect --target=<agent> writes a valid config", () => {
         apiBase: "https://test.invalid",
         skipBrowser: false,
         forceRelogin: true,
-        noRegistry: false,
         noInteractive: true,
       });
       // The busy profile's cookie clear rides the ceremony tab instead.
@@ -1015,7 +958,6 @@ describe("connect --target=<agent> writes a valid config", () => {
       expectSquireConfig(
         await readSquireConfig("hermes"),
         "hermes",
-        true,
         "acct_new",
         hermesProfile,
       );
@@ -1046,7 +988,6 @@ describe("connect --target=<agent> writes a valid config", () => {
       apiBase: "https://test.invalid",
       skipBrowser: false,
       forceRelogin: false,
-      noRegistry: false,
       noInteractive: true,
     });
 
@@ -1077,7 +1018,6 @@ describe("connect --target=<agent> writes a valid config", () => {
           apiBase: "https://test.invalid",
           skipBrowser: false,
           forceRelogin: false,
-          noRegistry: false,
           noInteractive: true,
           json: true,
         }),
@@ -1119,7 +1059,6 @@ describe("connect --target=<agent> writes a valid config", () => {
           apiBase: "https://test.invalid",
           skipBrowser: false,
           forceRelogin: false,
-          noRegistry: false,
           noInteractive: true,
           json: true,
         }),
@@ -1162,7 +1101,6 @@ describe("connect --target=<agent> writes a valid config", () => {
           apiBase: "https://test.invalid",
           skipBrowser: false,
           forceRelogin: false,
-          noRegistry: false,
           noInteractive: true,
           json: true,
         }),
@@ -1193,7 +1131,6 @@ describe("connect --target=<agent> writes a valid config", () => {
         apiBase: "https://test.invalid",
         skipBrowser: true,
         forceRelogin: false,
-        noRegistry: false,
         noInteractive: true,
         json: true,
       });
@@ -1242,7 +1179,6 @@ describe("connect --target=<agent> writes a valid config", () => {
           apiBase: "https://test.invalid",
           skipBrowser: false,
           forceRelogin: false,
-          noRegistry: false,
           noInteractive: true,
           json: true,
         }),
@@ -1278,7 +1214,6 @@ describe("connect --target=<agent> writes a valid config", () => {
         apiBase: "https://test.invalid",
         skipBrowser: false,
         forceRelogin: false,
-        noRegistry: false,
         noInteractive: true,
         json: true,
       });
@@ -1319,7 +1254,6 @@ describe("connect --target=<agent> writes a valid config", () => {
         apiBase: "https://test.invalid",
         skipBrowser: true,
         forceRelogin: false,
-        noRegistry: false,
         noInteractive: true,
         json: true,
       });
@@ -1367,7 +1301,6 @@ describe("connect --target=<agent> writes a valid config", () => {
       machine_token: "tsm_existing",
       agent_session_token: "ts_existing_valid",
       account_id: "acct_tty_hint",
-      consent_skillify_telemetry: false,
       consent_operator_inbox_otp: true,
     });
     const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
@@ -1388,7 +1321,6 @@ describe("connect --target=<agent> writes a valid config", () => {
         apiBase: "https://test.invalid",
         skipBrowser: false,
         forceRelogin: false,
-        noRegistry: false,
         noInteractive: false,
       });
       expect(confirm).not.toHaveBeenCalled();
@@ -1415,7 +1347,7 @@ describe("connect --target=<agent> writes a valid config", () => {
       "Pass --force-relogin to switch accounts.",
     ]);
     for (const target of refreshed) {
-      expectSquireConfig(await readSquireConfig(target), target, false, "acct_tty_hint");
+      expectSquireConfig(await readSquireConfig(target), target, "acct_tty_hint");
       if (!withWarnings || target !== "hermes") {
         expect(await fs.readFile(AGENTS[target].skill_path(), "utf8")).toBe(bundledSkill);
       }
@@ -1479,7 +1411,6 @@ describe("connect --target=<agent> writes a valid config", () => {
         apiBase: "https://test.invalid",
         skipBrowser: true,
         forceRelogin: false,
-        noRegistry: false,
         noInteractive: false,
       });
       const claudeEnv = (await readSquireConfig("claude-code")).env as Record<string, string>;
@@ -1546,7 +1477,6 @@ describe("connect --target=<agent> writes a valid config", () => {
           skipBrowser: false,
           forceRelogin: true,
           forceReloginProvider: provider,
-          noRegistry: false,
           noInteractive: true,
         });
         const config = await readSquireConfig("hermes");
@@ -1567,15 +1497,15 @@ describe("connect --target=<agent> writes a valid config", () => {
     },
   );
 
-  it("keeps registry contribution off on fresh install and preserves local opt-out on re-pair", async () => {
-    // 1. Fresh install: server returns registry_enabled: false when no choice exists.
+  it("preserves local Gmail OTP opt-out on re-pair even when server omits install_preferences", async () => {
+    // 1. Fresh install: server returns consent_operator_inbox_otp: false (plus legacy registry_enabled ignored).
     vi.mocked(installPoll).mockResolvedValueOnce({
       status: "claimed",
       agent_session_token: "ts_agent_fresh_off",
-      account_id: "acct_registry_optout",
+      account_id: "acct_inbox_optout",
       install_preferences: {
         registry_enabled: false,
-        consent_operator_inbox_otp: true,
+        consent_operator_inbox_otp: false,
       },
     });
     await connect({
@@ -1584,23 +1514,21 @@ describe("connect --target=<agent> writes a valid config", () => {
       apiBase: "https://test.invalid",
       skipBrowser: false,
       forceRelogin: false,
-      noRegistry: false,
       noInteractive: true,
     });
     expectSquireConfig(
       await readSquireConfig("claude-code"),
       "claude-code",
-      false,
-      "acct_registry_optout",
+      "acct_inbox_optout",
     );
     const storage = await openSessionStorage();
-    expect((await storage.read("acct_registry_optout"))?.consent_skillify_telemetry).toBe(false);
+    expect((await storage.read("acct_inbox_optout"))?.consent_operator_inbox_otp).toBe(false);
 
     // 2. Re-pair after opting out: even when install_preferences is omitted, local opt-out stays false.
     vi.mocked(installPoll).mockResolvedValueOnce({
       status: "claimed",
       agent_session_token: "ts_agent_repair_off",
-      account_id: "acct_registry_optout",
+      account_id: "acct_inbox_optout",
     });
     await connect({
       command: "connect",
@@ -1608,16 +1536,14 @@ describe("connect --target=<agent> writes a valid config", () => {
       apiBase: "https://test.invalid",
       skipBrowser: false,
       forceRelogin: true,
-      noRegistry: false,
       noInteractive: true,
     });
     expectSquireConfig(
       await readSquireConfig("claude-code"),
       "claude-code",
-      false,
-      "acct_registry_optout",
+      "acct_inbox_optout",
     );
-    expect((await storage.read("acct_registry_optout"))?.consent_skillify_telemetry).toBe(false);
+    expect((await storage.read("acct_inbox_optout"))?.consent_operator_inbox_otp).toBe(false);
   });
 
   it("preserves a local opt-out saved while offline across re-pair and reconciles revision once synced", async () => {
@@ -1629,7 +1555,7 @@ describe("connect --target=<agent> writes a valid config", () => {
       agent_session_token: "ts_agent_initial_optin",
       account_id: "acct_settings_optout",
       install_preferences: {
-        registry_enabled: true,
+        registry_enabled: false,
         consent_operator_inbox_otp: true,
         revision: 1,
       },
@@ -1640,34 +1566,31 @@ describe("connect --target=<agent> writes a valid config", () => {
       apiBase: "https://test.invalid",
       skipBrowser: false,
       forceRelogin: false,
-      noRegistry: false,
       noInteractive: true,
     });
     expectSquireConfig(
       await readSquireConfig("claude-code"),
       "claude-code",
-      true,
       "acct_settings_optout",
     );
     const initialSaved = await storage.read("acct_settings_optout");
-    expect(initialSaved?.consent_skillify_telemetry).toBe(true);
+    expect(initialSaved?.consent_operator_inbox_otp).toBe(true);
     expect(initialSaved?.preferences_revision).toBe(1);
     expect(initialSaved?.pending_preferences).toBeUndefined();
 
-    // 2. Simulate an offline local opt-out persisted in pending_preferences at base_revision 1
-    //    (legacy connect reconciliation remains supported for existing local sessions).
+    // 2. Simulate an offline local opt-out persisted in pending_preferences at base_revision 1.
     await storage.write({
       ...initialSaved!,
-      consent_skillify_telemetry: false,
+      consent_operator_inbox_otp: false,
       preferences_revision: 1,
       pending_preferences: {
-        registry_enabled: { value: false, base_revision: 1 },
+        consent_operator_inbox_otp: { value: false, base_revision: 1 },
       },
     });
     const offlineSaved = await storage.read("acct_settings_optout");
-    expect(offlineSaved?.consent_skillify_telemetry).toBe(false);
+    expect(offlineSaved?.consent_operator_inbox_otp).toBe(false);
     expect(offlineSaved?.pending_preferences).toEqual({
-      registry_enabled: { value: false, base_revision: 1 },
+      consent_operator_inbox_otp: { value: false, base_revision: 1 },
     });
 
     // 3. Re-pair with the REAL claim response shape where the server is still at revision 1.
@@ -1676,7 +1599,7 @@ describe("connect --target=<agent> writes a valid config", () => {
       agent_session_token: "ts_agent_repair_after_settings",
       account_id: "acct_settings_optout",
       install_preferences: {
-        registry_enabled: true,
+        registry_enabled: false,
         consent_operator_inbox_otp: true,
         revision: 1,
       },
@@ -1690,7 +1613,7 @@ describe("connect --target=<agent> writes a valid config", () => {
           revision: 2,
           preferences: {
             registry_enabled: false,
-            consent_operator_inbox_otp: true,
+            consent_operator_inbox_otp: false,
             revision: 2,
           },
         }),
@@ -1704,7 +1627,6 @@ describe("connect --target=<agent> writes a valid config", () => {
         apiBase: "https://test.invalid",
         skipBrowser: false,
         forceRelogin: true,
-        noRegistry: false,
         noInteractive: true,
       });
     } finally {
@@ -1715,17 +1637,16 @@ describe("connect --target=<agent> writes a valid config", () => {
     expectSquireConfig(
       await readSquireConfig("claude-code"),
       "claude-code",
-      false,
       "acct_settings_optout",
     );
     const reconciled = await storage.read("acct_settings_optout");
-    expect(reconciled?.consent_skillify_telemetry).toBe(false);
+    expect(reconciled?.consent_operator_inbox_otp).toBe(false);
     expect(reconciled?.preferences_revision).toBe(2);
     expect(reconciled?.pending_preferences).toBeUndefined();
     expect(repairSyncCalls).toEqual([
       {
         url: "https://test.invalid/v1/mcp/install/preferences",
-        body: JSON.stringify({ expected_revision: 1, registry_enabled: false }),
+        body: JSON.stringify({ expected_revision: 1, consent_operator_inbox_otp: false }),
       },
     ]);
   });
@@ -1739,7 +1660,6 @@ describe("connect --target=<agent> writes a valid config", () => {
       agent_session_token: "ts_agent_machine_a_v1",
       account_id: "acct_multi_machine",
       install_preferences: {
-        registry_enabled: true,
         consent_operator_inbox_otp: true,
         revision: 1,
       },
@@ -1750,25 +1670,22 @@ describe("connect --target=<agent> writes a valid config", () => {
       apiBase: "https://test.invalid",
       skipBrowser: false,
       forceRelogin: false,
-      noRegistry: false,
       noInteractive: true,
     });
     expectSquireConfig(
       await readSquireConfig("claude-code"),
       "claude-code",
-      true,
       "acct_multi_machine",
     );
 
-    // 2. Meanwhile Machine B opts out on the server (revision advances to 2, registry_enabled: false).
+    // 2. Meanwhile Machine B opts out on the server (revision advances to 2, consent_operator_inbox_otp: false).
     //    Machine A re-pairs and receives revision 2 from the server.
     vi.mocked(installPoll).mockResolvedValueOnce({
       status: "claimed",
       agent_session_token: "ts_agent_machine_a_v2",
       account_id: "acct_multi_machine",
       install_preferences: {
-        registry_enabled: false,
-        consent_operator_inbox_otp: true,
+        consent_operator_inbox_otp: false,
         revision: 2,
       },
     } as never);
@@ -1780,7 +1697,6 @@ describe("connect --target=<agent> writes a valid config", () => {
         apiBase: "https://test.invalid",
         skipBrowser: false,
         forceRelogin: true,
-        noRegistry: false,
         noInteractive: true,
       });
     } finally {
@@ -1790,11 +1706,10 @@ describe("connect --target=<agent> writes a valid config", () => {
     expectSquireConfig(
       await readSquireConfig("claude-code"),
       "claude-code",
-      false,
       "acct_multi_machine",
     );
     const afterRemoteOptOut = await storage.read("acct_multi_machine");
-    expect(afterRemoteOptOut?.consent_skillify_telemetry).toBe(false);
+    expect(afterRemoteOptOut?.consent_operator_inbox_otp).toBe(false);
     expect(afterRemoteOptOut?.preferences_revision).toBe(2);
     expect(afterRemoteOptOut?.pending_preferences).toBeUndefined();
 
@@ -1802,17 +1717,16 @@ describe("connect --target=<agent> writes a valid config", () => {
     //    a newer server opt-out at rev 3 from another machine still wins and clears pending_preferences.
     await storage.write({
       ...afterRemoteOptOut!,
-      consent_skillify_telemetry: true,
+      consent_operator_inbox_otp: true,
       preferences_revision: 2,
-      pending_preferences: { registry_enabled: { value: true, base_revision: 2 } },
+      pending_preferences: { consent_operator_inbox_otp: { value: true, base_revision: 2 } },
     });
     vi.mocked(installPoll).mockResolvedValueOnce({
       status: "claimed",
       agent_session_token: "ts_agent_machine_a_v3",
       account_id: "acct_multi_machine",
       install_preferences: {
-        registry_enabled: false,
-        consent_operator_inbox_otp: true,
+        consent_operator_inbox_otp: false,
         revision: 3,
       },
     } as never);
@@ -1824,7 +1738,6 @@ describe("connect --target=<agent> writes a valid config", () => {
         apiBase: "https://test.invalid",
         skipBrowser: false,
         forceRelogin: true,
-        noRegistry: false,
         noInteractive: true,
       });
     } finally {
@@ -1834,36 +1747,32 @@ describe("connect --target=<agent> writes a valid config", () => {
     expectSquireConfig(
       await readSquireConfig("claude-code"),
       "claude-code",
-      false,
       "acct_multi_machine",
     );
     const afterNewerRemoteOptOut = await storage.read("acct_multi_machine");
-    expect(afterNewerRemoteOptOut?.consent_skillify_telemetry).toBe(false);
+    expect(afterNewerRemoteOptOut?.consent_operator_inbox_otp).toBe(false);
     expect(afterNewerRemoteOptOut?.preferences_revision).toBe(3);
     expect(afterNewerRemoteOptOut?.pending_preferences).toBeUndefined();
   });
 
-  it("reconciles 409 revision conflicts on concurrent changes to both preferences and never promotes an unchecked pending edit", async () => {
+  it("reconciles 409 revision conflicts on concurrent changes and never promotes an unchecked pending edit", async () => {
     const storage = await openSessionStorage();
 
-    // Part A: Machine A has pending offline opt-out of registry at base_revision 1,
-    // and an unrelated pending enable of inbox OTP at base_revision 1.
+    // Machine A has pending offline opt-out of inbox OTP at base_revision 1.
     // On re-pair, /status sees revision 1, so Machine A sends expected_revision: 1
-    // for registry_enabled: false. Meanwhile the owner updated BOTH preferences on
-    // the server (rev 2: registry_enabled: true, consent_operator_inbox_otp: false),
-    // so PUT returns 409 with the authoritative rev 2 snapshot.
+    // for consent_operator_inbox_otp: false. Meanwhile the owner updated the preference
+    // on the server (rev 2: consent_operator_inbox_otp: true), so PUT returns 409
+    // with the authoritative rev 2 snapshot.
     await storage.write({
       api_base_url: "https://test.invalid",
       saved_at: new Date().toISOString(),
       machine_token: "tsm_conflict",
       agent_session_token: "ts_agent_conflict_old",
       account_id: "acct_concurrent_prefs",
-      consent_skillify_telemetry: false,
-      consent_operator_inbox_otp: true,
+      consent_operator_inbox_otp: false,
       preferences_revision: 1,
       pending_preferences: {
-        registry_enabled: { value: false, base_revision: 1 },
-        consent_operator_inbox_otp: { value: true, base_revision: 1 },
+        consent_operator_inbox_otp: { value: false, base_revision: 1 },
       },
     });
     vi.mocked(installPoll).mockResolvedValueOnce({
@@ -1871,8 +1780,7 @@ describe("connect --target=<agent> writes a valid config", () => {
       agent_session_token: "ts_agent_conflict_new",
       account_id: "acct_concurrent_prefs",
       install_preferences: {
-        registry_enabled: true,
-        consent_operator_inbox_otp: false,
+        consent_operator_inbox_otp: true,
         revision: 1,
       },
     } as never);
@@ -1883,8 +1791,7 @@ describe("connect --target=<agent> writes a valid config", () => {
         JSON.stringify({
           error: "revision_conflict",
           preferences: {
-            registry_enabled: true,
-            consent_operator_inbox_otp: false,
+            consent_operator_inbox_otp: true,
             revision: 2,
           },
         }),
@@ -1898,22 +1805,19 @@ describe("connect --target=<agent> writes a valid config", () => {
         apiBase: "https://test.invalid",
         skipBrowser: false,
         forceRelogin: true,
-        noRegistry: false,
         noInteractive: true,
       });
     } finally {
       conflictFetch.mockRestore();
     }
-    expect(conflictCalls).toEqual([{ expected_revision: 1, registry_enabled: false }]);
+    expect(conflictCalls).toEqual([{ expected_revision: 1, consent_operator_inbox_otp: false }]);
     const reconciledConflict = await storage.read("acct_concurrent_prefs");
-    expect(reconciledConflict?.consent_skillify_telemetry).toBe(true);
-    expect(reconciledConflict?.consent_operator_inbox_otp).toBe(false);
+    expect(reconciledConflict?.consent_operator_inbox_otp).toBe(true);
     expect(reconciledConflict?.preferences_revision).toBe(2);
     expect(reconciledConflict?.pending_preferences).toBeUndefined();
     expectSquireConfig(
       await readSquireConfig("claude-code"),
       "claude-code",
-      true,
       "acct_concurrent_prefs",
     );
   });
@@ -2077,7 +1981,6 @@ describe("connect profile selection", () => {
       machine_token: "fixture",
       agent_session_token: "fixture",
       account_id: "acct_A",
-      consent_skillify_telemetry: true,
       consent_operator_inbox_otp: true,
     };
     await storage.write(session);

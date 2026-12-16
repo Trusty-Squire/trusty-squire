@@ -1674,8 +1674,6 @@ function buildBrokerEnvironment(
     "XDG_CONFIG_HOME",
     "PLAYWRIGHT_BROWSERS_PATH",
     "TRUSTY_SQUIRE_API_BASE",
-    "TRUSTY_SQUIRE_REGISTRY_URL",
-    "ADAPTER_REGISTRY_URL",
   ]) {
     const value = process.env[key];
     if (value !== undefined) environment[key] = value;

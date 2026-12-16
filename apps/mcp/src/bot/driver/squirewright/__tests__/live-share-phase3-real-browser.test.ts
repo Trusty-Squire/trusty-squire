@@ -141,7 +141,6 @@ describe.runIf(CHROME_BINARY !== null)(
         vi.stubEnv("TRUSTY_SQUIRE_SHARE_LOCAL_ONLY", "1");
 
         const operator = new OperatorBroker({
-          registryBaseUrl: originA,
           defaultProfileDir: profileDir,
           squirewrightHeadless: true,
           cookieFlushHoldMs: 50,
@@ -359,7 +358,6 @@ describe.runIf(CHROME_BINARY !== null)(
 
         // Broker instance #1: ZERO Google cookies in profileDir.
         const operator1 = new OperatorBroker({
-          registryBaseUrl: apiSrv.origin,
           defaultProfileDir: profileDir,
           squirewrightHeadless: true,
           cookieFlushHoldMs: 50,
@@ -448,7 +446,6 @@ describe.runIf(CHROME_BINARY !== null)(
         //    session-only `acme_sess` cookie MUST be restored from the encrypted cookie journal,
         //    so opening `/dashboard` reuses the warm session directly with ZERO login wall!
         const operator2 = new OperatorBroker({
-          registryBaseUrl: apiSrv.origin,
           defaultProfileDir: profileDir,
           squirewrightHeadless: true,
           cookieFlushHoldMs: 50,
@@ -693,7 +690,6 @@ describe.runIf(CHROME_BINARY !== null)(
         await waitFor(() => cdpWsUrl.length > 0, 15_000);
 
         const operator = new OperatorBroker({
-          registryBaseUrl: "http://127.0.0.1:1",
           cdpEndpoint: cdpWsUrl,
           defaultProfileDir: localProfileDir,
           squirewrightHeadless: true,

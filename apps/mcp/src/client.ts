@@ -591,7 +591,6 @@ function defaultGuardForAccount(account?: BrokerAccount): Pick<SessionGuard, "bi
             account_id: account.accountId,
             agent_session_token: account.agentSessionToken,
             api_base_url: account.apiBaseUrl,
-            registry_base_url: "",
             agent_identity: "sdk-client",
             paired_at: new Date().toISOString(),
             saved_at: new Date().toISOString(),
