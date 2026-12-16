@@ -28,7 +28,9 @@ export const TAKEOVER_DEFAULT_TTL_MS = 10 * 60 * 1000;
 const CSRF_COOKIE_NAME = "ts_takeover_csrf";
 const ATTEMPT_ID_RE = /^[A-Za-z0-9_-]{12,64}$/;
 const CAPABILITY_TOKEN_RE = /^[A-Za-z0-9_-]{32,128}$/;
-const SHARE_PATH_RE = /^\/s\/[A-Za-z0-9_-]{16,128}\/$/;
+// Optional 14-hex Fly machine ID prefix (`<flyMachineId>.<ticket>`) for
+// multi-machine `fly-replay` routing on first-party `live.trustysquire.ai`.
+const SHARE_PATH_RE = /^\/s\/(?:[0-9a-f]{14}\.)?[A-Za-z0-9_-]{16,128}\/$/;
 const PREVIEW_BOT_UA_RE =
   /\b(?:TelegramBot|Slackbot|WhatsApp|facebookexternalhit|Facebot|Twitterbot|Discordbot|LinkedInBot|SkypeUriPreview|Applebot)\b/i;
 

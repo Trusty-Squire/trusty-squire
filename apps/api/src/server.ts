@@ -42,6 +42,7 @@ import { registerMcpInstallRoute } from "./routes/mcp-install.js";
 import { registerMcpSessionsRoute } from "./routes/mcp-sessions.js";
 import { registerNotifyRoute } from "./routes/notify.js";
 import { registerHumanTakeoverRoutes } from "./routes/human-takeover.js";
+import { registerShareRelayRoutes } from "./routes/share-relay.js";
 import { registerOperatorOtpRoute } from "./routes/operator-otp.js";
 import { registerWorkspaceInboxRoute } from "./routes/workspace-inbox.js";
 import { buildInMemoryDeps, type ApiDeps, type BuildInMemoryDepsOpts } from "./services/deps.js";
@@ -77,6 +78,18 @@ export interface BuildServerOpts {
   // Dedicated secret for minting/verifying Telegram takeover capability tokens.
   // Never falls back to sessionSecret; when absent, Telegram links stay gated behind web sign-in.
   takeoverCapabilitySecret?: string;
+  // Optional overrides for the first-party live-share WebSocket relay.
+  shareRelayPublicOrigin?: string;
+  shareRelayFlyMachineId?: string;
+  shareRelayMaxConcurrentSessions?: number;
+  shareRelayMaxSessionsPerPrincipal?: number;
+  shareRelayPingIntervalMs?: number;
+  shareRelayMaxViewerFrameBufferedBytes?: number;
+  shareRelayMaxViewerHardBufferedBytes?: number;
+  shareRelayMaxBrokerBufferedBytes?: number;
+  shareRelayRegisterTimeoutMs?: number;
+  shareRelayCloseHandshakeTimeoutMs?: number;
+  shareRelayViewerHtmlTemplate?: string;
 }
 
 // Base URL of the web app that install/approval links point at. The
@@ -114,9 +127,13 @@ export const SECRET_REDACT_PATHS: readonly string[] = [
   // omits headers, but cover the case where someone logs them explicitly).
   "req.headers.authorization",
   "req.headers.cookie",
+  "req.headers['x-handoff-capability']",
+  "req.headers['x-machine-token']",
   "res.headers['set-cookie']",
   "headers.authorization",
   "headers.cookie",
+  "headers['x-handoff-capability']",
+  "headers['x-machine-token']",
   "authorization",
   "cookie",
   // Credential-shaped fields anywhere in a logged object.
@@ -151,6 +168,36 @@ export const SECRET_REDACT_PATHS: readonly string[] = [
   "res.body",
 ];
 
+// Sanitize request URLs before writing them to structured logs:
+// - Redact `/s/<ticket>` live-share ticket segments (including percent-encoded
+//   variants and HEAD/preview requests that leave the ticket redeemable).
+// - Omit query strings on takeover relay routes (`/t/*`) so capability tokens
+//   cannot leak under any path or query encoding (`/%74/...`, `?%6b=...`, etc.).
+export function sanitizeLoggedRequestUrl(rawUrl: string, routeUrl?: string): string {
+  const queryIndex = rawUrl.indexOf("?");
+  const rawPathname = queryIndex === -1 ? rawUrl : rawUrl.slice(0, queryIndex);
+  let decodedPathname: string;
+  try {
+    decodedPathname = decodeURIComponent(rawPathname);
+  } catch {
+    if (routeUrl?.startsWith("/s/") || /^\/(?:s|%73|%53)\//i.test(rawPathname)) {
+      return "/s/[redacted]";
+    }
+    return rawPathname;
+  }
+  if (routeUrl?.startsWith("/s/") || decodedPathname.startsWith("/s/")) {
+    const rest = decodedPathname.slice(3);
+    const slashIdx = rest.indexOf("/");
+    if (slashIdx === -1) return "/s/[redacted]";
+    return `/s/[redacted]${rest.slice(slashIdx)}`;
+  }
+  if (queryIndex === -1) return rawUrl;
+  if (routeUrl?.startsWith("/t/") || decodedPathname.startsWith("/t/")) {
+    return rawPathname;
+  }
+  return rawUrl;
+}
+
 export async function buildServer(opts: BuildServerOpts = {}): Promise<FastifyInstance> {
   const deps =
     opts.deps ??
@@ -177,22 +224,6 @@ export async function buildServer(opts: BuildServerOpts = {}): Promise<FastifyIn
   // rather than letting a user click through to a checkout that 503s.
   const billingEnabled =
     process.env.BILLING_ENABLED === "true" || process.env.BILLING_ENABLED === "1";
-
-  // Omit query strings on takeover relay routes (/t/*) — keyed off the matched
-  // route pattern AND decoded pathname — so capability tokens cannot leak into
-  // server logs under any path or query encoding (/%74/..., ?%6b=..., etc.).
-  const sanitizeLoggedRequestUrl = (rawUrl: string, routeUrl?: string): string => {
-    const queryIndex = rawUrl.indexOf("?");
-    if (queryIndex === -1) return rawUrl;
-    const pathname = rawUrl.slice(0, queryIndex);
-    if (routeUrl?.startsWith("/t/")) return pathname;
-    try {
-      if (decodeURIComponent(pathname).startsWith("/t/")) return pathname;
-    } catch {
-      return pathname;
-    }
-    return rawUrl;
-  };
 
   const logger =
     opts.logStream === undefined &&
@@ -458,6 +489,43 @@ export async function buildServer(opts: BuildServerOpts = {}): Promise<FastifyIn
   await fastify.register(registerMcpSessionsRoute, {
     deps,
     requireWeb: auth.requireWeb,
+  });
+  await fastify.register(registerShareRelayRoutes, {
+    deps,
+    defaultHandoffBaseUrl: pwaBaseUrl,
+    ...(opts.shareRelayPublicOrigin !== undefined
+      ? { relayPublicOrigin: opts.shareRelayPublicOrigin }
+      : {}),
+    ...(opts.shareRelayFlyMachineId !== undefined
+      ? { flyMachineId: opts.shareRelayFlyMachineId }
+      : {}),
+    ...(opts.shareRelayMaxConcurrentSessions !== undefined
+      ? { maxConcurrentSessions: opts.shareRelayMaxConcurrentSessions }
+      : {}),
+    ...(opts.shareRelayMaxSessionsPerPrincipal !== undefined
+      ? { maxSessionsPerPrincipal: opts.shareRelayMaxSessionsPerPrincipal }
+      : {}),
+    ...(opts.shareRelayPingIntervalMs !== undefined
+      ? { pingIntervalMs: opts.shareRelayPingIntervalMs }
+      : {}),
+    ...(opts.shareRelayMaxViewerFrameBufferedBytes !== undefined
+      ? { maxViewerFrameBufferedBytes: opts.shareRelayMaxViewerFrameBufferedBytes }
+      : {}),
+    ...(opts.shareRelayMaxViewerHardBufferedBytes !== undefined
+      ? { maxViewerHardBufferedBytes: opts.shareRelayMaxViewerHardBufferedBytes }
+      : {}),
+    ...(opts.shareRelayMaxBrokerBufferedBytes !== undefined
+      ? { maxBrokerBufferedBytes: opts.shareRelayMaxBrokerBufferedBytes }
+      : {}),
+    ...(opts.shareRelayRegisterTimeoutMs !== undefined
+      ? { registerTimeoutMs: opts.shareRelayRegisterTimeoutMs }
+      : {}),
+    ...(opts.shareRelayCloseHandshakeTimeoutMs !== undefined
+      ? { closeHandshakeTimeoutMs: opts.shareRelayCloseHandshakeTimeoutMs }
+      : {}),
+    ...(opts.shareRelayViewerHtmlTemplate !== undefined
+      ? { viewerHtmlTemplate: opts.shareRelayViewerHtmlTemplate }
+      : {}),
   });
   // Liveness — shallow + DB-independent. Fly's http_service check hits this; it
   // must NOT depend on the DB, or a DB wedge would trigger an API restart loop
