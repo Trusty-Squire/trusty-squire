@@ -21,7 +21,7 @@ import { BrokerRefusal } from "./refusal.js";
 import { rmdir } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
-import type { InteractiveElement } from "../driver/types.js";
+import type { InteractiveElement, ShareRelayAuth } from "../driver/index.js";
 import {
   GMAIL_FEED_URL,
   GOOGLE_ACCOUNT_PROBE_URL,
@@ -223,6 +223,7 @@ export interface CeremonyTab {
   readIdentities?(): Promise<CeremonyProviderIdentitySnapshot | null>;
   startLiveShare?(options?: {
     handoffBaseUrl?: string;
+    relayAuth?: ShareRelayAuth;
     onHandoffPageReached?: () => void;
     namedTunnel?: { hostname: string; port: number };
     ttlMs?: number;
@@ -262,6 +263,9 @@ export interface CeremonyHostDeps {
     callerHasDisplay: boolean;
     namedTunnel?: { hostname: string; port: number };
     confirmUrl?: string;
+    setupCode?: string;
+    handoffCapability?: string;
+    apiBase?: string;
     ttlMs?: number;
     tab?: CeremonyTab;
     onExpired: () => void;
@@ -729,6 +733,11 @@ export class BrokerCeremonyHost {
         callerHasDisplay: request.callerHasDisplay,
         ...(request.namedTunnel !== undefined ? { namedTunnel: request.namedTunnel } : {}),
         confirmUrl: request.confirmUrl,
+        setupCode: request.setupCode,
+        ...(request.handoffCapability !== undefined
+          ? { handoffCapability: request.handoffCapability }
+          : {}),
+        apiBase: request.apiBase,
         ttlMs: request.ttlMs,
         tab,
         onHandoffPageReached: () => handoffPageReached.abort(),
@@ -1406,6 +1415,9 @@ export async function exposeCeremonyDisplay(
     callerHasDisplay: boolean;
     namedTunnel?: { hostname: string; port: number };
     confirmUrl?: string;
+    setupCode?: string;
+    handoffCapability?: string;
+    apiBase?: string;
     ttlMs?: number;
     tab?: CeremonyTab;
     onExpired: () => void;
@@ -1440,9 +1452,25 @@ export async function exposeCeremonyDisplay(
     }
   }
 
+  const relayAuth: ShareRelayAuth | undefined =
+    typeof input.setupCode === "string" &&
+    input.setupCode.length > 0 &&
+    typeof input.handoffCapability === "string" &&
+    input.handoffCapability.length > 0
+      ? {
+          kind: "ceremony",
+          setupCode: input.setupCode,
+          handoffCapability: input.handoffCapability,
+          ...(typeof input.apiBase === "string" && input.apiBase.length > 0
+            ? { apiBase: input.apiBase }
+            : {}),
+        }
+      : undefined;
+
   try {
     const share = await input.tab.startLiveShare({
       ...(handoffBaseUrl !== undefined ? { handoffBaseUrl } : {}),
+      ...(relayAuth !== undefined ? { relayAuth } : {}),
       ...(input.onHandoffPageReached !== undefined
         ? { onHandoffPageReached: input.onHandoffPageReached }
         : {}),

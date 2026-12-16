@@ -1769,9 +1769,9 @@ async function runInstallClaim(
     kind: "confirm_failed",
     detail:
       `the install page opened in the shared browser's private display, which nothing here ` +
-      `can show: ${reason}. Recovery: install cloudflared — or set TS_LOGIN_PUBLIC_HOSTNAME ` +
-      `and TS_LOGIN_LOCAL_PORT to use your own tunnel — and run connect again (or pass ` +
-      `--skip-browser to sign in with your own browser instead)`,
+      `can show: ${reason}. Recovery: check outbound access to live.trustysquire.ai — or set ` +
+      `TS_LOGIN_PUBLIC_HOSTNAME and TS_LOGIN_LOCAL_PORT to use your own tunnel — and run ` +
+      `connect again (or pass --skip-browser to sign in with your own browser instead)`,
     confirm_url: initiate.confirm_url,
     browser_location,
   };

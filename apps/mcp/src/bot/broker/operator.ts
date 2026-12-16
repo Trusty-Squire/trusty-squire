@@ -54,6 +54,7 @@ import {
   type OpaqueContextId,
   type OpaquePageInfo,
   type ReplDriverBackend,
+  type ShareRelayAuth,
   type SquirewrightLaunchOptions,
   type SquirewrightShareTunnelFactory,
   type CaptchaVisionSolver,
@@ -494,10 +495,31 @@ interface ReplBridgeEntry {
   setAccountId: (accountId: string | null) => void;
   getTopOrigin: () => Promise<string | null>;
   setApi?: (api: ApiClient | null) => void;
+  setRelayAuth?: (relayAuth: ShareRelayAuth | undefined) => void;
   cleanup?: () => void;
   ceremonyDriver?: SquirewrightDriver;
   ceremonySessionView?: SquirewrightSessionView;
   ceremonyProfileDir?: string;
+}
+
+function relayAuthFromAccount(
+  account:
+    | {
+        agentSessionToken: string;
+        apiBaseUrl: string;
+        machineToken?: string | undefined;
+      }
+    | undefined,
+): ShareRelayAuth | undefined {
+  if (account === undefined) return undefined;
+  return {
+    kind: "session",
+    agentSessionToken: account.agentSessionToken,
+    ...(account.machineToken !== undefined && account.machineToken.length > 0
+      ? { machineToken: account.machineToken }
+      : {}),
+    apiBase: account.apiBaseUrl,
+  };
 }
 
 export function thirdPartyVaultsEnabled(env = process.env): boolean {
@@ -545,7 +567,7 @@ export class OperatorBroker implements BrokerTransportPort {
       ceremonyJournal?: CeremonyJournal;
       ceremonyGate?: CeremonyGate;
       cardReleaseOverrides?: Partial<CardReleaseOverrides>;
-      /** Optional tunnel factory override for `page.share` (defaults to `startQuickViewTunnel`). */
+      /** Optional tunnel factory override for `page.share` (defaults to the first-party `live.trustysquire.ai` WebSocket relay). */
       shareTunnelFactory?: SquirewrightShareTunnelFactory;
       /** Optional fixed base URL for zero-URL `{type:"handoff"}` viewer redirects (defaults to `TRUSTY_SQUIRE_WEB_URL` or `https://trustysquire.ai`). */
       handoffBaseUrl?: string;
@@ -1073,6 +1095,7 @@ export class OperatorBroker implements BrokerTransportPort {
     sessionId: string,
     options: {
       handoffBaseUrl?: string;
+      relayAuth?: ShareRelayAuth;
       onHandoffPageReached?: () => void;
       namedTunnel?: { hostname: string; port: number };
       ttlMs?: number;
@@ -1134,6 +1157,7 @@ export class OperatorBroker implements BrokerTransportPort {
     const provider = createSquirewrightLiveShareProvider(driver, {
       gateway,
       handoffBaseUrl: resolvedHandoffBaseUrl,
+      ...(options.relayAuth !== undefined ? { relayAuth: options.relayAuth } : {}),
       ...(options.onHandoffPageReached !== undefined
         ? { onHandoffPageReached: options.onHandoffPageReached }
         : {}),
@@ -1231,6 +1255,7 @@ export class OperatorBroker implements BrokerTransportPort {
         setServingAccountId(input.account.accountId);
         entry.setAccountId(input.account.accountId);
         entry.setApi?.(this.apiFor(principal, input.account));
+        entry.setRelayAuth?.(relayAuthFromAccount(input.account));
       }
     }
     return {
@@ -1311,6 +1336,7 @@ export class OperatorBroker implements BrokerTransportPort {
       setServingAccountId(input.account.accountId);
       entry.setAccountId(input.account.accountId);
       entry.setApi?.(this.apiFor(principal, input.account));
+      entry.setRelayAuth?.(relayAuthFromAccount(input.account));
     }
     const dispatched = await entry.bridge.dispatch(
       requestId,
@@ -1925,9 +1951,11 @@ export class OperatorBroker implements BrokerTransportPort {
         let finalizeSessionRef:
           | ((reason: string, options?: { readonly revokeRemote?: boolean }) => Promise<void>)
           | null = null;
+        let sessionRelayAuth: ShareRelayAuth | undefined = relayAuthFromAccount(account);
         const liveShareProvider = createSquirewrightLiveShareProvider(driver, {
           gateway: this.shareGateway,
           handoffBaseUrl: resolvedHandoffBaseUrl,
+          getRelayAuth: () => sessionRelayAuth,
           waitForAtomicOperation: async () => {
             await replBridgeRef?.waitForAtomicVaultOperation();
           },
@@ -2301,6 +2329,9 @@ export class OperatorBroker implements BrokerTransportPort {
           },
           setApi: (nextApi) => {
             sessionApi = nextApi;
+          },
+          setRelayAuth: (nextRelayAuth) => {
+            sessionRelayAuth = nextRelayAuth;
           },
           cleanup,
           ceremonyDriver: driver,

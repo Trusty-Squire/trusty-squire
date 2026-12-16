@@ -82,10 +82,20 @@ export {
 export {
   ShareGateway,
   SHARE_SESSION_COOKIE_NAME,
+  resolveShareRelayUrl,
   type ShareGatewayOptions,
   type ShareGatewayRoute,
   type RegisteredShareHandle,
+  type RelayClientTuningOptions,
+  type ShareRelayAuth,
 } from "./squirewright/share-gateway.js";
+export {
+  openRelayShareSession,
+  toRelayWebSocketUrl,
+  DEFAULT_PRODUCTION_SHARE_RELAY_ORIGIN,
+  type RelayShareRegistrationOptions,
+  type RelayRegisteredShareHandle,
+} from "./squirewright/relay-share-client.js";
 export {
   detectTier1CaptchaWidgets,
   attemptTier1LocalCaptcha,

@@ -24,9 +24,16 @@ import type { Duplex } from "node:stream";
 import { WebSocket, WebSocketServer } from "ws";
 import {
   namedTunnelConfig,
-  startQuickViewTunnel,
   type NamedLoginTunnel,
 } from "../../xvfb-display.js";
+import {
+  openRelayShareSession,
+  resolveShareRelayUrl,
+  type RelayClientTuningOptions,
+  type ShareRelayAuth,
+} from "./relay-share-client.js";
+
+export { resolveShareRelayUrl, type RelayClientTuningOptions, type ShareRelayAuth };
 
 export type SquirewrightShareTunnel = {
   url: string;
@@ -45,10 +52,14 @@ export interface ShareGatewayRoute {
   readonly html: string;
   /** Server-baked install origin for fixed `/install/channels` handoff validation. */
   readonly handoffBaseUrl?: string;
+  /** Outbound relay authentication credentials (ceremony capability or account session/machine token). */
+  readonly relayAuth?: ShareRelayAuth;
+  /** Optional share lifetime in ms forwarded to the first-party relay. */
+  readonly ttlMs?: number;
   onViewerConnected(ws: WebSocket, req: IncomingMessage): void;
-  /** Invoked when a dead quick tunnel was replaced with a fresh upstream ticket URL. */
+  /** Invoked when a dead tunnel or relay connection was replaced with a fresh upstream ticket URL. */
   onTunnelRecovered?(newUrl: string): void;
-  /** Invoked only when tunnel recovery fails and the share can no longer be reached. */
+  /** Invoked only when recovery fails and the share can no longer be reached. */
   onTunnelDied?(): void;
 }
 
@@ -64,6 +75,7 @@ export interface RegisteredShareHandle {
 export interface ShareGatewayOptions {
   readonly tunnelFactory?: SquirewrightShareTunnelFactory;
   readonly quickTunnelIdleTeardownMs?: number;
+  readonly relayOptions?: RelayClientTuningOptions;
   readonly env?: NodeJS.ProcessEnv;
 }
 
@@ -169,6 +181,7 @@ interface ActiveRouteState {
 export class ShareGateway {
   private readonly tunnelFactory?: SquirewrightShareTunnelFactory;
   private readonly quickTunnelIdleTeardownMs: number;
+  private readonly relayOptions?: RelayClientTuningOptions;
   private readonly env: NodeJS.ProcessEnv;
 
   private server: Server | null = null;
@@ -184,10 +197,14 @@ export class ShareGateway {
   private closed = false;
 
   private readonly routes = new Map<string, ActiveRouteState>();
+  private readonly relayHandles = new Set<RegisteredShareHandle>();
 
   constructor(options: ShareGatewayOptions = {}) {
     if (options.tunnelFactory !== undefined) {
       this.tunnelFactory = options.tunnelFactory;
+    }
+    if (options.relayOptions !== undefined) {
+      this.relayOptions = options.relayOptions;
     }
     this.quickTunnelIdleTeardownMs = Math.max(
       0,
@@ -312,9 +329,12 @@ export class ShareGateway {
       await this.teardownTunnel();
     }
 
+    if (this.tunnelFactory === undefined) {
+      throw new Error("share_tunnel_factory_missing");
+    }
+
     if (this.tunnelPreparePromise === null) {
-      const factory = this.tunnelFactory ?? startQuickViewTunnel;
-      const isQuick = this.tunnelFactory === undefined;
+      const factory = this.tunnelFactory;
       this.tunnelPreparePromise = (async () => {
         const started = await factory(port);
         if (this.closed) {
@@ -326,7 +346,7 @@ export class ShareGateway {
           throw new Error("share_tunnel_not_alive");
         }
         this.tunnel = started;
-        this.tunnelIsQuickFallback = isQuick;
+        this.tunnelIsQuickFallback = false;
         this.startTunnelWatchdog();
         return started.url;
       })().finally(() => {
@@ -579,6 +599,10 @@ export class ShareGateway {
     });
   }
 
+  private usesOutboundRelay(): boolean {
+    return !this.isLocalOnly() && this.resolveNamedTunnel() === null && this.tunnelFactory === undefined;
+  }
+
   async registerShare(
     route: ShareGatewayRoute,
     signal?: AbortSignal,
@@ -587,6 +611,60 @@ export class ShareGateway {
       throw new Error("share_gateway_closed");
     }
     this.clearIdleTunnelTimer();
+
+    // Transport selection order:
+    // 1. TRUSTY_SQUIRE_SHARE_LOCAL_ONLY=1 -> loopback 127.0.0.1 (local test mode)
+    // 2. Explicit TS_LOGIN_PUBLIC_HOSTNAME + TS_LOGIN_LOCAL_PORT -> operator-managed named tunnel
+    // 3. Injected tunnelFactory -> unit-test seam
+    // 4. Default production path -> first-party outbound WebSocket relay (`live.trustysquire.ai`)
+    if (this.usesOutboundRelay()) {
+      if (route.relayAuth === undefined) {
+        throw new Error(
+          "share_relay_auth_required: missing ceremony or account credentials for live.trustysquire.ai relay",
+        );
+      }
+      const relayUrl = resolveShareRelayUrl(this.env, route.relayAuth.apiBase);
+      const rawHandle = await openRelayShareSession({
+        ...(this.relayOptions ?? {}),
+        relayUrl,
+        auth: route.relayAuth,
+        html: route.html,
+        ...(route.handoffBaseUrl !== undefined ? { handoffBaseUrl: route.handoffBaseUrl } : {}),
+        ...(route.ttlMs !== undefined ? { ttlMs: route.ttlMs } : {}),
+        validateHandoffUrl: validateFixedChannelsHandoffUrl,
+        onViewerConnected: (ws, req) => route.onViewerConnected(ws, req),
+        ...(route.onTunnelRecovered !== undefined
+          ? { onTunnelRecovered: (newUrl: string) => route.onTunnelRecovered?.(newUrl) }
+          : {}),
+        ...(route.onTunnelDied !== undefined
+          ? { onTunnelDied: () => route.onTunnelDied?.() }
+          : {}),
+        ...(signal !== undefined ? { signal } : {}),
+      });
+      if (this.closed) {
+        rawHandle.unregister();
+        throw new Error("share_gateway_closed");
+      }
+      const trackedHandle: RegisteredShareHandle = {
+        get token() {
+          return rawHandle.token;
+        },
+        get basePath() {
+          return rawHandle.basePath;
+        },
+        get url() {
+          return rawHandle.url;
+        },
+        publishHandoff: (handoffUrl: string) => rawHandle.publishHandoff(handoffUrl),
+        unregister: () => {
+          this.relayHandles.delete(trackedHandle);
+          rawHandle.unregister();
+        },
+      };
+      this.relayHandles.add(trackedHandle);
+      return trackedHandle;
+    }
+
     const baseUrl = await this.ensureTunnelBaseUrl(signal);
     const cookieSecret = randomBytes(32).toString("base64url");
     const state: ActiveRouteState = {
@@ -643,12 +721,20 @@ export class ShareGateway {
   }
 
   activeShareCount(): number {
-    return this.routes.size;
+    return this.routes.size + this.relayHandles.size;
   }
 
   async close(): Promise<void> {
     if (this.closed) return;
     this.closed = true;
+    for (const handle of [...this.relayHandles]) {
+      try {
+        handle.unregister();
+      } catch {
+        // Ignore cleanup errors.
+      }
+    }
+    this.relayHandles.clear();
     for (const entry of [...this.routes.values()]) {
       if (entry.controllingSocket !== null) {
         try {

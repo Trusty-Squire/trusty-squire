@@ -36,11 +36,12 @@ import {
   ShareGateway,
   validateFixedChannelsHandoffUrl,
   type RegisteredShareHandle,
+  type ShareRelayAuth,
   type SquirewrightShareTunnel,
   type SquirewrightShareTunnelFactory,
 } from "./share-gateway.js";
 
-export type { SquirewrightShareTunnel, SquirewrightShareTunnelFactory };
+export type { ShareRelayAuth, SquirewrightShareTunnel, SquirewrightShareTunnelFactory };
 
 const SHARE_LIFETIME_MS = 10 * 60_000;
 const DEFAULT_DISCONNECT_GRACE_MS = 90_000;
@@ -72,6 +73,10 @@ export interface SquirewrightLiveShareOptions {
   readonly tunnelFactory?: SquirewrightShareTunnelFactory;
   /** Fixed trusted origin baked into `share.html` for zero-URL `{type:"handoff"}`. */
   readonly handoffBaseUrl?: string;
+  /** Static auth credentials for the outbound first-party `live.trustysquire.ai` relay. */
+  readonly relayAuth?: ShareRelayAuth;
+  /** Dynamic resolver for outbound relay auth credentials (e.g. session account updates). */
+  readonly getRelayAuth?: () => ShareRelayAuth | undefined;
   /** Ceremony-only hook. Reaching the native handoff page ends frame delivery. */
   readonly onHandoffPageReached?: () => void;
   /** Override share lifetime in ms (default 10 minutes; ceremonies pass pairing TTL). */
@@ -2199,11 +2204,14 @@ export function createSquirewrightLiveShareProvider(
         return true;
       };
 
+      const relayAuth = options.getRelayAuth?.() ?? options.relayAuth;
       const registration = await gateway.registerShare(
         {
           token,
           html: renderViewerHtml(resolvedHandoffBaseUrl),
           handoffBaseUrl: resolvedHandoffBaseUrl,
+          ttlMs: shareLifetimeMs,
+          ...(relayAuth !== undefined ? { relayAuth } : {}),
           onTunnelRecovered: (newUrl) => {
             const current = active;
             if (current === null || life.stopped) return;
