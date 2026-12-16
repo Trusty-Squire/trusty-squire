@@ -5,11 +5,16 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { WebSocket } from "ws";
 import { DEFAULT_API_BASE_URL } from "@trusty-squire/sdk";
 import {
+  asDocumentGeneration,
+  asOpaqueContextId,
+  asOpaquePageId,
+  createSquirewrightLiveShareProvider,
   DEFAULT_PRODUCTION_SHARE_RELAY_ORIGIN,
   resolveShareRelayUrl,
   SHARE_SESSION_COOKIE_NAME,
   ShareGateway,
   toRelayWebSocketUrl,
+  type SquirewrightDriver,
 } from "../../index.js";
 import {
   BrokerCeremonyHost,
@@ -666,5 +671,227 @@ describe("First-party live.trustysquire.ai WebSocket relay end-to-end (zero clou
     await new Promise((r) => setTimeout(r, 150));
     expect(recoveredUrls).toHaveLength(1);
     expect(handle.url).toBe(recoveredUrl);
+  });
+
+  it("finishes ceremony after permanent handoff-token refusal by explicitly publishing validated /install/channels fallback before broadcasting handoff", async () => {
+    const api = await startRealApiRelay({
+      relayPublicOrigin: "https://live.trustysquire.ai",
+      flyMachineId: "e82d93a1f04c81",
+    });
+
+    const initRes = await fetch(`${api.httpBase}/v1/mcp/install/initiate`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ agent_identity: "claude-code" }),
+    });
+    expect(initRes.status).toBe(201);
+    const initBody = (await initRes.json()) as {
+      setup_code: string;
+      confirm_url: string;
+      handoff_capability: string;
+    };
+
+    const gateway = new ShareGateway({
+      env: {
+        PATH: "",
+        TRUSTY_SQUIRE_SHARE_RELAY_URL: api.httpBase,
+      },
+    });
+    cleanups.push(() => gateway.close());
+
+    // Minimal fake SquirewrightDriver driving the REAL `createSquirewrightLiveShareProvider`
+    // so `sendHandoff(undefined)` executes the production fallback publication path.
+    const fakeDriver = {
+      transportKind: "pipe" as const,
+      client: {
+        send: async (method: string) => {
+          if (method === "Page.getLayoutMetrics") {
+            return { cssVisualViewport: { clientWidth: 1280, clientHeight: 720 } };
+          }
+          if (method === "Page.captureScreenshot") {
+            return { data: Buffer.from("fake-jpeg-bytes").toString("base64") };
+          }
+          return {};
+        },
+        onEvent: () => () => undefined,
+        onClose: () => () => undefined,
+      },
+      getPageCdpSessionId: () => "cdp-ceremony-1",
+      getPageUrlAndOrigin: () => ({
+        url: "https://trustysquire.ai/install",
+        origin: "https://trustysquire.ai",
+      }),
+      pendingDialogs: () => [],
+      maskOutput: (s: string) => s,
+      isCardMaskActive: () => false,
+      isCeremonySilenced: () => false,
+      hasProxyAuth: () => false,
+      onDialogsChanged: () => () => undefined,
+      onPageLifecycle: () => () => undefined,
+      onFileChooserOpened: () => () => undefined,
+      onFedCmDialogShown: () => () => undefined,
+      onFedCmDialogClosed: () => () => undefined,
+      registerLiveShareAuthHandler: () => () => undefined,
+      resolveSelectAtPoint: async () => null,
+      resolveFocusedSelect: async () => null,
+      applySelectOption: async () => false,
+      respondToFileChooser: async () => undefined,
+      respondToAuthChallenge: async () => undefined,
+      resolveFileInputAccept: async () => undefined,
+      listPages: async () => [],
+      respondToDialog: async () => undefined,
+      adoptPopup: () => undefined,
+    } as unknown as SquirewrightDriver;
+
+    let provider: ReturnType<typeof createSquirewrightLiveShareProvider> | null = null;
+    const fakeTab: CeremonyTab = {
+      navigate: async () => undefined,
+      observe: async () => [],
+      click: async () => undefined,
+      fetchText: async () => null,
+      startLiveShare: async (shareOpts) => {
+        provider = createSquirewrightLiveShareProvider(fakeDriver, {
+          gateway,
+          ...(shareOpts?.handoffBaseUrl !== undefined
+            ? { handoffBaseUrl: shareOpts.handoffBaseUrl }
+            : {}),
+          ...(shareOpts?.relayAuth !== undefined ? { relayAuth: shareOpts.relayAuth } : {}),
+          ...(shareOpts?.ttlMs !== undefined ? { lifetimeMs: shareOpts.ttlMs } : {}),
+          isFrameUniformBlank: async () => false,
+        });
+        const started = await provider.startShare({
+          handle: {
+            contextId: asOpaqueContextId("ctx-ceremony"),
+            pageId: asOpaquePageId("page-ceremony"),
+            docGen: asDocumentGeneration(1),
+          },
+          mode: "takeover",
+        });
+        return {
+          url: started.url,
+          sendHandoff: (handoffUrl?: string) => provider!.sendHandoff(handoffUrl),
+          stop: async () => {
+            await provider?.stopShare();
+          },
+        };
+      },
+      close: async () => undefined,
+    };
+
+    let triggerFinish = false;
+    const host = new BrokerCeremonyHost({
+      profileDir: "/tmp/relay-e2e-fallback-profile",
+      openTab: async () => fakeTab,
+      logoutProviders: async () => undefined,
+      expose: async (input) =>
+        await exposeCeremonyDisplay(input, {
+          platform: "linux",
+          checkAlreadyVisible: () => ({ visible: false }),
+        }),
+      pollStatus: async () =>
+        triggerFinish
+          ? {
+              status: "claimed",
+              agent_session_token: "mcp_session_claimed_tok",
+              account_id: "acct_finish_1",
+              finished: true,
+            }
+          : { status: "pending" },
+      // Permanent handoff-token refusal (e.g. HTTP 403/404/410 from /handoff).
+      fetchHandoff: async () => ({ kind: "unavailable" }),
+      finalize: async () => ({
+        account_id: "acct_finish_1",
+        agent_session_token: "mcp_session_claimed_tok",
+        api_base_url: api.httpBase,
+        saved_at: new Date().toISOString(),
+      }),
+      writeAgentConfigs: async () => undefined,
+      detectProviders: async () => [],
+      log: () => undefined,
+      pollIntervalMs: 25,
+      handoffGraceMs: 400,
+    });
+    cleanups.push(() => host.shutdown());
+
+    const view = await host.start({
+      action: "start",
+      confirmUrl: initBody.confirm_url,
+      setupCode: initBody.setup_code,
+      handoffCapability: initBody.handoff_capability,
+      apiBase: api.httpBase,
+      ttlMs: 60_000,
+      callerHasDisplay: false,
+      finalize: {
+        baseSession: {
+          api_base_url: api.httpBase,
+          saved_at: new Date().toISOString(),
+        },
+        applyServerPrefs: false,
+        agentConfigs: [],
+      },
+    });
+    expect(view.state).toBe("live");
+    if (view.state !== "live" || view.browser_location.kind !== "virtual") {
+      throw new Error(`Expected virtual live view, got ${JSON.stringify(view)}`);
+    }
+    const shortCode = view.browser_location.url.split("/c/")[1]!;
+    const shortRes = await fetch(`${api.httpBase}/c/${shortCode}`, { redirect: "manual" });
+    expect(shortRes.status).toBe(303);
+    const ticket = shortRes.headers.get("location")!.split("/s/")[1]!.replace(/\/$/, "");
+
+    // Viewer redeems ticket; before Finish, /handoff returns 404 (not published yet).
+    const pageRes = await fetch(`${api.httpBase}/s/${ticket}/`);
+    expect(pageRes.status).toBe(200);
+    const cookiePair = (pageRes.headers.get("set-cookie") ?? "").split(";")[0]!;
+    expect(
+      (
+        await fetch(`${api.httpBase}/s/${ticket}/handoff`, {
+          headers: { cookie: cookiePair },
+          redirect: "manual",
+        })
+      ).status,
+    ).toBe(404);
+
+    // Connect viewer WS and listen for `{ type: "handoff" }`.
+    const viewerWs = new WebSocket(`${api.wsBase}/s/${ticket}/stream`, {
+      headers: { origin: "https://live.trustysquire.ai", cookie: cookiePair },
+    });
+    cleanups.push(() => viewerWs.terminate());
+    const handoffReceived = new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error("Timed out waiting for WS handoff")), 4_000);
+      viewerWs.on("message", (raw) => {
+        try {
+          const parsed = JSON.parse(Buffer.from(raw as Buffer).toString("utf8")) as {
+            type?: string;
+          };
+          if (parsed.type === "handoff") {
+            clearTimeout(timer);
+            resolve();
+          }
+        } catch {
+          // Ignore non-JSON.
+        }
+      });
+    });
+    await waitForOpen(viewerWs);
+
+    // Finish the ceremony while `fetchHandoff` permanently refuses the one-time token.
+    triggerFinish = true;
+    await handoffReceived;
+
+    // Following the viewer's `/handoff` redirect MUST succeed with 302 to validated
+    // `https://trustysquire.ai/install/channels` (NOT 404), and remain single-use (410 on replay).
+    const handoffRes = await fetch(`${api.httpBase}/s/${ticket}/handoff`, {
+      headers: { cookie: cookiePair },
+      redirect: "manual",
+    });
+    expect(handoffRes.status).toBe(302);
+    expect(handoffRes.headers.get("location")).toBe("https://trustysquire.ai/install/channels");
+
+    const replayHandoff = await fetch(`${api.httpBase}/s/${ticket}/handoff`, {
+      headers: { cookie: cookiePair },
+      redirect: "manual",
+    });
+    expect(replayHandoff.status).toBe(410);
   });
 });

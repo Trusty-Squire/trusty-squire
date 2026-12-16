@@ -87,6 +87,8 @@ export interface BuildServerOpts {
   shareRelayMaxViewerFrameBufferedBytes?: number;
   shareRelayMaxViewerHardBufferedBytes?: number;
   shareRelayMaxBrokerBufferedBytes?: number;
+  shareRelayRegisterTimeoutMs?: number;
+  shareRelayCloseHandshakeTimeoutMs?: number;
   shareRelayViewerHtmlTemplate?: string;
 }
 
@@ -514,6 +516,12 @@ export async function buildServer(opts: BuildServerOpts = {}): Promise<FastifyIn
       : {}),
     ...(opts.shareRelayMaxBrokerBufferedBytes !== undefined
       ? { maxBrokerBufferedBytes: opts.shareRelayMaxBrokerBufferedBytes }
+      : {}),
+    ...(opts.shareRelayRegisterTimeoutMs !== undefined
+      ? { registerTimeoutMs: opts.shareRelayRegisterTimeoutMs }
+      : {}),
+    ...(opts.shareRelayCloseHandshakeTimeoutMs !== undefined
+      ? { closeHandshakeTimeoutMs: opts.shareRelayCloseHandshakeTimeoutMs }
       : {}),
     ...(opts.shareRelayViewerHtmlTemplate !== undefined
       ? { viewerHtmlTemplate: opts.shareRelayViewerHtmlTemplate }

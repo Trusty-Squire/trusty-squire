@@ -46,6 +46,7 @@ const DEFAULT_MAX_SESSIONS_PER_PRINCIPAL = 10;
 const DEFAULT_SESSION_TTL_MS = 15 * 60 * 1000;
 const DEFAULT_REGISTER_TIMEOUT_MS = 10_000;
 const DEFAULT_PING_INTERVAL_MS = 20_000;
+const DEFAULT_CLOSE_HANDSHAKE_TIMEOUT_MS = 2_000;
 
 const FLY_MACHINE_ID_RE = /^[0-9a-f]{14}$/;
 const RELAY_TICKET_RE = /^(?:([0-9a-f]{14})\.)?[A-Za-z0-9_-]{16,128}$/;
@@ -77,8 +78,10 @@ export interface ShareRelayOptions {
   readonly maxViewerFrameBufferedBytes?: number;
   /** Close stalled viewer when `bufferedAmount + byteLen` exceeds this bound (default 4 MB). */
   readonly maxViewerHardBufferedBytes?: number;
-  /** Drop/close `from_viewer` writes when broker `bufferedAmount` reaches this bound (default 4 MB). */
+  /** Drop/close broker-bound writes when broker `bufferedAmount` reaches this bound (default 4 MB). */
   readonly maxBrokerBufferedBytes?: number;
+  /** Max time to wait for a graceful WS close handshake before terminating a closing broker socket (default 2s). */
+  readonly closeHandshakeTimeoutMs?: number;
   /** Optional viewer HTML template override (defaults to shipped `apps/mcp/assets/operate/share.html`). */
   readonly viewerHtmlTemplate?: string;
 }
@@ -112,13 +115,11 @@ interface RelaySession {
   readonly handoffBaseUrl: string;
   readonly cookieSecret: string;
   readonly expiresAtMs: number;
-  readonly releaseReservation: () => void;
   expiryTimer: ReturnType<typeof setTimeout> | null;
   ticketConsumed: boolean;
   handoffTargetUrl: string | null;
   handoffConsumed: boolean;
   activeViewer: ActiveViewer | null;
-  brokerPendingSendBytes: number;
   tornDown: boolean;
 }
 
@@ -401,6 +402,10 @@ export async function registerShareRelayRoutes(
     1,
     opts.maxBrokerBufferedBytes ?? DEFAULT_MAX_BROKER_BUFFERED_BYTES,
   );
+  const closeHandshakeTimeoutMs = Math.max(
+    50,
+    opts.closeHandshakeTimeoutMs ?? DEFAULT_CLOSE_HANDSHAKE_TIMEOUT_MS,
+  );
   const viewerHtmlTemplate = opts.viewerHtmlTemplate ?? SHIPPED_VIEWER_HTML_TEMPLATE;
   const defaultHandoffBaseUrl = (
     opts.defaultHandoffBaseUrl ?? "https://trustysquire.ai"
@@ -442,6 +447,8 @@ export async function registerShareRelayRoutes(
   const principalCounts = new Map<string, number>();
   const allBrokerSockets = new Set<WebSocket>();
   const brokerAlive = new WeakMap<WebSocket, boolean>();
+  const brokerPendingBytes = new WeakMap<WebSocket, number>();
+  const brokerCloseTimers = new WeakMap<WebSocket, ReturnType<typeof setTimeout>>();
   let closed = false;
 
   const wss = new WebSocketServer({
@@ -462,12 +469,81 @@ export async function registerShareRelayRoutes(
     }
   };
 
-  const sendBrokerJson = (ws: WebSocket, payload: Record<string, unknown>): void => {
-    if (ws.readyState !== WebSocket.OPEN) return;
+  const clearBrokerCloseTimer = (ws: WebSocket): void => {
+    const timer = brokerCloseTimers.get(ws);
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      brokerCloseTimers.delete(ws);
+    }
+  };
+
+  const closeBrokerGracefullyWithWatchdog = (
+    ws: WebSocket,
+    code: number,
+    reason: string,
+  ): void => {
+    if (ws.readyState === WebSocket.CLOSED) return;
+    if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) {
+      try {
+        ws.close(code, reason);
+      } catch {
+        ws.terminate();
+        return;
+      }
+    }
+    if (!brokerCloseTimers.has(ws)) {
+      const timer = setTimeout(() => {
+        brokerCloseTimers.delete(ws);
+        if (ws.readyState !== WebSocket.CLOSED) {
+          try {
+            ws.terminate();
+          } catch {
+            // Ignore.
+          }
+        }
+      }, closeHandshakeTimeoutMs);
+      timer.unref();
+      brokerCloseTimers.set(ws, timer);
+    }
+  };
+
+  // Single choke point for EVERY broker-bound send (`ready`, `error`,
+  // `ticket_redeemed`, `viewer_open`, `from_viewer`, `viewer_close`). Enforces
+  // `maxBrokerBufferedBytes` uniformly so a stalled broker can never accumulate
+  // unbounded relay control or input queues.
+  const sendBrokerJson = (
+    ws: WebSocket,
+    payload: Record<string, unknown>,
+    session?: RelaySession | null,
+  ): boolean => {
+    if (ws.readyState !== WebSocket.OPEN) return false;
+    const wire = JSON.stringify(payload);
+    const wireBytes = Buffer.byteLength(wire, "utf8");
+    const currentPending = brokerPendingBytes.get(ws) ?? 0;
+    const buffered = Math.max(ws.bufferedAmount, currentPending);
+    if (buffered + wireBytes > maxBrokerBufferedBytes) {
+      if (session !== undefined && session !== null) {
+        teardownSession(session, "broker_backpressure", true);
+      } else {
+        try {
+          ws.terminate();
+        } catch {
+          // Ignore.
+        }
+      }
+      return false;
+    }
+    brokerPendingBytes.set(ws, currentPending + wireBytes);
     try {
-      ws.send(JSON.stringify(payload));
+      ws.send(wire, () => {
+        const next = Math.max(0, (brokerPendingBytes.get(ws) ?? 0) - wireBytes);
+        brokerPendingBytes.set(ws, next);
+      });
+      return true;
     } catch {
-      // Ignore send errors during disconnect.
+      const next = Math.max(0, (brokerPendingBytes.get(ws) ?? 0) - wireBytes);
+      brokerPendingBytes.set(ws, next);
+      return false;
     }
   };
 
@@ -479,15 +555,23 @@ export async function registerShareRelayRoutes(
   ): void => {
     if (viewer.closeNotified) return;
     viewer.closeNotified = true;
-    sendBrokerJson(session.brokerWs, {
-      relay: "viewer_close",
-      connId: viewer.connId,
-      code,
-      reason,
-    });
+    sendBrokerJson(
+      session.brokerWs,
+      {
+        relay: "viewer_close",
+        connId: viewer.connId,
+        code,
+        reason,
+      },
+      session,
+    );
   };
 
-  const teardownSession = (session: RelaySession, closeReason = "share_stopped"): void => {
+  const teardownSession = (
+    session: RelaySession,
+    closeReason = "share_stopped",
+    forceTerminate = false,
+  ): void => {
     if (session.tornDown) return;
     session.tornDown = true;
     if (session.expiryTimer !== null) {
@@ -497,7 +581,9 @@ export async function registerShareRelayRoutes(
     if (sessions.get(session.ticket) === session) {
       sessions.delete(session.ticket);
     }
-    session.releaseReservation();
+    // Keep the capacity reservation held until `brokerWs` actually emits
+    // `close` (released in the broker socket's `close` listener) so closing
+    // sockets cannot bypass global or per-principal session limits.
     const viewer = session.activeViewer;
     session.activeViewer = null;
     if (viewer !== null) {
@@ -510,15 +596,14 @@ export async function registerShareRelayRoutes(
         // Ignore close errors.
       }
     }
-    try {
-      if (
-        session.brokerWs.readyState === WebSocket.OPEN ||
-        session.brokerWs.readyState === WebSocket.CONNECTING
-      ) {
-        session.brokerWs.close(1000, closeReason);
+    if (forceTerminate) {
+      try {
+        session.brokerWs.terminate();
+      } catch {
+        // Ignore terminate errors.
       }
-    } catch {
-      // Ignore close errors.
+    } else {
+      closeBrokerGracefullyWithWatchdog(session.brokerWs, 1000, closeReason);
     }
   };
 
@@ -714,8 +799,8 @@ export async function registerShareRelayRoutes(
         socket.off("close", onPreUpgradeClose);
 
         if (closed) {
+          brokerWs.terminate();
           releaseReservation();
-          brokerWs.close(1001, "server_closing");
           return;
         }
 
@@ -730,11 +815,7 @@ export async function registerShareRelayRoutes(
         let registerTimer: ReturnType<typeof setTimeout> | null = setTimeout(() => {
           registerTimer = null;
           if (registeredSession === null) {
-            try {
-              brokerWs.close(4008, "register_timeout");
-            } catch {
-              brokerWs.terminate();
-            }
+            closeBrokerGracefullyWithWatchdog(brokerWs, 4008, "register_timeout");
           }
         }, registerTimeoutMs);
         registerTimer.unref();
@@ -748,6 +829,7 @@ export async function registerShareRelayRoutes(
 
         brokerWs.once("close", () => {
           clearRegisterTimer();
+          clearBrokerCloseTimer(brokerWs);
           allBrokerSockets.delete(brokerWs);
           if (registeredSession !== null) {
             teardownSession(registeredSession, "broker_disconnected");
@@ -771,7 +853,11 @@ export async function registerShareRelayRoutes(
           const relayKind = msg.relay;
           if (relayKind === "register") {
             if (registeredSession !== null) {
-              sendBrokerJson(brokerWs, { relay: "error", error: "already_registered" });
+              sendBrokerJson(
+                brokerWs,
+                { relay: "error", error: "already_registered" },
+                registeredSession,
+              );
               return;
             }
             // Never accept or serve broker-supplied HTML; accept only validated
@@ -783,7 +869,7 @@ export async function registerShareRelayRoutes(
             );
             if (resolvedHandoffBaseUrl === null) {
               sendBrokerJson(brokerWs, { relay: "error", error: "invalid_handoff_base_url" });
-              brokerWs.close(4002, "invalid_handoff_base_url");
+              closeBrokerGracefullyWithWatchdog(brokerWs, 4002, "invalid_handoff_base_url");
               return;
             }
 
@@ -807,13 +893,11 @@ export async function registerShareRelayRoutes(
               handoffBaseUrl: resolvedHandoffBaseUrl,
               cookieSecret,
               expiresAtMs: now().getTime() + ttlMs,
-              releaseReservation,
               expiryTimer: null,
               ticketConsumed: false,
               handoffTargetUrl: null,
               handoffConsumed: false,
               activeViewer: null,
-              brokerPendingSendBytes: 0,
               tornDown: false,
             };
             session.expiryTimer = setTimeout(() => {
@@ -824,11 +908,15 @@ export async function registerShareRelayRoutes(
             sessions.set(ticket, session);
             registeredSession = session;
 
-            sendBrokerJson(brokerWs, {
-              relay: "ready",
-              ticket,
-              url: `${publicOrigin}/s/${ticket}/`,
-            });
+            sendBrokerJson(
+              brokerWs,
+              {
+                relay: "ready",
+                ticket,
+                url: `${publicOrigin}/s/${ticket}/`,
+              },
+              session,
+            );
             return;
           }
 
@@ -840,7 +928,11 @@ export async function registerShareRelayRoutes(
           if (relayKind === "publish_handoff") {
             // Consumption is terminal for this ticket: never rearm after use.
             if (registeredSession.handoffConsumed) {
-              sendBrokerJson(brokerWs, { relay: "error", error: "handoff_already_consumed" });
+              sendBrokerJson(
+                brokerWs,
+                { relay: "error", error: "handoff_already_consumed" },
+                registeredSession,
+              );
               return;
             }
             const validated = validateFixedChannelsHandoffUrl(
@@ -1004,46 +1096,32 @@ export async function registerShareRelayRoutes(
       });
       viewerWs.on("error", () => undefined);
 
-      sendBrokerJson(session.brokerWs, {
-        relay: "viewer_open",
-        connId,
-        url: req.url ?? `/s/${ticket}/stream`,
-      });
+      if (
+        !sendBrokerJson(
+          session.brokerWs,
+          {
+            relay: "viewer_open",
+            connId,
+            url: req.url ?? `/s/${ticket}/stream`,
+          },
+          session,
+        )
+      ) {
+        return;
+      }
 
       viewerWs.on("message", (raw) => {
         if (session.tornDown || session.activeViewer !== viewer) return;
         const text = rawDataToUtf8(raw);
-        const wire = JSON.stringify({
-          relay: "from_viewer",
-          connId,
-          data: text,
-        });
-        const wireBytes = Buffer.byteLength(wire, "utf8");
-        const brokerBuffered = Math.max(
-          session.brokerWs.bufferedAmount,
-          session.brokerPendingSendBytes,
+        sendBrokerJson(
+          session.brokerWs,
+          {
+            relay: "from_viewer",
+            connId,
+            data: text,
+          },
+          session,
         );
-        if (brokerBuffered + wireBytes > maxBrokerBufferedBytes) {
-          // Broker socket is stalled: close the session rather than growing
-          // server memory unboundedly on viewer input.
-          teardownSession(session, "broker_backpressure");
-          return;
-        }
-        if (session.brokerWs.readyState !== WebSocket.OPEN) return;
-        session.brokerPendingSendBytes += wireBytes;
-        try {
-          session.brokerWs.send(wire, () => {
-            session.brokerPendingSendBytes = Math.max(
-              0,
-              session.brokerPendingSendBytes - wireBytes,
-            );
-          });
-        } catch {
-          session.brokerPendingSendBytes = Math.max(
-            0,
-            session.brokerPendingSendBytes - wireBytes,
-          );
-        }
       });
 
       viewerWs.once("close", (code, reasonBuf) => {
@@ -1089,7 +1167,7 @@ export async function registerShareRelayRoutes(
       }
       for (const session of [...sessions.values()]) {
         const viewer = session.activeViewer;
-        teardownSession(session, "server_closing");
+        teardownSession(session, "server_closing", true);
         if (viewer !== null) {
           try {
             viewer.ws.terminate();
@@ -1097,13 +1175,9 @@ export async function registerShareRelayRoutes(
             // Ignore.
           }
         }
-        try {
-          session.brokerWs.terminate();
-        } catch {
-          // Ignore.
-        }
       }
       for (const brokerWs of [...allBrokerSockets]) {
+        clearBrokerCloseTimer(brokerWs);
         try {
           brokerWs.terminate();
         } catch {
@@ -1225,7 +1299,7 @@ export async function registerShareRelayRoutes(
         session.ticketConsumed = true;
         // Signal redemption immediately on GET so the broker never rotates the
         // ticket URL if the relay drops before the viewer's WebSocket opens.
-        sendBrokerJson(session.brokerWs, { relay: "ticket_redeemed", ticket });
+        sendBrokerJson(session.brokerWs, { relay: "ticket_redeemed", ticket }, session);
         // Omit `Path` per RFC 6265 §5.1.4 (exact parity with `ShareGateway`) so the
         // cookie binds to `/s/<ticket>/` directly AND works cleanly behind a
         // path-rewriting reverse proxy such as Beeline's `squire-share-proxy`.

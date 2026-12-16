@@ -912,6 +912,135 @@ describe("ShareRelay (first-party live.trustysquire.ai WebSocket relay)", () => 
     });
   });
 
+  it("bounds broker-bound control messages (viewer_open/viewer_close) against stalled brokers and holds capacity until closing sockets finish closing", async () => {
+    // 1. Repeated viewer reconnects against a stalled broker must hit maxBrokerBufferedBytes
+    //    on control sends (`viewer_open`/`viewer_close`) and tear down the stalled broker.
+    const serverA = await startTestServer({
+      shareRelayMaxConcurrentSessions: 5,
+      shareRelayMaxSessionsPerPrincipal: 1,
+      shareRelayMaxBrokerBufferedBytes: 240,
+    });
+    const acctA = await createPairedAccountAndTokens(serverA.deps);
+
+    const brokerWs = trackWs(
+      new WebSocket(`${serverA.wsBase}/v1/share/relay`, {
+        headers: { authorization: `Bearer ${acctA.agentToken}` },
+      }),
+    );
+    const brokerQ = createMessageQueue(brokerWs);
+    await waitForOpen(brokerWs);
+    brokerWs.send(JSON.stringify({ relay: "register" }));
+    const ready = await brokerQ.nextJson<{ relay: string; ticket: string }>();
+
+    const firstGet = await fetch(`${serverA.httpBase}/s/${ready.ticket}/`);
+    const cookiePair = extractShareCookiePair(firstGet.headers.get("set-cookie"));
+    expect((await brokerQ.nextJson<{ relay: string }>()).relay).toBe("ticket_redeemed");
+
+    // Pause broker socket so server writes (`viewer_open`/`viewer_close`) back up.
+    const brokerClosed = new Promise<void>((resolve) => brokerWs.once("close", () => resolve()));
+    const rawBrokerSocket = (
+      brokerWs as unknown as { _socket?: { pause: () => void; resume: () => void } }
+    )._socket;
+    rawBrokerSocket?.pause();
+
+    // While stalled broker is open, principal cap rejects additional broker sockets with 429.
+    expect(
+      (
+        await waitForUnexpectedResponse(`${serverA.wsBase}/v1/share/relay`, {
+          authorization: `Bearer ${acctA.agentToken}`,
+        })
+      ).statusCode,
+    ).toBe(429);
+
+    // First viewer opens (~160 B < 240 B limit); repeated viewer reconnects emit
+    // `viewer_close` (~95 B) + `viewer_open` (~160 B) together, tripping
+    // `maxBrokerBufferedBytes` (240 B) and tearing down the stalled broker.
+    const v1 = trackWs(
+      new WebSocket(`${serverA.wsBase}/s/${ready.ticket}/stream?frameInput=1&w=390&h=844&dpr=3`, {
+        headers: { origin: serverA.httpBase, cookie: cookiePair },
+      }),
+    );
+    await waitForOpen(v1);
+    const v2 = trackWs(
+      new WebSocket(`${serverA.wsBase}/s/${ready.ticket}/stream?frameInput=1&w=844&h=390&dpr=3`, {
+        headers: { origin: serverA.httpBase, cookie: cookiePair },
+      }),
+    );
+    await waitForOpen(v2).catch(() => undefined);
+    rawBrokerSocket?.resume();
+    await brokerClosed;
+
+    // Session is torn down; subsequent viewer reconnect returns 404.
+    const postTeardownStatus = (
+      await waitForUnexpectedResponse(`${serverA.wsBase}/s/${ready.ticket}/stream`, {
+        origin: serverA.httpBase,
+        cookie: cookiePair,
+      })
+    ).statusCode;
+    expect(postTeardownStatus).toBe(404);
+
+    // Once broker socket closed, capacity is freed and a fresh broker registers cleanly.
+    const freshBroker = trackWs(
+      new WebSocket(`${serverA.wsBase}/v1/share/relay`, {
+        headers: { authorization: `Bearer ${acctA.agentToken}` },
+      }),
+    );
+    const freshQ = createMessageQueue(freshBroker);
+    await waitForOpen(freshBroker);
+    freshBroker.send(JSON.stringify({ relay: "register" }));
+    expect((await freshQ.nextJson<{ relay: string }>()).relay).toBe("ready");
+
+    // 2. Closing broker socket that has not finished its close handshake MUST continue
+    //    holding its capacity reservation until it actually closes (or the close watchdog fires).
+    const serverB = await startTestServer({
+      shareRelayMaxConcurrentSessions: 5,
+      shareRelayMaxSessionsPerPrincipal: 1,
+      shareRelayRegisterTimeoutMs: 100,
+      shareRelayCloseHandshakeTimeoutMs: 400,
+    });
+    const acctB = await createPairedAccountAndTokens(serverB.deps);
+
+    const closingBroker = trackWs(
+      new WebSocket(`${serverB.wsBase}/v1/share/relay`, {
+        headers: { authorization: `Bearer ${acctB.agentToken}` },
+      }),
+    );
+    const closingBrokerEnded = new Promise<void>((resolve) =>
+      closingBroker.once("close", () => resolve()),
+    );
+    await waitForOpen(closingBroker);
+    const rawClosingSocket = (
+      closingBroker as unknown as { _socket?: { pause: () => void; resume: () => void } }
+    )._socket;
+    rawClosingSocket?.pause();
+
+    // Wait past registerTimeoutMs (100ms) so server initiates graceful close(4008),
+    // while still before closeHandshakeTimeoutMs (400ms) so socket stays CLOSING.
+    await new Promise((r) => setTimeout(r, 170));
+    expect(
+      (
+        await waitForUnexpectedResponse(`${serverB.wsBase}/v1/share/relay`, {
+          authorization: `Bearer ${acctB.agentToken}`,
+        })
+      ).statusCode,
+    ).toBe(429);
+
+    // Once the close-handshake watchdog terminates the stalled socket, capacity is released.
+    rawClosingSocket?.resume();
+    await closingBrokerEnded;
+    await new Promise((r) => setTimeout(r, 20));
+
+    const replacementBroker = trackWs(
+      new WebSocket(`${serverB.wsBase}/v1/share/relay`, {
+        headers: { authorization: `Bearer ${acctB.agentToken}` },
+      }),
+    );
+    const replacementQ = createMessageQueue(replacementBroker);
+    await waitForOpen(replacementBroker);
+    replacementBroker.send(JSON.stringify({ relay: "register" }));
+    expect((await replacementQ.nextJson<{ relay: string }>()).relay).toBe("ready");
+  });
+
   it("sends ping/pong keepalives and closes cleanly on fastify.close() while relay sockets are active", async () => {
     const { app, httpBase, wsBase, deps } = await startTestServer({
       shareRelayPingIntervalMs: 40,

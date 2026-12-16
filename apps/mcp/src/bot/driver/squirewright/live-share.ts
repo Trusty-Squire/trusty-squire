@@ -3107,9 +3107,14 @@ export function createSquirewrightLiveShareProvider(
 
     sendHandoff: (handoffUrl?: string) => {
       if (active === null || active.life.stopped) return false;
-      if (handoffUrl !== undefined) {
-        active.registration.publishHandoff(handoffUrl);
-      }
+      // Explicitly publish either the one-time `/install/channels?handoff=...`
+      // URL or the validated `/install/channels` fallback BEFORE broadcasting
+      // `{ type: "handoff" }`, so the relay never 404s on a finished sign-in
+      // while keeping `/s/:ticket/handoff` unpublished until Finish.
+      const published =
+        (handoffUrl !== undefined && active.registration.publishHandoff(handoffUrl)) ||
+        active.registration.publishHandoff("/install/channels");
+      if (!published) return false;
       active.handoffSent = true;
       active.broadcast({ type: "handoff" });
       return true;
