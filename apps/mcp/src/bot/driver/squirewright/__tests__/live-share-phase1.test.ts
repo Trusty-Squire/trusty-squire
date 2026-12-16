@@ -33,9 +33,13 @@ import {
   deriveRegistrableOrigin,
   type TakeoverApiAdapter,
 } from "../../../broker/takeover-coordinator.js";
-import { BrokerAuthority } from "../../../broker/authority.js";
+import {
+  BrokerAuthority,
+  DEFAULT_SESSION_RESOURCE_LIMITS,
+} from "../../../broker/authority.js";
 import { OperatorBroker } from "../../../broker/operator.js";
 import { ReplBrokerBridge, type ReplVaultProvider } from "../../../repl/broker-bridge.js";
+import { DEFAULT_REPL_RESOURCE_LIMITS } from "../../../repl/protocol.js";
 import type { ReplDriverBackend } from "../../types.js";
 
 function createFakeDriver(
@@ -3035,5 +3039,504 @@ describe("Model B Phase 1 — Live share security, popup adoption, cookie journa
     await runScenario("explicit_close");
     await runScenario("expiry");
     await runScenario("stalled_revoke");
+  });
+
+  it("preserves live takeover across caller abort during initial notify, populates active entry for coalesced waiters and handback, and cleans up real failures", async () => {
+    const coord = new BrokerTakeoverCoordinator();
+    const revokes: Array<{ attemptId: string; sessionId: string }> = [];
+    let releaseNotify!: () => void;
+    let notifyInFlight = false;
+    let lastRequestedAttemptId = "";
+    const api: TakeoverApiAdapter = {
+      notifyHumanTakeover: async (input) => {
+        notifyInFlight = true;
+        lastRequestedAttemptId = input.attempt_id ?? "att_fallback";
+        await new Promise<void>((resolve) => {
+          releaseNotify = resolve;
+        });
+        return {
+          sent: true,
+          deduped: false,
+          attempt_id: lastRequestedAttemptId,
+          relay_url: `https://trustysquire.ai/t/${lastRequestedAttemptId}`,
+          expires_at: new Date(Date.now() + 600_000).toISOString(),
+          delivery: { channel: "telegram", status: "sent" },
+        };
+      },
+      updateTakeoverUpstream: async () => undefined,
+      revokeTakeover: async (attemptId, sessionId) => {
+        revokes.push({ attemptId, sessionId });
+        return { revoked: true };
+      },
+    };
+
+    // (a) req.signal abort during initialNotifyTask preserves live entry, does not revoke,
+    // populates attemptId/relayUrl on resolve, and delivers them to a coalesced waiter.
+    const ownerAbort = new AbortController();
+    const ownerPromise = coord.acquireOrCoalesce({
+      accountId: "acct-r1",
+      profileId: "/profiles/r1",
+      sessionId: "sess-owner-r1",
+      realOrigin: "https://accounts.shopify.com",
+      service: "Shopify",
+      notifyChannel: "auto",
+      api,
+      signal: ownerAbort.signal,
+      startShare: async () => ({
+        url: "https://r1.trycloudflare.com/s/11111111111111111111/",
+        expiresAt: new Date(Date.now() + 600_000).toISOString(),
+        control: "human",
+      }),
+    });
+    await vi.waitFor(() => expect(notifyInFlight).toBe(true));
+
+    const waiterPromise = coord.acquireOrCoalesce({
+      accountId: "acct-r1",
+      profileId: "/profiles/r1",
+      sessionId: "sess-waiter-r1",
+      realOrigin: "https://admin.shopify.com",
+      service: "Shopify",
+      notifyChannel: "auto",
+      api,
+      startShare: async () => {
+        throw new Error("should_not_start_second_share");
+      },
+    });
+
+    ownerAbort.abort(new Error("turn_timeout"));
+    await expect(ownerPromise).rejects.toThrow("turn_timeout");
+    expect(revokes).toHaveLength(0);
+    expect(coord.getActiveForSession("sess-owner-r1")).not.toBeNull();
+
+    releaseNotify();
+    const waiterResult = await waiterPromise;
+    expect(waiterResult.coalesced).toBe(true);
+    expect(waiterResult.ended).toBe(false);
+    expect(waiterResult.attemptId).toBe(lastRequestedAttemptId);
+    expect(waiterResult.relayUrl).toBe(`https://trustysquire.ai/t/${lastRequestedAttemptId}`);
+    expect(coord.getActiveForSession("sess-owner-r1")?.attemptId).toBe(lastRequestedAttemptId);
+    expect(revokes).toHaveLength(0);
+
+    // (b) Subsequent genuine handback/close DOES revoke the populated attemptId.
+    await coord.completeForSession("sess-owner-r1", { revoke: true, reason: "handback" });
+    expect(revokes).toEqual([{ attemptId: lastRequestedAttemptId, sessionId: "sess-owner-r1" }]);
+    expect(coord.getActiveForSession("sess-owner-r1")).toBeNull();
+
+    // (b2) Genuine completeForSession while initialNotifyTask is still in flight still revokes both
+    // pendingAttemptId and server-returned attempt_id and returns ended: true.
+    revokes.length = 0;
+    let releaseHandbackNotify!: () => void;
+    let handbackNotifyStarted = false;
+    let handbackPendingId = "";
+    const handbackApi: TakeoverApiAdapter = {
+      notifyHumanTakeover: async (input) => {
+        handbackNotifyStarted = true;
+        handbackPendingId = input.attempt_id ?? "";
+        await new Promise<void>((resolve) => {
+          releaseHandbackNotify = resolve;
+        });
+        return {
+          sent: true,
+          deduped: false,
+          attempt_id: "att_server_coalesced_hb",
+          relay_url: "https://trustysquire.ai/t/att_server_coalesced_hb",
+          expires_at: new Date(Date.now() + 600_000).toISOString(),
+          delivery: { channel: "telegram", status: "sent" },
+        };
+      },
+      updateTakeoverUpstream: async () => undefined,
+      revokeTakeover: async (attemptId, sessionId) => {
+        revokes.push({ attemptId, sessionId });
+        return { revoked: true };
+      },
+    };
+    const hbOwner = coord.acquireOrCoalesce({
+      accountId: "acct-r1",
+      profileId: "/profiles/r1-hb",
+      sessionId: "sess-owner-hb",
+      realOrigin: "https://accounts.shopify.com",
+      service: "Shopify",
+      notifyChannel: "auto",
+      api: handbackApi,
+      startShare: async () => ({
+        url: "https://r1.trycloudflare.com/s/22222222222222222222/",
+        expiresAt: new Date(Date.now() + 600_000).toISOString(),
+        control: "human",
+      }),
+    });
+    await vi.waitFor(() => expect(handbackNotifyStarted).toBe(true));
+    await coord.completeForSession("sess-owner-hb", { revoke: true, reason: "handback" });
+    expect((await hbOwner).ended).toBe(true);
+    releaseHandbackNotify();
+    await vi.waitFor(() =>
+      expect(revokes.map((r) => r.attemptId)).toContain("att_server_coalesced_hb"),
+    );
+    expect(revokes.map((r) => r.attemptId)).toContain(handbackPendingId);
+
+    // (d1) startShare() failure cleans up entry and rejects coalesced waiter.
+    let rejectStart!: (err: Error) => void;
+    const failStartOwner = coord.acquireOrCoalesce({
+      accountId: "acct-r1",
+      profileId: "/profiles/r1-fail-start",
+      sessionId: "sess-fail-start",
+      realOrigin: "https://accounts.shopify.com",
+      service: "Shopify",
+      notifyChannel: "auto",
+      api,
+      startShare: () =>
+        new Promise((_resolve, reject) => {
+          rejectStart = reject;
+        }),
+    });
+    const failStartWaiter = coord.acquireOrCoalesce({
+      accountId: "acct-r1",
+      profileId: "/profiles/r1-fail-start",
+      sessionId: "sess-fail-start-w",
+      realOrigin: "https://accounts.shopify.com",
+      service: "Shopify",
+      notifyChannel: "auto",
+      api,
+      startShare: async () => {
+        throw new Error("should_not_run");
+      },
+    });
+    rejectStart(new Error("tunnel_start_failed"));
+    await expect(failStartOwner).rejects.toThrow("tunnel_start_failed");
+    await expect(failStartWaiter).rejects.toThrow("tunnel_start_failed");
+    expect(coord.getActiveForSession("sess-fail-start")).toBeNull();
+
+    // (d2) Non-abort notifyHumanTakeover failure (API 500) still cleans up entry.
+    const failingApi: TakeoverApiAdapter = {
+      notifyHumanTakeover: async () => {
+        throw new Error("api_500");
+      },
+      updateTakeoverUpstream: async () => undefined,
+      revokeTakeover: async () => ({ revoked: true }),
+    };
+    await expect(
+      coord.acquireOrCoalesce({
+        accountId: "acct-r1",
+        profileId: "/profiles/r1-api500",
+        sessionId: "sess-api500",
+        realOrigin: "https://accounts.shopify.com",
+        service: "Shopify",
+        notifyChannel: "auto",
+        api: failingApi,
+        startShare: async () => ({
+          url: "https://r1.trycloudflare.com/s/33333333333333333333/",
+          expiresAt: new Date(Date.now() + 600_000).toISOString(),
+          control: "human",
+        }),
+      }),
+    ).rejects.toThrow("api_500");
+    expect(coord.getActiveForSession("sess-api500")).toBeNull();
+
+    // (e) initialNotifyTask rejection AFTER caller abort causes no unhandled rejection,
+    // and leaves the live share upgradeable by a subsequent caller.
+    const unhandled: unknown[] = [];
+    const onUnhandled = (err: unknown) => {
+      unhandled.push(err);
+    };
+    process.on("unhandledRejection", onUnhandled);
+    cleanups.push(() => {
+      process.off("unhandledRejection", onUnhandled);
+    });
+
+    let rejectAfterAbort!: (err: Error) => void;
+    let postAbortCalls = 0;
+    const flakyApi: TakeoverApiAdapter = {
+      notifyHumanTakeover: async (input) => {
+        postAbortCalls += 1;
+        if (postAbortCalls === 1) {
+          return await new Promise((_resolve, reject) => {
+            rejectAfterAbort = reject;
+          });
+        }
+        const id = input.attempt_id ?? "att_retry_upgrade";
+        return {
+          sent: true,
+          deduped: false,
+          attempt_id: id,
+          relay_url: `https://trustysquire.ai/t/${id}`,
+          expires_at: new Date(Date.now() + 600_000).toISOString(),
+          delivery: { channel: "telegram", status: "sent" },
+        };
+      },
+      updateTakeoverUpstream: async () => undefined,
+      revokeTakeover: async () => ({ revoked: true }),
+    };
+    const abort2 = new AbortController();
+    const owner2 = coord.acquireOrCoalesce({
+      accountId: "acct-r1",
+      profileId: "/profiles/r1-post-abort-reject",
+      sessionId: "sess-post-abort-reject",
+      realOrigin: "https://accounts.shopify.com",
+      service: "Shopify",
+      notifyChannel: "auto",
+      api: flakyApi,
+      signal: abort2.signal,
+      startShare: async () => ({
+        url: "https://r1.trycloudflare.com/s/44444444444444444444/",
+        expiresAt: new Date(Date.now() + 600_000).toISOString(),
+        control: "human",
+      }),
+    });
+    await vi.waitFor(() => expect(postAbortCalls).toBe(1));
+    abort2.abort(new Error("caller_timed_out"));
+    await expect(owner2).rejects.toThrow("caller_timed_out");
+    rejectAfterAbort(new Error("late_network_error"));
+    await new Promise((r) => setTimeout(r, 30));
+    expect(unhandled).toEqual([]);
+    expect(coord.getActiveForSession("sess-post-abort-reject")).not.toBeNull();
+    expect(coord.getActiveForSession("sess-post-abort-reject")?.attemptId).toBeUndefined();
+
+    const upgraded = await coord.acquireOrCoalesce({
+      accountId: "acct-r1",
+      profileId: "/profiles/r1-post-abort-reject",
+      sessionId: "sess-post-abort-upgrade",
+      realOrigin: "https://accounts.shopify.com",
+      service: "Shopify",
+      notifyChannel: "auto",
+      api: flakyApi,
+      startShare: async () => {
+        throw new Error("should_not_start_second_share");
+      },
+    });
+    expect(upgraded.coalesced).toBe(true);
+    expect(upgraded.sent).toBe(true);
+    expect(upgraded.attemptId).toBeTruthy();
+    expect(coord.getActiveForSession("sess-post-abort-reject")?.attemptId).toBe(upgraded.attemptId);
+
+    expect(DEFAULT_REPL_RESOURCE_LIMITS.turnWallTimeoutMs).toBe(45_000);
+    expect(DEFAULT_SESSION_RESOURCE_LIMITS.turnWallTimeoutMs).toBe(45_000);
+    expect(DEFAULT_REPL_RESOURCE_LIMITS.turnCpuTimeoutMs).toBe(5_000);
+    expect(DEFAULT_SESSION_RESOURCE_LIMITS.turnCpuTimeoutMs).toBe(5_000);
+  });
+
+  it("keeps Telegram handoff link redeemable when MCP client disconnects while notifyHumanTakeover is in flight", async () => {
+    const prevLocalOnly = process.env.TRUSTY_SQUIRE_SHARE_LOCAL_ONLY;
+    process.env.TRUSTY_SQUIRE_SHARE_LOCAL_ONLY = "1";
+    cleanups.push(() => {
+      if (prevLocalOnly === undefined) delete process.env.TRUSTY_SQUIRE_SHARE_LOCAL_ONLY;
+      else process.env.TRUSTY_SQUIRE_SHARE_LOCAL_ONLY = prevLocalOnly;
+    });
+
+    const attempts = new Map<
+      string,
+      { revoked: boolean; upstreamTicketUrl: string; sessionId: string }
+    >();
+    const revokedIds: string[] = [];
+    let notifyPaused = false;
+    let releaseNotify!: () => void;
+    let deliveredAttemptId = "";
+
+    const mockApiServer = createServer(async (req, res) => {
+      const chunks: Buffer[] = [];
+      for await (const chunk of req) chunks.push(chunk as Buffer);
+      const rawBody = Buffer.concat(chunks).toString("utf8");
+      const url = req.url ?? "/";
+
+      if (req.method === "POST" && url === "/v1/notify/heightened-auth") {
+        const body = JSON.parse(rawBody) as {
+          attempt_id?: string;
+          session_id: string;
+          upstream_ticket_url: string;
+        };
+        const id = body.attempt_id ?? "att_disconnect_inflight";
+        notifyPaused = true;
+        await new Promise<void>((resolve) => {
+          releaseNotify = resolve;
+        });
+        const existing = attempts.get(id);
+        if (existing?.revoked === true) {
+          res.writeHead(410, { "content-type": "application/json" });
+          res.end(JSON.stringify({ error: "takeover_revoked", attempt_id: id }));
+          return;
+        }
+        attempts.set(id, {
+          revoked: false,
+          upstreamTicketUrl: body.upstream_ticket_url,
+          sessionId: body.session_id,
+        });
+        deliveredAttemptId = id;
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            sent: true,
+            deduped: false,
+            attempt_id: id,
+            relay_url: `https://trustysquire.ai/t/${id}`,
+            expires_at: new Date(Date.now() + 60_000).toISOString(),
+            delivery: { channel: "telegram", status: "sent" },
+          }),
+        );
+        return;
+      }
+
+      const revokeMatch = /^\/v1\/takeovers\/([^/]+)\/revoke$/.exec(url);
+      if (req.method === "POST" && revokeMatch !== null) {
+        const id = decodeURIComponent(revokeMatch[1]!);
+        revokedIds.push(id);
+        const rec = attempts.get(id);
+        if (rec !== undefined) rec.revoked = true;
+        else attempts.set(id, { revoked: true, upstreamTicketUrl: "", sessionId: "" });
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ ok: true, revoked: true, attempt_id: id }));
+        return;
+      }
+
+      const openMatch = /^\/t\/([^/]+)\/open$/.exec(url);
+      if (req.method === "POST" && openMatch !== null) {
+        const id = decodeURIComponent(openMatch[1]!);
+        const rec = attempts.get(id);
+        if (rec === undefined || rec.revoked) {
+          res.writeHead(410, { "content-type": "application/json" });
+          res.end(JSON.stringify({ error: "revoked" }));
+          return;
+        }
+        res.writeHead(303, { location: rec.upstreamTicketUrl });
+        res.end();
+        return;
+      }
+
+      res.writeHead(404).end();
+    });
+    await new Promise<void>((resolve) => mockApiServer.listen(0, "127.0.0.1", resolve));
+    cleanups.push(
+      () =>
+        new Promise<void>((resolve) => {
+          mockApiServer.closeAllConnections?.();
+          mockApiServer.close(() => resolve());
+        }),
+    );
+    const mockApiBase = `http://127.0.0.1:${(mockApiServer.address() as AddressInfo).port}`;
+    const httpApi = new ApiClient({
+      apiBaseUrl: mockApiBase,
+      registryBaseUrl: mockApiBase,
+      agentSessionToken: "mcp_session_test",
+      machineToken: "tsm_test",
+    });
+
+    const fake = createFakeDriver();
+    const pageHandle = {
+      contextId: asOpaqueContextId("ctx_r1"),
+      pageId: asOpaquePageId("page_r1"),
+      docGen: asDocumentGeneration(1),
+    };
+    const landingUrl = "https://accounts.shopify.com/start";
+    const challengeUrl = "https://accounts.shopify.com/lookup";
+    const origin = "https://accounts.shopify.com";
+    let currentUrl = landingUrl;
+    let triggerCaptcha = false;
+    let driverClosed = false;
+    fake.setPageMeta(pageHandle.pageId, "cdp-main", landingUrl, origin);
+
+    const driverObj = fake.driver as unknown as Record<string, unknown>;
+    driverObj.listPages = async () => [{ handle: pageHandle, url: currentUrl, origin }];
+    driverObj.currentPage = async () => ({ handle: pageHandle, url: currentUrl, origin });
+    driverObj.getPageOwnershipInfo = () => ({ targetId: "t_r1", openerTargetId: null });
+    driverObj.beginActionLineage = () => () => ({ openedPages: [], closedPages: [] });
+    driverObj.navigate = async (nextUrl: string) => {
+      currentUrl = nextUrl;
+      fake.setPageMeta(pageHandle.pageId, "cdp-main", currentUrl, origin);
+    };
+    driverObj.bindCeremonyGate = () => () => undefined;
+    driverObj.close = async () => {
+      driverClosed = true;
+    };
+    driverObj.attemptLocalCaptcha = async () =>
+      triggerCaptcha
+        ? {
+            status: "needs_owner_action" as const,
+            kind: "hcaptcha",
+            reason: "captcha_unsolved" as const,
+            attempts: 2,
+            frameUrl: "https://newassets.hcaptcha.com/captcha/v1/abc/static/hcaptcha.html",
+          }
+        : { status: "none" as const };
+
+    const broker = new OperatorBroker({
+      registryBaseUrl: mockApiBase,
+      squirewrightDriverFactory: async () => fake.driver,
+      apiFactory: () => httpApi,
+    });
+    cleanups.push(() => broker.shutdown());
+
+    const principal = { clientId: "client_r1_inflight", agentId: "agent-r1" };
+    const account = {
+      accountId: "acct_shopify",
+      agentSessionToken: "mcp_session_test",
+      apiBaseUrl: mockApiBase,
+      machineToken: "tsm_test",
+    };
+    const opened = await broker.open(
+      principal,
+      { serviceUrl: landingUrl, ephemeral: true, account },
+      "req_open_r1",
+    );
+
+    triggerCaptcha = true;
+    const navRpc = broker.withRegisteredRequest(principal, "req_nav_r1", (signal) =>
+      broker.rpc(
+        principal,
+        {
+          rpcVersion: 1,
+          sessionId: opened.sessionId,
+          method: "page.navigate",
+          params: { ...pageHandle, url: challengeUrl },
+          account,
+        },
+        "req_nav_r1",
+        signal,
+      ),
+    );
+    let navOutcome: unknown = null;
+    navRpc.then(
+      (r) => {
+        navOutcome = r;
+      },
+      (err) => {
+        navOutcome = err;
+      },
+    );
+
+    await vi.waitFor(
+      () => {
+        if (navOutcome !== null) {
+          throw new Error(`navRpc settled early: ${JSON.stringify(navOutcome)}`);
+        }
+        expect(notifyPaused).toBe(true);
+      },
+      { timeout: 3_000 },
+    );
+
+    // Client disconnects while notifyHumanTakeover is in flight (aborts requestControllers
+    // and triggers close("disconnect")).
+    await broker.disconnect(principal, true);
+    await navRpc.catch(() => undefined);
+
+    // Release in-flight Telegram notification -> must NOT self-revoke and must defer teardown.
+    releaseNotify();
+    await vi.waitFor(() => expect(deliveredAttemptId).not.toBe(""), { timeout: 3_000 });
+    await new Promise((r) => setTimeout(r, 50));
+
+    expect(revokedIds).toEqual([]);
+    expect(driverClosed).toBe(false);
+
+    // Tapping the Telegram link immediately returns 303 to the live viewer (NOT 410) and opens 200 OK!
+    const openRes = await fetch(`${mockApiBase}/t/${deliveredAttemptId}/open`, {
+      method: "POST",
+      redirect: "manual",
+    });
+    expect(openRes.status).toBe(303);
+    const viewerUrl = openRes.headers.get("location")!;
+    const viewer = await openViewer(viewerUrl, "w=390&h=750&dpr=2&m=1&kb=0");
+    cleanups.push(() => viewer.ws.close());
+    await viewer.waitFor((m) => m.type === "frame");
+
+    // Genuine owner handback tears down the deferred session and revokes the delivered attemptId.
+    viewer.ws.send(JSON.stringify({ type: "handback" }));
+    await vi.waitFor(() => expect(driverClosed).toBe(true), { timeout: 3_000 });
+    await vi.waitFor(() => expect(revokedIds).toContain(deliveredAttemptId), { timeout: 3_000 });
   });
 });

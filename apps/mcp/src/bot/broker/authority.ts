@@ -27,7 +27,7 @@ export const DEFAULT_SESSION_RESOURCE_LIMITS: SessionResourceLimits = {
   maxReplyFrameBytes: 8 * 1024 * 1024,
   maxPendingPerSession: 32,
   turnCpuTimeoutMs: 5_000,
-  turnWallTimeoutMs: 15_000,
+  turnWallTimeoutMs: 45_000,
   maxOutputBytes: 64 * 1024,
 };
 
