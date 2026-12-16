@@ -1,5 +1,12 @@
 # Changelog — @trusty-squire/mcp
 
+## 1.4.1-rc.15 (2026-12-16)
+
+- Replace `*.trycloudflare.com` quick tunnels with the first-party `live.trustysquire.ai` WebSocket relay for setup sign-ins and CAPTCHA/login takeovers (#1339).
+- Add Plaid-style co-equal app co-branding support across `/install` onboarding (#1338).
+- Retire the playbook registry and `playbooks` MCP tool (#1337).
+- Keep live takeover active across caller abort and raise default REPL wall timeout (#1336).
+
 ## 1.4.1-rc.14 (2026-12-14)
 
 - Support split-iframe PCI card field pinning and combined expiry fields in `vault.pay`, and fix `vault.grant` payment-approval wakeup notifications (#1334).
