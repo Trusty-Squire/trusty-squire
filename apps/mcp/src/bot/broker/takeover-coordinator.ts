@@ -117,7 +117,7 @@ interface ActiveCoalescedTakeover {
   readonly registrableOrigin: string;
   api: TakeoverApiAdapter | null;
   ready: Promise<void>;
-  notifyPromise: Promise<boolean> | null;
+  notifyPromise: Promise<unknown> | null;
   readonly notifyAbort: AbortController;
   pendingAttemptId?: string;
   pendingNotifyApi: TakeoverApiAdapter | null;
@@ -480,6 +480,7 @@ export class BrokerTakeoverCoordinator {
 
     let sent = false;
     let serverDeduped = false;
+    let preserveLiveEntryOnError = false;
     try {
       const started = await req.startShare();
       entry.starting = false;
@@ -530,6 +531,14 @@ export class BrokerTakeoverCoordinator {
                 }
                 return null;
               }
+              entry.api = initialApi;
+              entry.attemptId = res.attempt_id;
+              entry.relayUrl = res.relay_url;
+              entry.expiresAt = res.expires_at;
+              const parsedExp = Date.parse(res.expires_at);
+              if (Number.isFinite(parsedExp)) {
+                entry.expiresAtMs = parsedExp;
+              }
               return res;
             },
             async (error) => {
@@ -550,27 +559,29 @@ export class BrokerTakeoverCoordinator {
               delete entry.pendingAttemptId;
               entry.pendingNotifyApi = null;
             }
+            if (entry.notifyPromise === initialNotifyTask) {
+              entry.notifyPromise = null;
+            }
           });
         initialNotifyTask.catch(() => undefined);
+        entry.notifyPromise = initialNotifyTask;
 
         let res: HumanTakeoverNotificationResult | null = null;
         try {
           res = await awaitWithAbort(initialNotifyTask, req.signal, entry.notifyAbort.signal);
         } catch (error) {
-          if (!this.isEntryEnded(entry)) throw error;
+          if (!this.isEntryEnded(entry)) {
+            if (req.signal?.aborted) {
+              preserveLiveEntryOnError = true;
+            }
+            throw error;
+          }
         }
         if (this.isEntryEnded(entry)) {
           resolveReady();
           return this.buildEndedResult(entry, started, false);
         }
         if (res !== null) {
-          entry.attemptId = res.attempt_id;
-          entry.relayUrl = res.relay_url;
-          entry.expiresAt = res.expires_at;
-          const parsedExp = Date.parse(res.expires_at);
-          if (Number.isFinite(parsedExp)) {
-            entry.expiresAtMs = parsedExp;
-          }
           sent = res.sent;
           serverDeduped = res.deduped === true;
         }
@@ -596,6 +607,10 @@ export class BrokerTakeoverCoordinator {
         waitForCompletion: (waitSignal?: AbortSignal) => this.waitForEntry(entry, waitSignal),
       };
     } catch (error) {
+      if (preserveLiveEntryOnError) {
+        resolveReady();
+        throw error;
+      }
       if (this.activeByKey.get(key) === entry) {
         this.activeByKey.delete(key);
       }

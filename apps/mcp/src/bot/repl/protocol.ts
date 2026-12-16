@@ -13,7 +13,7 @@ export const DEFAULT_REPL_RESOURCE_LIMITS: ReplResourceLimits = {
   maxReplyFrameBytes: 8 * 1024 * 1024,
   maxPendingPerSession: 16,
   turnCpuTimeoutMs: 5_000,
-  turnWallTimeoutMs: 15_000,
+  turnWallTimeoutMs: 45_000,
   maxOutputBytes: 64 * 1024,
   startupTimeoutMs: 5_000,
 };
