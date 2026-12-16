@@ -446,10 +446,25 @@ export async function registerShareRelayRoutes(
   let reservedConnections = 0;
   const principalCounts = new Map<string, number>();
   const allBrokerSockets = new Set<WebSocket>();
+  const allViewerSockets = new Set<WebSocket>();
   const brokerAlive = new WeakMap<WebSocket, boolean>();
   const brokerPendingBytes = new WeakMap<WebSocket, number>();
   const brokerCloseTimers = new WeakMap<WebSocket, ReturnType<typeof setTimeout>>();
   let closed = false;
+
+  const closeViewerSocket = (ws: WebSocket, code: number, reason: string): void => {
+    try {
+      if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) {
+        ws.close(code, reason);
+      }
+    } catch {
+      try {
+        ws.terminate();
+      } catch {
+        // Ignore terminate errors.
+      }
+    }
+  };
 
   const wss = new WebSocketServer({
     noServer: true,
@@ -1059,8 +1074,14 @@ export async function registerShareRelayRoutes(
     }
 
     wss.handleUpgrade(req, socket, head, (viewerWs) => {
+      allViewerSockets.add(viewerWs);
+      viewerWs.once("close", () => {
+        allViewerSockets.delete(viewerWs);
+      });
+      viewerWs.on("error", () => undefined);
+
       if (closed || session.tornDown || session.brokerWs.readyState !== WebSocket.OPEN) {
-        viewerWs.close(1000, "share_stopped");
+        closeViewerSocket(viewerWs, 1000, "share_stopped");
         return;
       }
 
@@ -1069,15 +1090,11 @@ export async function registerShareRelayRoutes(
       if (prior !== null && prior.ws !== viewerWs) {
         session.activeViewer = null;
         notifyViewerClosed(session, prior, 4000, "replaced_by_reconnect");
-        try {
-          if (
-            prior.ws.readyState === WebSocket.OPEN ||
-            prior.ws.readyState === WebSocket.CONNECTING
-          ) {
-            prior.ws.close(4000, "replaced_by_reconnect");
-          }
-        } catch {
-          // Ignore close errors.
+        closeViewerSocket(prior.ws, 4000, "replaced_by_reconnect");
+        // Notifying the broker may have tripped backpressure and torn down the session.
+        if (closed || session.tornDown || session.brokerWs.readyState !== WebSocket.OPEN) {
+          closeViewerSocket(viewerWs, 1000, "share_stopped");
+          return;
         }
       }
 
@@ -1094,7 +1111,6 @@ export async function registerShareRelayRoutes(
       viewerWs.on("pong", () => {
         viewer.isAlive = true;
       });
-      viewerWs.on("error", () => undefined);
 
       if (
         !sendBrokerJson(
@@ -1107,6 +1123,11 @@ export async function registerShareRelayRoutes(
           session,
         )
       ) {
+        if (session.activeViewer === viewer) {
+          session.activeViewer = null;
+        }
+        viewer.closeNotified = true;
+        closeViewerSocket(viewerWs, 1000, "share_stopped");
         return;
       }
 
@@ -1184,7 +1205,22 @@ export async function registerShareRelayRoutes(
           // Ignore.
         }
       }
+      for (const viewerWs of [...allViewerSockets]) {
+        try {
+          viewerWs.terminate();
+        } catch {
+          // Ignore.
+        }
+      }
+      for (const clientWs of [...wss.clients]) {
+        try {
+          clientWs.terminate();
+        } catch {
+          // Ignore.
+        }
+      }
       allBrokerSockets.clear();
+      allViewerSockets.clear();
       sessions.clear();
       principalCounts.clear();
       reservedConnections = 0;

@@ -1,4 +1,4 @@
-import { Writable } from "node:stream";
+import { Writable, type Duplex } from "node:stream";
 import { afterEach, describe, expect, it } from "vitest";
 import type { FastifyInstance } from "fastify";
 import { WebSocket } from "ws";
@@ -913,14 +913,22 @@ describe("ShareRelay (first-party live.trustysquire.ai WebSocket relay)", () => 
   });
 
   it("bounds broker-bound control messages (viewer_open/viewer_close) against stalled brokers and holds capacity until closing sockets finish closing", async () => {
-    // 1. Repeated viewer reconnects against a stalled broker must hit maxBrokerBufferedBytes
-    //    on control sends (`viewer_open`/`viewer_close`) and tear down the stalled broker.
+    // 1. Reconnecting a viewer against a stalled broker when `viewer_close` itself
+    //    exceeds `maxBrokerBufferedBytes` must tear down the session, close BOTH
+    //    the prior and replacement viewer sockets, and allow `fastify.close()` to complete.
     const serverA = await startTestServer({
       shareRelayMaxConcurrentSessions: 5,
       shareRelayMaxSessionsPerPrincipal: 1,
       shareRelayMaxBrokerBufferedBytes: 240,
     });
     const acctA = await createPairedAccountAndTokens(serverA.deps);
+
+    let serverBrokerSocket: Duplex | null = null;
+    serverA.app.server.prependListener("upgrade", (req, socket) => {
+      if ((req.url ?? "").split("?", 2)[0] === "/v1/share/relay" && serverBrokerSocket === null) {
+        serverBrokerSocket = socket;
+      }
+    });
 
     const brokerWs = trackWs(
       new WebSocket(`${serverA.wsBase}/v1/share/relay`, {
@@ -936,12 +944,12 @@ describe("ShareRelay (first-party live.trustysquire.ai WebSocket relay)", () => 
     const cookiePair = extractShareCookiePair(firstGet.headers.get("set-cookie"));
     expect((await brokerQ.nextJson<{ relay: string }>()).relay).toBe("ticket_redeemed");
 
-    // Pause broker socket so server writes (`viewer_open`/`viewer_close`) back up.
+    // Cork the server-side broker socket so `v1`'s `viewer_open` (~144 B) stays
+    // buffered (< 240 B limit), then `v2`'s reconnect triggers `viewer_close` (~97 B)
+    // which pushes buffered bytes over 240 B ON `viewer_close` itself.
+    expect(serverBrokerSocket).not.toBeNull();
     const brokerClosed = new Promise<void>((resolve) => brokerWs.once("close", () => resolve()));
-    const rawBrokerSocket = (
-      brokerWs as unknown as { _socket?: { pause: () => void; resume: () => void } }
-    )._socket;
-    rawBrokerSocket?.pause();
+    (serverBrokerSocket as unknown as { cork: () => void }).cork();
 
     // While stalled broker is open, principal cap rejects additional broker sockets with 429.
     expect(
@@ -952,23 +960,31 @@ describe("ShareRelay (first-party live.trustysquire.ai WebSocket relay)", () => 
       ).statusCode,
     ).toBe(429);
 
-    // First viewer opens (~160 B < 240 B limit); repeated viewer reconnects emit
-    // `viewer_close` (~95 B) + `viewer_open` (~160 B) together, tripping
-    // `maxBrokerBufferedBytes` (240 B) and tearing down the stalled broker.
     const v1 = trackWs(
       new WebSocket(`${serverA.wsBase}/s/${ready.ticket}/stream?frameInput=1&w=390&h=844&dpr=3`, {
         headers: { origin: serverA.httpBase, cookie: cookiePair },
       }),
     );
+    const v1Closed = new Promise<number>((resolve) => v1.once("close", (code) => resolve(code)));
     await waitForOpen(v1);
+
     const v2 = trackWs(
       new WebSocket(`${serverA.wsBase}/s/${ready.ticket}/stream?frameInput=1&w=844&h=390&dpr=3`, {
         headers: { origin: serverA.httpBase, cookie: cookiePair },
       }),
     );
+    const v2Closed = new Promise<number>((resolve) => v2.once("close", (code) => resolve(code)));
     await waitForOpen(v2).catch(() => undefined);
-    rawBrokerSocket?.resume();
-    await brokerClosed;
+
+    // Both viewer sockets and the stalled broker socket must close promptly (no orphaned v2).
+    const [v1Code, v2Code] = await Promise.race([
+      Promise.all([v1Closed, v2Closed, brokerClosed]).then(([c1, c2]) => [c1, c2] as const),
+      new Promise<never>((_, reject) =>
+        setTimeout(() => reject(new Error("Timed out waiting for v1, v2, and broker to close")), 2_000),
+      ),
+    ]);
+    expect(v1Code).toBe(4000);
+    expect(v2Code).toBe(1000);
 
     // Session is torn down; subsequent viewer reconnect returns 404.
     const postTeardownStatus = (
@@ -989,6 +1005,14 @@ describe("ShareRelay (first-party live.trustysquire.ai WebSocket relay)", () => 
     await waitForOpen(freshBroker);
     freshBroker.send(JSON.stringify({ relay: "register" }));
     expect((await freshQ.nextJson<{ relay: string }>()).relay).toBe("ready");
+
+    // Fastify shutdown must complete cleanly without hanging on any untracked socket.
+    await Promise.race([
+      serverA.app.close(),
+      new Promise<never>((_, reject) =>
+        setTimeout(() => reject(new Error("Timed out waiting for fastify.close()")), 2_000),
+      ),
+    ]);
 
     // 2. Closing broker socket that has not finished its close handshake MUST continue
     //    holding its capacity reservation until it actually closes (or the close watchdog fires).
