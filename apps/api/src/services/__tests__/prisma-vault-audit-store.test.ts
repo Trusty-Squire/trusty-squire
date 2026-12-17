@@ -62,26 +62,18 @@ function fakePrisma(): Fake {
     async findMany() {
       return [];
     },
-    async deleteMany(args: { where: { id: string } }) {
-      const index = created.findIndex((row) => row.id === args.where.id);
-      if (index >= 0) created.splice(index, 1);
-      return { count: index >= 0 ? 1 : 0 };
-    },
-    async updateMany(args: { where: { id: string }; data: { payload: unknown } }) {
-      const row = created.find((r) => r.id === args.where.id);
-      if (row) row.payload = args.data.payload;
-      return { count: row ? 1 : 0 };
-    },
   };
   const prisma = {
     vaultAuditEvent,
     $transaction: async (fn: (tx: ApiPrismaClient) => Promise<unknown>) =>
       fn(prisma as ApiPrismaClient),
-    $queryRawUnsafe: async (_sql: string, id: string) => {
-      const row = created.find((r) => r.id === id);
-      return row ? [{ ...row, emitted_at: new Date("2026-10-16T12:00:00Z") }] : [];
-    },
-    $executeRawUnsafe: async (_sql: string, ...values: unknown[]) => {
+    $executeRawUnsafe: async (sql: string, ...values: unknown[]) => {
+      if (sql.includes('INSERT INTO "VaultAuditEvent"')) {
+        const [id, account_id, type, payload] = values as [string, string, string, string];
+        if (created.some((row) => row.id === id)) return 0;
+        created.push({ id, account_id, type, payload: JSON.parse(payload) });
+        return 1;
+      }
       dailyWrites.push(values);
       return 1;
     },
@@ -103,7 +95,7 @@ function fakePrisma(): Fake {
 const ACCOUNT = "01HACCOUNTAAAAAAAAAAAAAAAA";
 
 describe("PrismaVaultAuditStore", () => {
-  it("increments the daily counter for a successful proxy call and keeps a failed call", async () => {
+  it("writes only the daily counter for a successful proxy call", async () => {
     const fake = fakePrisma();
     const store = new PrismaVaultAuditStore(fake.prisma);
     const base: VaultAuditEventInput = {
@@ -119,8 +111,6 @@ describe("PrismaVaultAuditStore", () => {
       },
     };
     await store.record(base);
-    await store.record({ ...base, payload: { ...base.payload, response_status: 429 } });
-    await store.record({ ...base, payload: { ...base.payload, proxy_error: "stream failed" } });
     expect(fake.dailyWrites).toHaveLength(1);
     expect(fake.dailyWrites[0]?.slice(0, 8)).toEqual([
       ACCOUNT,
@@ -132,43 +122,43 @@ describe("PrismaVaultAuditStore", () => {
       "200",
       42,
     ]);
-    expect(fake.created).toHaveLength(2);
-    expect(
-      fake.created.map((r) => (r.payload as { response_status: number }).response_status),
-    ).toEqual([429, 200]);
+    expect(fake.created).toEqual([]);
   });
 
-  it("finalizes a streamed success into the counter but retains a streamed error", async () => {
+  it("samples each failure kind per grant, host and UTC day while counting every call", async () => {
     const fake = fakePrisma();
     const store = new PrismaVaultAuditStore(fake.prisma);
-    const payload = {
-      reference: "vault://ref",
-      target_host: "api.example.com",
-      requester: "agent" as const,
-      response_status: 200,
-      response_size: 0,
+    const failure: VaultAuditEventInput = {
+      account_id: ACCOUNT,
+      emitted_at: new Date("2026-12-16T23:59:59Z"),
+      type: VAULT_AUDIT_TYPES.proxyExecuted,
+      payload: {
+        reference: "vault://ref",
+        target_host: "api.example.com",
+        requester: "agent",
+        grant_id: "grant-1",
+        response_status: 429,
+      },
     };
-    await store.record({
-      idempotency_key: "stream-ok",
-      account_id: ACCOUNT,
-      type: VAULT_AUDIT_TYPES.proxyExecuted,
-      payload,
-      defer_proxy_rollup: true,
-    });
-    await store.record({
-      idempotency_key: "stream-bad",
-      account_id: ACCOUNT,
-      type: VAULT_AUDIT_TYPES.proxyExecuted,
-      payload,
-      defer_proxy_rollup: true,
-    });
-    expect(fake.created).toHaveLength(2);
-    await store.amend("stream-ok", { response_size: 300 });
-    await store.amend("stream-bad", { response_size: 10, proxy_error: "upstream reset" });
-    expect(fake.dailyWrites).toHaveLength(1);
-    expect(fake.dailyWrites[0]?.[7]).toBe(300);
+    await Promise.all([
+      store.record(failure),
+      new PrismaVaultAuditStore(fake.prisma).record(failure),
+    ]);
     expect(fake.created).toHaveLength(1);
-    expect(fake.created[0]?.payload).toMatchObject({ proxy_error: "upstream reset" });
+    expect(fake.dailyWrites).toHaveLength(2);
+    await store.record({ ...failure, payload: { ...failure.payload, response_status: 302 } });
+    await store.record({ ...failure, payload: { ...failure.payload, grant_id: "grant-2" } });
+    await store.record({ ...failure, payload: { ...failure.payload, target_host: "other.example.com" } });
+    await store.record({
+      ...failure,
+      emitted_at: new Date("2026-12-17T00:00:00Z"),
+    });
+    expect(fake.created).toHaveLength(5);
+    expect(fake.dailyWrites).toHaveLength(6);
+    expect(fake.created[0]?.payload).toMatchObject({
+      response_status: 429,
+      proxy_counted_in_daily: true,
+    });
   });
 
   it("repairs retries through one durable audit identity", async () => {

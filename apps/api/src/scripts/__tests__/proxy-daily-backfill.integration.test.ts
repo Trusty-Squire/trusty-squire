@@ -1,7 +1,8 @@
 import { createRequire } from "node:module";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { VAULT_AUDIT_TYPES, type VaultAuditEventInput } from "@trusty-squire/vault";
 import type { ApiPrismaClient } from "../../services/api-prisma-client.js";
-import { successfulProxyCall } from "../../services/proxy-daily-totals.js";
+import { PrismaVaultAuditStore } from "../../services/prisma-vault-audit-store.js";
 import { dryRunDays, foldDay } from "../backfill-proxy-daily.js";
 
 const databaseUrl = process.env.PROXY_DAILY_TEST_DATABASE_URL;
@@ -197,20 +198,22 @@ describe.skipIf(!databaseUrl)("proxy daily backfill against PostgreSQL", () => {
       last: new Date("2026-01-15T00:00:00Z"),
     });
     for (const row of source.slice(0, 4)) {
-      const call = successfulProxyCall(row.account, row.payload, new Date(row.at))!;
-      const total = expected.get(call.reference) ?? {
+      const { reference, response_status, response_size } = row.payload;
+      if (reference === undefined || response_size === undefined) throw new Error("Invalid test fixture");
+      const at = new Date(row.at);
+      const total = expected.get(reference) ?? {
         calls: 0,
         bytes: 0n,
         statuses: {},
-        first: call.at,
-        last: call.at,
+        first: at,
+        last: at,
       };
       total.calls++;
-      total.bytes += BigInt(call.bytes);
-      total.statuses[String(call.status)] = (total.statuses[String(call.status)] ?? 0) + 1;
-      if (call.at < total.first) total.first = call.at;
-      if (call.at > total.last) total.last = call.at;
-      expected.set(call.reference, total);
+      total.bytes += BigInt(Math.max(0, Math.trunc(response_size)));
+      total.statuses[response_status] = (total.statuses[response_status] ?? 0) + 1;
+      if (at < total.first) total.first = at;
+      if (at > total.last) total.last = at;
+      expected.set(reference, total);
     }
     expect(totals).toEqual(
       [...expected]
@@ -226,7 +229,8 @@ describe.skipIf(!databaseUrl)("proxy daily backfill against PostgreSQL", () => {
     );
     expect(
       await db.$queryRawUnsafe<Array<{ id: string }>>(
-        'SELECT id FROM "VaultAuditEvent" ORDER BY id',
+        'SELECT id FROM "VaultAuditEvent" WHERE account_id = $1 ORDER BY id',
+        "acct",
       ),
     ).toEqual([
       { id: "bad-outcome" },
@@ -234,5 +238,79 @@ describe.skipIf(!databaseUrl)("proxy daily backfill against PostgreSQL", () => {
       { id: "proxy-error" },
       { id: "today" },
     ]);
+  });
+
+  it("counts concurrent proxy outcomes and preserves one anomaly per kind and day", async () => {
+    const store = new PrismaVaultAuditStore(db);
+    const event: VaultAuditEventInput = {
+      account_id: "live-acct",
+      emitted_at: new Date("2026-01-16T23:59:59Z"),
+      type: VAULT_AUDIT_TYPES.proxyExecuted,
+      payload: {
+        reference: "vault://live",
+        requester: "agent",
+        grant_id: "grant",
+        target_host: "api.example.com",
+        response_status: 200,
+        response_size: 10,
+      },
+    };
+    await store.record(event);
+    expect(await store.list(event.account_id)).toEqual([]);
+    expect(await store.listProxyDailyTotals(event.account_id)).toMatchObject([
+      { calls: 1, total_bytes: 10, status_breakdown: { "200": 1 } },
+    ]);
+
+    const failure = { ...event, payload: { ...event.payload, response_status: 302 } };
+    await Promise.all(Array.from({ length: 8 }, () => store.record(failure)));
+    const streamError = {
+      ...event,
+      payload: { ...event.payload, proxy_error: "upstream reset", proxy_error_class: "ECONNRESET" },
+    };
+    await Promise.all([
+      store.record(streamError),
+      store.record({
+        ...streamError,
+        payload: { ...streamError.payload, proxy_error: "a different reset message" },
+      }),
+      store.record({
+        ...streamError,
+        payload: { ...streamError.payload, proxy_error_class: "timeout" },
+      }),
+    ]);
+    const rejected: VaultAuditEventInput = {
+      ...event,
+      type: VAULT_AUDIT_TYPES.proxyRejected,
+      payload: {
+        reference: event.payload.reference,
+        requester: "agent",
+        grant_id: "grant",
+        target_host: "api.example.com",
+      },
+    };
+    await Promise.all([store.record(rejected), store.record(rejected)]);
+    await store.record({ ...failure, emitted_at: new Date("2026-01-17T00:00:00Z") });
+
+    const anomalies = await store.list(event.account_id);
+    expect(anomalies).toHaveLength(5);
+    expect(anomalies.every((row) => row.payload.proxy_counted_in_daily === true)).toBe(true);
+    expect(anomalies.filter((row) => row.payload.response_status === 302)).toHaveLength(2);
+    expect(anomalies.filter((row) => row.type === VAULT_AUDIT_TYPES.proxyRejected)).toHaveLength(1);
+    expect(anomalies.map((row) => row.payload.proxy_error_class)).toEqual(
+      expect.arrayContaining(["ECONNRESET", "timeout"]),
+    );
+    expect(await store.listProxyDailyTotals(event.account_id)).toMatchObject([
+      { day: "2026-01-17", calls: 1, status_breakdown: { "302": 1 }, anomaly_count: 1 },
+      {
+        day: "2026-01-16",
+        calls: 12,
+        status_breakdown: { "200": 4, "302": 8 },
+        total_bytes: 120,
+        anomaly_count: 11,
+        error_count: 3,
+        rejected_count: 2,
+      },
+    ]);
+    expect((await dryRunDays(db, "2026-01-18")).map((row) => row.day)).not.toContain("2026-01-16");
   });
 });

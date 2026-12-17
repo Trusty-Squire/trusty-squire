@@ -1,9 +1,10 @@
 // Postgres-backed VaultAuditStore for @trusty-squire/vault.
 //
 // Same wiring pattern as PrismaCredentialStore — the vault package
-// owns the contract, this module owns persistence. Successful proxy calls
-// increment a daily counter; every security event and failure keeps its row.
+// owns the contract, this module owns persistence. Proxy calls increment a
+// daily counter and each failure kind keeps one sample per grant, host and day.
 
+import { createHash } from "node:crypto";
 import { ulid } from "ulid";
 import type {
   VaultAuditEventInput,
@@ -16,7 +17,7 @@ import type {
 } from "@trusty-squire/vault";
 import { VAULT_AUDIT_TYPES, attributedVaultAuditPayload } from "@trusty-squire/vault";
 import type { ApiPrismaClient } from "./api-prisma-client.js";
-import { incrementProxyDailyTotal, successfulProxyCall } from "./proxy-daily-totals.js";
+import { incrementProxyDailyTotal, proxyDailyCall } from "./proxy-daily-totals.js";
 
 const AUDIT_LIST_MAX = 200;
 
@@ -34,14 +35,29 @@ interface ProxyDailyRow {
 }
 
 function asProxyDailyTotal(row: ProxyDailyRow): VaultProxyDailyTotal {
+  const statusBreakdown: Record<string, number> = {};
+  const rejectedCount = row.status_breakdown.rejected ?? 0;
+  let errorCount = 0;
+  let anomalyCount = 0;
+  for (const [bucket, count] of Object.entries(row.status_breakdown)) {
+    if (bucket === "rejected") continue;
+    const [kind, status] = bucket.split(":");
+    if (kind === "error") errorCount += count;
+    if (status !== undefined) anomalyCount += count;
+    const key = status ?? bucket;
+    statusBreakdown[key] = (statusBreakdown[key] ?? 0) + count;
+  }
   return {
     day: row.day.toISOString().slice(0, 10),
     reference: row.reference,
     target_host: row.target_host,
     requester: row.requester,
     grant_id: row.grant_id,
-    calls: row.calls,
-    status_breakdown: row.status_breakdown,
+    calls: row.calls - rejectedCount,
+    status_breakdown: statusBreakdown,
+    ...(errorCount > 0 ? { error_count: errorCount } : {}),
+    ...(anomalyCount > 0 ? { anomaly_count: anomalyCount } : {}),
+    ...(rejectedCount > 0 ? { rejected_count: rejectedCount } : {}),
     total_bytes: Number(row.total_bytes),
     first_at: row.first_at.toISOString(),
     last_at: row.last_at.toISOString(),
@@ -52,20 +68,14 @@ export class PrismaVaultAuditStore implements VaultAuditStore {
   constructor(private readonly prisma: ApiPrismaClient) {}
 
   async record(event: VaultAuditEventInput): Promise<void> {
-    const id = event.idempotency_key ?? ulid();
-    const attributed = attributedVaultAuditPayload(event.payload, event.type, id);
-    const successful =
-      event.type === VAULT_AUDIT_TYPES.proxyExecuted && !event.defer_proxy_rollup
-        ? successfulProxyCall(
-            event.account_id,
-            attributed as unknown as Record<string, unknown>,
-            new Date(),
-          )
-        : null;
-    if (successful !== null) {
-      await incrementProxyDailyTotal(this.prisma, successful);
+    if (
+      event.type === VAULT_AUDIT_TYPES.proxyExecuted ||
+      event.type === VAULT_AUDIT_TYPES.proxyRejected
+    ) {
+      await this.recordProxy(event);
       return;
     }
+    const id = event.idempotency_key ?? ulid();
     const data = {
       id,
       account_id: event.account_id,
@@ -73,49 +83,53 @@ export class PrismaVaultAuditStore implements VaultAuditStore {
       // Cast through Record<string, unknown> so Prisma's Json column
       // accepts the structural payload without complaining about
       // the optional-field surface area.
-      payload: {
-        ...attributed,
-        ...(event.defer_proxy_rollup ? { rollup_pending: true } : {}),
-      } as unknown as Record<string, unknown>,
+      payload: attributedVaultAuditPayload(event.payload, event.type, id) as unknown as Record<
+        string,
+        unknown
+      >,
     };
     if (event.idempotency_key)
       await this.prisma.vaultAuditEvent.upsert({ where: { id }, create: data, update: {} });
     else await this.prisma.vaultAuditEvent.create({ data });
   }
 
-  // The streaming proxy initially owns a provisional row. A completion folds
-  // it into a counter only when the final body is successful.
-  async amend(id: string, patch: Partial<VaultAuditPayload>): Promise<void> {
-    // Lock the provisional stream row while finalizing. Either the counter
-    // increment and row deletion commit together, or the failed row survives.
+  private async recordProxy(event: VaultAuditEventInput): Promise<void> {
+    const at = event.emitted_at ?? new Date();
+    const call = proxyDailyCall(event, at);
+    if (call.failureKind === null) {
+      await incrementProxyDailyTotal(this.prisma, call);
+      return;
+    }
+    const id = createHash("sha256")
+      .update(
+        JSON.stringify([
+          event.account_id,
+          call.grant_id,
+          call.grant_id === "" ? call.reference : null,
+          call.target_host,
+          call.failureKind,
+          at.toISOString().slice(0, 10),
+        ]),
+      )
+      .digest("base64url")
+      .slice(0, 26);
+    const payload = attributedVaultAuditPayload(
+      { ...event.payload, proxy_counted_in_daily: true },
+      event.type,
+      id,
+    );
     await this.prisma.$transaction(async (tx) => {
-      const rows = await tx.$queryRawUnsafe<
-        Array<{
-          account_id: string;
-          type: string;
-          payload: Record<string, unknown>;
-          emitted_at: Date;
-        }>
-      >(
-        'SELECT account_id, type, payload, emitted_at FROM "VaultAuditEvent" WHERE id = $1 FOR UPDATE',
+      await incrementProxyDailyTotal(tx, call);
+      // The primary key arbitrates concurrent writers without scanning the audit table.
+      await tx.$executeRawUnsafe(
+        `INSERT INTO "VaultAuditEvent" (id, account_id, type, payload, emitted_at)
+         VALUES ($1, $2, $3, $4::jsonb, $5) ON CONFLICT (id) DO NOTHING`,
         id,
+        event.account_id,
+        event.type,
+        JSON.stringify(payload),
+        at,
       );
-      const row = rows[0];
-      if (row === undefined) return;
-      const merged: Record<string, unknown> = { ...row.payload, ...patch };
-      if (row.payload.rollup_pending === true) {
-        delete merged.rollup_pending;
-        const call =
-          row.type === VAULT_AUDIT_TYPES.proxyExecuted
-            ? successfulProxyCall(row.account_id, merged, row.emitted_at)
-            : null;
-        if (call !== null) {
-          await incrementProxyDailyTotal(tx, call);
-          await tx.vaultAuditEvent.deleteMany({ where: { id } });
-          return;
-        }
-      }
-      await tx.vaultAuditEvent.updateMany({ where: { id }, data: { payload: merged } });
     });
   }
 

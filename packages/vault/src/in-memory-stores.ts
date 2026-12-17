@@ -262,17 +262,11 @@ export class InMemoryVaultAuditStore implements VaultAuditStore {
     if (this.events.some((entry) => entry.id === id)) return;
     this.events.push({
       id,
-      emitted_at: this.now(),
+      emitted_at: event.emitted_at ?? this.now(),
       account_id: event.account_id,
       type: event.type,
       payload: clonePayload(attributedVaultAuditPayload(event.payload, event.type, id)),
     });
-  }
-
-  async amend(id: string, patch: Partial<VaultAuditPayload>): Promise<void> {
-    const entry = this.events.find((e) => e.id === id);
-    if (entry === undefined) return;
-    entry.payload = clonePayload({ ...entry.payload, ...patch });
   }
 
   async countRecentRetrievals(accountId: string, since: Date): Promise<number> {

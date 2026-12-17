@@ -33,7 +33,7 @@ import {
   isVaultFetchHostAllowed,
   matchesVaultFetchRoutePrefix,
 } from "@trusty-squire/skill-schema";
-import { isRegistrableDomain, type ProxyBodyOutcome } from "@trusty-squire/vault";
+import { isRegistrableDomain, proxyErrorClass, type ProxyBodyOutcome } from "@trusty-squire/vault";
 import { createBrotliDecompress, createGunzip, createInflate } from "node:zlib";
 
 // node:https/node:http send no User-Agent by default, and some providers
@@ -72,7 +72,7 @@ export interface StreamedProxyResult {
   // Settles once the pass-through ends or is torn down: the count of bytes
   // forwarded to the caller — decompressed, when a decoder ran, so it matches
   // what the buffered path records — plus, when the body did not finish, what
-  // cut it short. This is what the audit row is amended with.
+  // cut it short. The audit store records the completed outcome.
   bodyComplete: Promise<ProxyBodyOutcome>;
 }
 
@@ -1340,9 +1340,10 @@ function pipeResponseBody(
   // is torn down in response. Inspecting settled stream state instead would
   // rest on how `pipeline` chooses to propagate, and a runtime change there
   // would silently relabel every caller cancellation as our own failure.
-  let cause: { error: string } | { clientClosed: true } | undefined;
+  const bodyError = (err: Error) => ({ error: err.message, errorClass: proxyErrorClass(err) });
+  let cause: ReturnType<typeof bodyError> | { clientClosed: true } | undefined;
   source.once("error", (err: Error) => {
-    cause ??= { error: err.message };
+    cause ??= bodyError(err);
   });
   dest.once("close", () => {
     if (!dest.writableFinished) cause ??= { clientClosed: true };
@@ -1352,7 +1353,7 @@ function pipeResponseBody(
       settle({ bytes: total });
       return;
     }
-    settle({ bytes: total, ...(cause ?? { error: err.message }) });
+    settle({ bytes: total, ...(cause ?? bodyError(err)) });
   };
 
   let started = false;

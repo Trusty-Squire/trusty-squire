@@ -630,8 +630,7 @@ export const registerEgressRoutes: FastifyPluginAsync<{
                 headers: streamed.headers,
                 body: "",
                 truncated: streamed.truncated,
-                // The audit row lands now with an empty body; this settles when
-                // the last byte leaves, and the vault amends the row.
+                // The vault records the completed body without delaying forwarding.
                 bodyComplete: streamed.bodyComplete,
               };
             },
