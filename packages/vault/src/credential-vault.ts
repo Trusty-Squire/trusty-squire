@@ -383,17 +383,23 @@ export interface ProxyHttpTemplate {
 export interface ProxyBodyOutcome {
   bytes: number;
   error?: string;
+  errorClass?: string;
   clientClosed?: boolean;
 }
+
+export function proxyErrorClass(error: unknown): string {
+  if (!(error instanceof Error)) return "unknown";
+  return "code" in error && typeof error.code === "string" ? error.code : error.name;
+}
+
 export interface ProxyResponse {
   status: number;
   headers: Record<string, string>;
   body: string;
   truncated: boolean;
   // A STREAMING executor leaves `body` empty and settles this once the last
-  // body byte has left the proxy. The audit row is still written at dispatch —
-  // a crash mid-stream leaves one — and is then amended with the real count,
-  // the true time-to-last-byte, and any teardown that cut the body short.
+  // body byte has left the proxy. Audit persistence uses the final byte count
+  // and outcome without holding up the response.
   bodyComplete?: Promise<ProxyBodyOutcome>;
 }
 // The executor receives the decrypted field MAP and does the
@@ -1319,33 +1325,34 @@ export class CredentialVault implements VaultClient {
     const startedAt = this.now().getTime();
     try {
       const response = await executor({ accountId, http, fields });
-      const auditId = ulid();
+      const receivedAt = this.now();
+      const payload = {
+        reference,
+        requester: "agent" as const,
+        ...audit,
+        target_host: targetHost,
+        response_status: response.status,
+        response_size: Buffer.byteLength(response.body, "utf8"),
+        upstream_duration_ms: receivedAt.getTime() - startedAt,
+      };
       const markRetrieved = () =>
         this.runProxyAuditSideEffect(() => this.deps.store.markRetrieved(reference, this.now()));
       const recordExecuted = () =>
-        this.recordProxyAudit(
+        this.recordProxyAudit(accountId, VAULT_AUDIT_TYPES.proxyExecuted, payload, receivedAt);
+      if (response.bodyComplete !== undefined) {
+        await markRetrieved();
+        this.recordProxyAuditWhenBodyEnds(
           accountId,
-          VAULT_AUDIT_TYPES.proxyExecuted,
-          {
-            reference,
-            requester: "agent",
-            ...audit,
-            target_host: targetHost,
-            response_status: response.status,
-            response_size: Buffer.byteLength(response.body, "utf8"),
-            upstream_duration_ms: this.now().getTime() - startedAt,
-          },
-          auditId,
-          response.bodyComplete !== undefined,
+          payload,
+          receivedAt,
+          startedAt,
+          response.bodyComplete,
         );
-      if (this.deps.proxyAuditFailureMode === "best_effort") {
+      } else if (this.deps.proxyAuditFailureMode === "best_effort") {
         await Promise.all([markRetrieved(), recordExecuted()]);
       } else {
         await markRetrieved();
         await recordExecuted();
-      }
-      if (response.bodyComplete !== undefined) {
-        this.amendProxyAuditWhenBodyEnds(auditId, startedAt, response.bodyComplete);
       }
       return response;
     } catch (err) {
@@ -1356,6 +1363,7 @@ export class CredentialVault implements VaultClient {
         target_host: targetHost,
         upstream_duration_ms: this.now().getTime() - startedAt,
         proxy_error: err instanceof Error ? err.message : String(err),
+        proxy_error_class: proxyErrorClass(err),
       });
       throw err;
     }
@@ -1585,50 +1593,48 @@ export class CredentialVault implements VaultClient {
     accountId: string,
     type: VaultAuditType,
     payload: VaultAuditEventInput["payload"],
-    rowId?: string,
-    deferProxyRollup?: boolean,
   ): Promise<void> {
-    await this.deps.audit.record({
-      account_id: accountId,
-      type,
-      payload,
-      ...(rowId !== undefined ? { idempotency_key: rowId } : {}),
-      ...(deferProxyRollup === true ? { defer_proxy_rollup: true } : {}),
-    });
+    await this.deps.audit.record({ account_id: accountId, type, payload });
   }
 
   private async recordProxyAudit(
     accountId: string,
     type: VaultAuditType,
     payload: VaultAuditEventInput["payload"],
-    rowId?: string,
-    deferProxyRollup?: boolean,
+    at = this.now(),
   ): Promise<void> {
     await this.runProxyAuditSideEffect(() =>
-      this.recordAudit(accountId, type, payload, rowId, deferProxyRollup),
+      this.deps.audit.record({ account_id: accountId, type, payload, emitted_at: at }),
     );
   }
 
-  // The streamed row landed at dispatch with a placeholder size; the true
-  // count and time-to-last-byte only exist once the body ends. Fire-and-forget
-  // on purpose — the caller is already forwarding bytes and must not wait.
-  private amendProxyAuditWhenBodyEnds(
-    auditId: string,
+  private recordProxyAuditWhenBodyEnds(
+    accountId: string,
+    payload: VaultAuditPayload,
+    at: Date,
     startedAt: number,
     bodyComplete: Promise<ProxyBodyOutcome>,
   ): void {
+    const record = (patch: Partial<VaultAuditPayload>) =>
+      this.recordProxyAudit(
+        accountId,
+        VAULT_AUDIT_TYPES.proxyExecuted,
+        { ...payload, upstream_duration_ms: this.now().getTime() - startedAt, ...patch },
+        at,
+      );
     void bodyComplete
       .then(
         (outcome) =>
-          this.deps.audit.amend(auditId, {
+          record({
             response_size: outcome.bytes,
-            upstream_duration_ms: this.now().getTime() - startedAt,
             ...(outcome.error !== undefined ? { proxy_error: outcome.error } : {}),
+            ...(outcome.errorClass !== undefined ? { proxy_error_class: outcome.errorClass } : {}),
             ...(outcome.clientClosed === true ? { client_closed: true } : {}),
           }),
         (err: unknown) =>
-          this.deps.audit.amend(auditId, {
+          record({
             proxy_error: err instanceof Error ? err.message : String(err),
+            proxy_error_class: proxyErrorClass(err),
           }),
       )
       .catch(() => undefined);

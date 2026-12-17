@@ -1,8 +1,7 @@
 // Read-side shaping for the vault audit ledger.
 //
-// Successful proxy calls are daily counters; failures and security events
-// remain per-event rows. Historical successful rows stay readable during
-// backfill. This module shapes both sources for the human audit ledger:
+// Proxy calls increment daily counters. Security events and representative
+// proxy failures stay visible in the ledger alongside historical proxy rows.
 //
 //   - routine egress   -> per (reference x host x UTC day) rollups
 //   - lifecycle events -> kept as individual ledger rows (the default view)
@@ -29,6 +28,9 @@ export interface DailyTotal {
   grant_id: string;
   calls: number;
   status_breakdown: Record<string, number>;
+  anomaly_count?: number;
+  error_count?: number;
+  rejected_count?: number;
   total_bytes: number;
   first_at: string;
   last_at: string;
@@ -110,13 +112,15 @@ export function anomalyReason(event: AuditEvent): string | null {
   const outcome = str(event.outcome);
   if (outcome !== null && outcome !== "success") return `outcome_${outcome}`;
   if (kind === "proxy_executed") {
-    if (str(event.proxy_error) !== null) return "proxy_error";
+    if (typeof event.proxy_error === "string") return "proxy_error";
     const status = num(event.response_status);
-    // No status and no error means we cannot show the call succeeded; only
-    // verifiably sub-400 traffic is allowed to disappear into an aggregate.
+    // Historical redirects were treated as routine. New proxy rows sample
+    // any non-2xx response.
     if (status === null) return "unknown_status";
     if (status === 429) return "rate_limited";
-    if (status < 200 || status >= 400) return `http_${status}`;
+    if (status < 200 || status >= (event.proxy_counted_in_daily === true ? 300 : 400)) {
+      return `http_${status}`;
+    }
   }
   const paymentStatus = str(event.payment_status);
   if (
@@ -133,6 +137,10 @@ export function anomalyReason(event: AuditEvent): string | null {
 /** proxy_executed rows are the high-volume class the rollups collapse. */
 export function isEgressCall(event: AuditEvent): boolean {
   return normalizeAuditType(event.type) === "proxy_executed";
+}
+
+export function isUnrolledEgressCall(event: AuditEvent): boolean {
+  return isEgressCall(event) && event.proxy_counted_in_daily !== true;
 }
 
 const ROLLUP_PREFIX = "rollup_";
@@ -239,7 +247,7 @@ export function buildEgressRollups(
   const now = Date.now();
   const clusters = new Map<string, AuditEvent[][]>();
   for (const event of events) {
-    if (!isEgressCall(event)) continue;
+    if (!isUnrolledEgressCall(event)) continue;
     const reference = str(event.reference) ?? "(unknown)";
     const host = str(event.target_host) ?? "(unknown)";
     const key = `${reference}\0${host}`;
@@ -276,7 +284,7 @@ export function buildEgressRollups(
         const status = num(event.response_status);
         bump(statuses, status === null ? "unknown" : String(status));
         bytes += num(event.response_size) ?? 0;
-        if (str(event.proxy_error) !== null) errors += 1;
+        if (typeof event.proxy_error === "string") errors += 1;
         if (anomalyReason(event) !== null) anomalies += 1;
       }
       const key: RollupKey = {
@@ -311,6 +319,7 @@ export function buildEgressRollups(
   }
   const dailyGroups = new Map<string, DailyTotal[]>();
   for (const total of options.dailyTotals ?? []) {
+    if (total.calls === 0) continue;
     const key = JSON.stringify([total.day, total.reference, total.target_host]);
     const group = dailyGroups.get(key) ?? [];
     group.push(total);
@@ -342,8 +351,8 @@ export function buildEgressRollups(
       count: group.reduce((n, t) => n + t.calls, 0),
       status_breakdown: statuses,
       total_bytes: group.reduce((n, t) => n + t.total_bytes, 0),
-      error_count: 0,
-      anomaly_count: 0,
+      error_count: group.reduce((n, t) => n + (t.error_count ?? 0), 0),
+      anomaly_count: group.reduce((n, t) => n + (t.anomaly_count ?? 0), 0),
       grants: grants.map((grant) => describeGrant(grant, now, options.labels)),
     });
   }
@@ -372,7 +381,7 @@ export function buildGrantTotals(
         let anomalies = 0;
         let lastUsed: string | null = null;
         for (const event of events) {
-          if (!isEgressCall(event)) continue;
+          if (!isUnrolledEgressCall(event)) continue;
           const eventGrantId = str(event.grant_id);
           if (eventGrantId !== null && eventGrantId !== grant.grant_id) continue;
           if (eventGrantId === null && hasStructuredAttribution(event)) continue;
@@ -387,7 +396,7 @@ export function buildGrantTotals(
           if (lastUsed === null || at > ms(lastUsed)) lastUsed = event.emitted_at;
         }
         for (const total of dailyTotals) {
-          if (total.reference !== grant.credential_ref) continue;
+          if (total.calls === 0 || total.reference !== grant.credential_ref) continue;
           if (
             total.grant_id !== grant.grant_id &&
             !(
@@ -397,6 +406,7 @@ export function buildGrantTotals(
           )
             continue;
           calls += total.calls;
+          anomalies += total.anomaly_count ?? 0;
           bytes += total.total_bytes;
           for (const [status, count] of Object.entries(total.status_breakdown)) {
             statuses[status] = (statuses[status] ?? 0) + count;

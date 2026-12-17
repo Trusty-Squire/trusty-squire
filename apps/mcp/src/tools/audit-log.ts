@@ -11,6 +11,7 @@ import {
   formatBytes,
   grantLabels,
   isEgressCall,
+  isUnrolledEgressCall,
   normalizeAuditType,
   type AuditEvent,
   type EgressGrantSummary,
@@ -57,10 +58,10 @@ Account-scoped, newest-first, NO secret values ever.
 
 By default (\`view:"ledger"\`) the response is SHAPED so it is readable:
 - \`events\` — the security ledger: credential stored / rotated / deleted /
-  edited, grants minted / revoked, payments, plus every ANOMALY
-  (\`anomaly:true\` with an \`anomaly_reason\` — HTTP 4xx/5xx, proxy error,
-  rejected call). Routine successful egress is NOT listed here.
-- \`egress.rollups\` — successful proxied calls collapsed per credential x
+  edited, grants minted / revoked, payments, and samples of proxy anomalies
+  (\`anomaly:true\` with an \`anomaly_reason\` — non-2xx response, proxy error,
+  rejected call). Each proxy failure kind is sampled per grant, target host, and UTC day.
+- \`egress.rollups\` — proxied calls collapsed per credential x
   target host x UTC day: count, status breakdown, total bytes, first/last
   timestamp, and grants. Historical calls retain burst grouping. Pass \`id\`
   as \`expand\` to see daily totals or historical calls.
@@ -68,7 +69,7 @@ By default (\`view:"ledger"\`) the response is SHAPED so it is readable:
 - \`summary\` — one human-readable line per rollup / headline.
 
 Escape hatches and filters: \`view:"raw"\` returns the flat unaggregated page
-(individual security and failed-call rows). \`type\` (an event kind), \`reference\` (a single
+(individual security events and proxy failure samples). \`type\` (an event kind), \`reference\` (a single
 credential), \`limit\` (rows, default ${DEFAULT_LIMIT}, max 200), \`before\`
 (keyset cursor from \`next_before\`), \`scan\` (source rows read before shaping,
 default ${DEFAULT_SCAN}, max 2000) and \`window_minutes\` (historical burst gap,
@@ -173,7 +174,7 @@ async function buildLedgerView(
         })
       : { totals: [] as DailyTotal[], next_before: null };
   const dailyTotals = dailyPage.totals;
-  const egressCalls = events.filter(isEgressCall);
+  const egressCalls = events.filter(isUnrolledEgressCall);
   const grants = await loadGrants(api, egressCalls.length > 0 || dailyTotals.length > 0);
 
   // Ledger rows: everything that is not routine egress. An egress call that
@@ -295,7 +296,7 @@ async function expandRollup(
         Number.isNaN(from) ? undefined : from,
       );
   const calls = events.filter((event) => {
-    if (!isEgressCall(event)) return false;
+    if (!isUnrolledEgressCall(event)) return false;
     if (event.target_host !== key.target_host) return false;
     const at = Date.parse(event.emitted_at);
     return !Number.isNaN(at) && at >= from && at <= to;

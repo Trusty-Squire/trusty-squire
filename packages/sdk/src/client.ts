@@ -255,6 +255,9 @@ export interface AuditDailyPage {
     grant_id: string;
     calls: number;
     status_breakdown: Record<string, number>;
+    anomaly_count?: number;
+    error_count?: number;
+    rejected_count?: number;
     total_bytes: number;
     first_at: string;
     last_at: string;

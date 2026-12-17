@@ -15,6 +15,7 @@ const eligible = `type = 'vault.proxy_executed'
   AND payload->>'response_status' ~ '^[0-9]+$'
   AND (payload->>'response_status')::int BETWEEN 100 AND 399
   AND NOT (payload ? 'proxy_error')
+  AND NOT (payload ? 'proxy_counted_in_daily')
   AND (NOT (payload ? 'outcome') OR payload->>'outcome' = 'success')
   AND (NOT (payload ? 'rollup_pending') OR emitted_at < now() - interval '10 minutes')`;
 

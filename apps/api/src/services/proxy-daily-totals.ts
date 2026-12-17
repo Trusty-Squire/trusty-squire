@@ -1,36 +1,48 @@
-// Atomic PostgreSQL upsert shared by live writes and the one-shot backfill.
+// Atomic PostgreSQL upsert for live proxy accounting.
 // The conflict update locks only the matching daily key, so both API machines
 // can count concurrently without a read/modify/write race.
+import { VAULT_AUDIT_TYPES, type VaultAuditEventInput } from "@trusty-squire/vault";
 import type { ApiPrismaClient } from "./api-prisma-client.js";
 
-export interface SuccessfulProxyCall {
+export interface ProxyDailyCall {
   account_id: string;
   reference: string;
   target_host: string;
   requester: string;
   grant_id: string;
-  status: number;
+  status: string;
+  failureKind: string | null;
   bytes: number;
   at: Date;
 }
 
-export function successfulProxyCall(
-  accountId: string,
-  payload: Record<string, unknown>,
-  at: Date,
-): SuccessfulProxyCall | null {
+export function proxyDailyCall(event: VaultAuditEventInput, at: Date): ProxyDailyCall {
+  const { payload } = event;
   const status = payload.response_status;
-  if (
-    typeof status !== "number" ||
+  const statusKey =
+    typeof status === "number" && Number.isInteger(status) ? String(status) : "unknown";
+  let bucket = statusKey;
+  let failureKind: string | null = null;
+  // Keep the HTTP status on stream errors, while counting the error separately.
+  // Historical totals contain only plain HTTP status keys.
+  if (event.type === VAULT_AUDIT_TYPES.proxyRejected) {
+    bucket = "rejected";
+    failureKind = "rejected";
+  } else if (typeof payload.proxy_error === "string") {
+    bucket = `error:${statusKey}`;
+    failureKind = `error:${payload.proxy_error_class ?? "unknown"}`;
+  } else if (
+    status === undefined ||
     !Number.isInteger(status) ||
-    status < 100 ||
-    status >= 400 ||
-    typeof payload.proxy_error === "string" ||
+    status < 200 ||
+    status >= 300 ||
     (payload.outcome !== undefined && payload.outcome !== "success")
-  )
-    return null;
+  ) {
+    bucket = `failure:${statusKey}`;
+    failureKind = bucket;
+  }
   return {
-    account_id: accountId,
+    account_id: event.account_id,
     reference:
       typeof payload.reference === "string" && payload.reference ? payload.reference : "(unknown)",
     target_host:
@@ -40,7 +52,8 @@ export function successfulProxyCall(
     requester:
       typeof payload.requester === "string" && payload.requester ? payload.requester : "(unknown)",
     grant_id: typeof payload.grant_id === "string" ? payload.grant_id : "",
-    status,
+    status: bucket,
+    failureKind,
     bytes:
       typeof payload.response_size === "number" && Number.isFinite(payload.response_size)
         ? Math.max(0, Math.trunc(payload.response_size))
@@ -51,7 +64,7 @@ export function successfulProxyCall(
 
 export async function incrementProxyDailyTotal(
   db: ApiPrismaClient,
-  call: SuccessfulProxyCall,
+  call: ProxyDailyCall,
 ): Promise<void> {
   await db.$executeRawUnsafe(
     `
@@ -78,7 +91,7 @@ export async function incrementProxyDailyTotal(
     call.target_host,
     call.requester,
     call.grant_id,
-    String(call.status),
+    call.status,
     call.bytes,
     call.at,
   );

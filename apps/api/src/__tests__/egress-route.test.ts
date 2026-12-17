@@ -82,7 +82,7 @@ interface Harness {
   server: FastifyInstance;
   deps: ApiDeps;
 }
-// The streamed row's amendment is fire-and-forget by design (the route must not
+// The streamed outcome write is fire-and-forget by design (the route must not
 // wait on it), so read it back with a bounded poll rather than a fixed sleep.
 async function pollAudit(
   deps: ApiDeps,
@@ -1028,11 +1028,8 @@ describe("Egress Grants — /v1/egress", () => {
       },
     });
     expect(res.statusCode).toBe(200);
-    const [audit] = await h.deps.vaultAuditStore.list(account.id, {
-      type: "vault.proxy_executed",
-      reference,
-    });
-    expect(audit?.payload).not.toHaveProperty("proxy_error");
+    const audit = await pollAudit(h.deps, account.id, (payload) => payload.reference === reference);
+    expect(audit).not.toHaveProperty("proxy_error");
   });
 
   it("injects Basic auth (key as username, blank password) — base64 server-side", async () => {
@@ -1260,6 +1257,9 @@ describe("Egress Grants — /v1/egress", () => {
 
     upstream.write("data: first\n\n");
     await headersReady;
+    expect(
+      await h.deps.vaultAuditStore.list(account.id, { type: VAULT_AUDIT_TYPES.proxyExecuted }),
+    ).toEqual([]);
     await new Promise((resolve) => setTimeout(resolve, 200));
     upstream.write("data: second\n\n");
     upstream.end();
@@ -1273,8 +1273,7 @@ describe("Egress Grants — /v1/egress", () => {
     // arrival[0] would flake on a loaded runner; the GAP between them cannot.
     expect(arrivals.at(-1)!.at - arrivals[0]!.at).toBeGreaterThanOrEqual(150);
 
-    // The audit row is written at dispatch (a crash mid-stream still leaves
-    // one) and amended with the true byte count once the body ends.
+    // The in-memory audit store exposes the completed event for inspection.
     const expectedBytes = Buffer.byteLength("data: first\n\ndata: second\n\n", "utf8");
     const executed = await pollAudit(
       h.deps,
@@ -1353,6 +1352,7 @@ describe("Egress Grants — /v1/egress", () => {
     );
     expect(executed.response_status).toBe(200);
     expect(executed.proxy_error).toContain("upstream connection reset");
+    expect(executed.proxy_error_class).toBe("Error");
     expect(executed.client_closed).toBeUndefined();
     expect(executed.response_size).toBe(Buffer.byteLength("data: first\n\n", "utf8"));
   });

@@ -2,17 +2,18 @@ import { describe, expect, it } from "vitest";
 import type { ApiPrismaClient } from "../../services/api-prisma-client.js";
 import {
   incrementProxyDailyTotal,
-  type SuccessfulProxyCall,
+  type ProxyDailyCall,
 } from "../../services/proxy-daily-totals.js";
 import { dryRunDays, foldDay } from "../backfill-proxy-daily.js";
 
-const call: SuccessfulProxyCall = {
+const call: ProxyDailyCall = {
   account_id: "acct",
   reference: "vault://ref",
   target_host: "api.example.com",
   requester: "agent",
   grant_id: "grant",
-  status: 200,
+  status: "200",
+  failureKind: null,
   bytes: 12,
   at: new Date("2026-01-16T12:00:00.000Z"),
 };

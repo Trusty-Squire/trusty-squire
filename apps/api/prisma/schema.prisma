@@ -315,8 +315,8 @@ model Credential {
   @@index([subscription_id])
 }
 
-// Vault audit log. One row per security event or failed proxy call.
-// Successful proxy calls use VaultProxyDailyTotal instead. Used both for the
+// Vault audit log. One row per security event or per grant, host, failure kind
+// and UTC day for proxy failures. Used both for the
 // in-vault retrieval rate limiter and the user-facing audit timeline. The
 // payload is a free-form JSON object whose shape depends on `type`
 // (see VaultAuditPayload in packages/vault/src/types.ts).
@@ -335,8 +335,8 @@ model VaultAuditEvent {
   @@index([emitted_at])
 }
 
-// One atomic daily counter per successful proxy attribution. Failed calls and
-// security events remain individual VaultAuditEvent rows. Deployed by the API
+// One atomic daily counter per proxy attribution, with HTTP statuses and
+// failure buckets in status_breakdown. Deployed by the API
 // release's prisma db push before the separate backfill command is run.
 model VaultProxyDailyTotal {
   account_id       String   @db.VarChar(26)

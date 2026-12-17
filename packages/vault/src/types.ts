@@ -194,6 +194,9 @@ export interface VaultAuditPayload {
   response_size?: number;
   upstream_duration_ms?: number;
   proxy_error?: string;
+  proxy_error_class?: string;
+  // This row samples a failure already included in the daily totals.
+  proxy_counted_in_daily?: boolean;
   // A streamed body the CALLER stopped before it finished. Distinct from
   // proxy_error: nothing failed, so the ledger records it without treating it
   // as actionable.
@@ -309,12 +312,11 @@ export type VaultAuditType = (typeof VAULT_AUDIT_TYPES)[keyof typeof VAULT_AUDIT
 
 export interface VaultAuditEventInput {
   // Caller-chosen row id, and therefore also the idempotency key: recording
-  // the same key twice is a no-op. Pass one when the row must be `amend`-able
-  // later (the streaming proxy does — see below).
+  // the same key twice is a no-op.
   idempotency_key?: string;
-  // A streamed response is recorded provisionally, then finalized by amend.
-  // Its row is folded into daily totals only after the body succeeds.
-  defer_proxy_rollup?: boolean;
+  // Streaming proxy calls keep the time the upstream response began, even
+  // when the byte count and final outcome arrive on a later UTC day.
+  emitted_at?: Date;
   account_id: string;
   type: VaultAuditType;
   payload: VaultAuditPayload;
@@ -328,6 +330,9 @@ export interface VaultProxyDailyTotal {
   grant_id: string;
   calls: number;
   status_breakdown: Record<string, number>;
+  anomaly_count?: number;
+  error_count?: number;
+  rejected_count?: number;
   total_bytes: number;
   first_at: string;
   last_at: string;
@@ -358,10 +363,6 @@ export interface VaultAuditListOptions {
 
 export interface VaultAuditStore {
   record(event: VaultAuditEventInput): Promise<void>;
-  // Finalize a provisional streaming row with the true byte count and
-  // time-to-last-byte. The persistence store folds successes into daily
-  // totals and retains errored streams as rows. Unknown id: no-op.
-  amend(id: string, patch: Partial<VaultAuditPayload>): Promise<void>;
   countRecentRetrievals(accountId: string, since: Date): Promise<number>;
   // Newest-first audit trail for an account, for the activity timeline.
   list(accountId: string, opts?: VaultAuditListOptions): Promise<VaultAuditRecord[]>;

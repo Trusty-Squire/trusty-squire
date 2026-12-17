@@ -22,7 +22,6 @@
 import type {
   VaultAuditEventInput,
   VaultAuditListOptions,
-  VaultAuditPayload,
   VaultAuditRecord,
   VaultAuditStore,
   VaultAuditType,
@@ -161,10 +160,6 @@ export class NotifyingVaultAuditStore implements VaultAuditStore {
         ...(this.emailForwarder !== undefined ? { emailForwarder: this.emailForwarder } : {}),
       },
     );
-  }
-
-  amend(id: string, patch: Partial<VaultAuditPayload>): Promise<void> {
-    return this.inner.amend(id, patch);
   }
 
   countRecentRetrievals(accountId: string, since: Date): Promise<number> {

@@ -24,6 +24,7 @@ export {
   CredentialVault,
   VAULT_REVEAL_PURPOSE,
   coerceFieldMap,
+  proxyErrorClass,
   hostAllowedByCredential,
   isRegistrableDomain,
   deriveRegistrableOrigin,
