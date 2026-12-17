@@ -945,7 +945,14 @@ describe("POST /v1/vault/browser-fill", () => {
   });
 
   it("enforces policy max_response_bytes and timeout_ms on POST /v1/vault/use and caps both at server limits", async () => {
-    const observedTimeouts: Array<{ headers: number; body: number }> = [];
+    const observedTimeouts: Array<{ headers: number; body: number; dispatchedAt: number }> = [];
+    const expectDispatchBudget = (startedAt: number, limit: number) => {
+      const { headers, body, dispatchedAt } = observedTimeouts.at(-1)!;
+      // The proxy passes the remaining budget after setting its deadline.
+      // Request start and dispatch bracket the time it can have spent so far.
+      expect(headers + body).toBeGreaterThanOrEqual(Math.max(1, limit - (dispatchedAt - startedAt)));
+      expect(headers + body).toBeLessThanOrEqual(limit);
+    };
     let stalledBodyDestroyed = false;
     const boundedDeps = buildInMemoryDeps({ sessionSecret: SESSION_SECRET });
     const boundedServer = await buildServer({
@@ -956,7 +963,11 @@ describe("POST /v1/vault/browser-fill", () => {
         bodyTimeoutMs: 90,
         lookupAll: async () => [{ address: "93.184.216.34", family: 4 }],
         dispatch: async (input) => {
-          observedTimeouts.push({ headers: input.headersTimeoutMs, body: input.bodyTimeoutMs });
+          observedTimeouts.push({
+            headers: input.headersTimeoutMs,
+            body: input.bodyTimeoutMs,
+            dispatchedAt: Date.now(),
+          });
           if (input.url.pathname === "/v1/declared-oversized") {
             return {
               status: 200,
@@ -1019,6 +1030,7 @@ describe("POST /v1/vault/browser-fill", () => {
       };
 
       // 1. Small response within tighter policy `max_response_bytes: 32` succeeds.
+      const smallStartedAt = Date.now();
       const smallOk = await boundedServer.inject({
         method: "POST",
         url: "/v1/vault/use",
@@ -1031,7 +1043,7 @@ describe("POST /v1/vault/browser-fill", () => {
         },
       });
       expect(smallOk.statusCode).toBe(200);
-      expect(observedTimeouts.at(-1)!.headers + observedTimeouts.at(-1)!.body).toBe(100);
+      expectDispatchBudget(smallStartedAt, 100);
 
       // 2. Declared Content-Length exceeding tighter `max_response_bytes` is rejected.
       const declaredTooBig = await boundedServer.inject({
@@ -1094,7 +1106,7 @@ describe("POST /v1/vault/browser-fill", () => {
       expect(stalledHeaders.statusCode).toBe(504);
       expect(stalledHeaders.json()).toMatchObject({ error: "timeout" });
       expect(Date.now() - t0).toBeLessThan(1000);
-      expect(observedTimeouts.at(-1)!.headers + observedTimeouts.at(-1)!.body).toBe(40);
+      expectDispatchBudget(t0, 40);
 
       // 6. Stalled body stream honors tighter `timeout_ms: 40`, returns 504 timeout, and destroys the stream.
       const stalledBody = await boundedServer.inject({
@@ -1128,7 +1140,7 @@ describe("POST /v1/vault/browser-fill", () => {
       expect(serverCapTimeout.statusCode).toBe(504);
       expect(serverCapTimeout.json()).toMatchObject({ error: "timeout" });
       expect(Date.now() - t1).toBeLessThan(1000);
-      expect(observedTimeouts.at(-1)!.headers + observedTimeouts.at(-1)!.body).toBe(180);
+      expectDispatchBudget(t1, 180);
     } finally {
       await boundedServer.close();
     }
